@@ -10,9 +10,10 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
-from simplhdl.plugin.parser import ParserFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Target
 from simplhdl.project.files import UnknownFile
-from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl.project.fileset import Fileset
 
 
 def test_selected_target_runs_flow_with_parsed_arguments_and_working_context(tmp_path, monkeypatch):
@@ -345,10 +346,10 @@ def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeyp
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             seen.append(("generate", project, Path.cwd()))
-            assert context.cli.args.flow == "info"
-            assert context.cli.explicit("infoflow") == "legacy"
-            assert context.cli.explicit("generate") is True
-            assert context.cli.explicit("files") is True
+            assert context.cli.args.flow == "legacy"
+            assert context.cli.explicit("infoflow") is UNSET
+            assert context.cli.explicit("generate") is UNSET
+            assert context.cli.explicit("files") is UNSET
             assert context.cli.explicit("libraries") is UNSET
             assert generator_dir == output / "info" / "legacy" / "generator"
             generated = generator_dir / "generated.txt"
@@ -387,13 +388,83 @@ def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeyp
     assert (str(output / "info" / "legacy" / "generator" / "generated.txt") in printed) == generate
 
 
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_info_generate_for_legacy_flow_uses_selected_cli_context(tmp_path, monkeypatch, named_target, fails):
+    from simplhdl_vivado.xsim.xsimflow import XsimFlow
+
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.sv"
+    work = tmp_path / "work"
+    output = tmp_path / "build"
+    spec.write_text("")
+    source.write_text("module top; endmodule\n")
+    work.mkdir()
+    contexts = []
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            contexts.append(context)
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+                if named_target:
+                    project.add_target("inspect", flow="info", args=["--flow", "xsim", "--files", "-g"], cwd=work)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(
+                (
+                    context.cli.args.flow,
+                    context.cli.args.step,
+                    context.cli.explicit("step"),
+                    context.cli.explicit("outputdir"),
+                    context.cli.explicit("projectspec"),
+                    context.cli.explicit("infoflow"),
+                    flow.categories,
+                    flow.tools,
+                    Path.cwd(),
+                )
+            )
+            if fails:
+                raise ValueError("generator failed")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    invocation = ["run", "--target", "inspect"] if named_target else ["info", "--flow", "xsim", "--files", "-g"]
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), *invocation])
+
+    assert main() == (1 if fails else None)
+    cwd = work if named_target else Path.cwd()
+    assert observed == [("xsim", "simulate", UNSET, output, spec, UNSET, {"simulation"}, {"xsim"}, cwd)]
+    assert contexts[0].cli.args.flow == "info"
+    assert contexts[0].cli.explicit("infoflow") == "xsim"
+    assert contexts[0].cli.explicit("generate") is True
+
+
 def test_legacy_implicit_target_selection_remains_available(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
-    (tmp_path / "project.yml").write_text(
-        "#%SimplAPI=1.0\ntargets:\n  first: info --libraries\n  second: info --hooks\n"
-    )
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            from simplhdl.__main__ import parse_arguments
+
+            project.add_target(Target(name="first", args=parse_arguments(["info", "--libraries"]), cwd=tmp_path))
+            project.add_target(Target(name="second", args=parse_arguments(["info", "--hooks"]), cwd=tmp_path))
+            return Fileset("legacy")
+
     entries = [EntryPoint(name="legacy_parser", value="tests:parser", group="simplhdl.plugins")]
-    monkeypatch.setattr(EntryPoint, "load", lambda entry: SimplHdlParser)
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: LegacyParser)
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})

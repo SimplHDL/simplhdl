@@ -10,12 +10,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
 
-from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
+import networkx as nx
+
+from . import DiagnosticLocation, EditSession, FileReference, Fileset, LibraryInfo, Project, ValidationResult
 from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
 from ...project.files import File, UnknownFile
-from ...project.fileset import FileOrder, Fileset as CoreFileset
+from ...project.fileset import Fileset as CoreFileset
+from ...project.fileset import FilesetOrder
 from ...project.project import ProjectCycleError, ProjectError
 
 
@@ -24,6 +27,21 @@ def _usage(values):
     if not result:
         raise ProjectError("File usage must not be empty")
     return result
+
+
+def _part_text(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ProjectError("Project part must be text or None")
+    return str.__str__(value)
+
+
+def _top_levels(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise ProjectError("Project top_levels must be text or a sequence, not bytes")
+    tops = [value] if isinstance(value, str) else list(value)
+    return detached([str.__str__(top) if isinstance(top, str) else top for top in tops])
 
 
 class _EditSession(EditSession):
@@ -92,6 +110,12 @@ class _Reference(FileReference):
         self._project = project
         self._file = file
 
+    def __eq__(self, other):
+        return isinstance(other, _Reference) and self._project is other._project and self._file is other._file
+
+    def __hash__(self):
+        return hash((id(self._project), id(self._file)))
+
     @property
     def path(self):
         # Core File.path resolves symlinks for legacy consumers. The stored path
@@ -116,6 +140,12 @@ class _Reference(FileReference):
     @property
     def inputs_complete(self):
         return getattr(self._file, "_v1_inputs_complete", False)
+
+    @property
+    def dependencies(self):
+        file = self._project._active_reference(self)
+        graph = self._project._core.defaultDesign._files
+        return tuple(_Reference(self._project, item) for item in graph.successors(file))
 
     @property
     def is_active(self):
@@ -182,6 +212,7 @@ class _SourceReference(FileReference):
     generated = property(lambda self: False)
     inputs = property(lambda self: None)
     inputs_complete = property(lambda self: False)
+    dependencies = property(lambda self: self._reference.dependencies)
     is_active = property(lambda self: self._reference.is_active)
 
 
@@ -213,6 +244,10 @@ class _Fileset(Fileset):
     def library(self):
         library = self._fileset._library
         return library.name if library is not None else None
+
+    @property
+    def dependencies(self):
+        return tuple(_Fileset(self._project, item) for item in self._fileset.children)
 
     def depends_on(self, other, *, source_location=None):
         self._project._require_edit()
@@ -251,7 +286,9 @@ class _Fileset(Fileset):
         default_usage = usage is None
         usage = registry.default_usage(file_type) if default_usage else _usage(usage)
         path = self._project._new_path(path)
-        attributes = {"order": order} if order is not None else {}
+        attributes = {"_distinct_reference": True}
+        if order is not None:
+            attributes["order"] = order
         if declared_type is None and detect_type:
             file_type = registry.detect(path)
         core_class = registry._core_class(file_type) if file_type is not None else None
@@ -273,6 +310,7 @@ class _Fileset(Fileset):
                     setattr(file, name, file._v1_properties[name])
         file._source_location = source_location
         self._fileset.add_file(file)
+        self._project._core.defaultDesign._compile_graph = self._project._compilation_graph
         for item in before:
             self._fileset._files.add_edge(item, file)
             item._v1_required_after = (*getattr(item, "_v1_required_after", ()), file)
@@ -291,15 +329,55 @@ class ProjectView(Project):
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
+        self._warned_duplicates = set()
         self.validated_edits = 0
 
     @property
     def name(self):
         return self._core.name
 
+    @name.setter
+    def name(self, value):
+        self._require_edit()
+        self._core.name = value
+
+    @property
+    def part(self):
+        return _part_text(self._core.part)
+
+    @part.setter
+    def part(self, value):
+        self._require_edit()
+        self._core.part = _part_text(value)
+
+    @property
+    def top_levels(self):
+        return _top_levels(self._core.defaultDesign.toplevels)
+
+    @top_levels.setter
+    def top_levels(self, value):
+        self._require_edit()
+        self._core.defaultDesign.toplevels = _top_levels(value)
+
     @property
     def defines(self):
         return _Settings(self, self._core.defines)
+
+    @property
+    def libraries(self):
+        return tuple(
+            LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
+            for library in self._core.defaultDesign.libraries
+        )
+
+    @property
+    def default_library(self):
+        library = self._core.defaultDesign.defaultLibrary
+        return str.__str__(library.name) if library is not None else None
+
+    @property
+    def hooks(self):
+        return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks.items()})
 
     @property
     def parameters(self):
@@ -324,6 +402,9 @@ class ProjectView(Project):
             raise ProjectError(f"Target '{name}' already exists")
         self._core.add_target(Target(name, flow, tuple(args), cwd))
 
+    def target_names(self):
+        return tuple(self._core.targets)
+
     def _require_edit(self):
         if self._failed or not self._editing:
             raise ProjectError("v1 model mutations require a healthy project edit")
@@ -343,9 +424,157 @@ class ProjectView(Project):
         path = Path(path)
         if not path.is_absolute():
             raise ProjectError("v1 file paths must be absolute")
-        if path.resolve() in File._cache:
-            raise ProjectError(f"Cannot faithfully represent another file reference to '{path}' yet")
         return path
+
+    def _compilation_identity(self, file):
+        reference = _Reference(self, file)
+        try:
+            path = reference.path.resolve()
+        except (OSError, RuntimeError):
+            path = reference.path
+        file_type = reference.file_type
+        declared_unknown = reference.declared_file_type if file_type is None else None
+        return path, file_type, declared_unknown, reference.library, reference.generated
+
+    def _equivalent(self, first, second):
+        """Compare properties after grouping by provisional path/type/library identity."""
+        a, b = _Reference(self, first), _Reference(self, second)
+        if self._compilation_identity(first) != self._compilation_identity(second):
+            return False
+        definitions = {} if a.file_type is None else self._context.file_types.get(a.file_type).properties
+        return all(
+            a.properties[name] == b.properties[name] for name, prop in definitions.items() if prop.affects_compilation
+        )
+
+    def _warn_duplicate_references(self):
+        buckets = {}
+        for file in self._core.defaultDesign._files:
+            buckets.setdefault(self._compilation_identity(file), []).append(file)
+        for files in buckets.values():
+            for index, first in enumerate(files):
+                for second in files[index + 1 :]:
+                    self._warn_duplicate_pair(first, second)
+
+    def _warn_duplicate_pair(self, first, second):
+        key = frozenset((first, second))
+        if key in self._warned_duplicates or not set(first.usedin).intersection(second.usedin):
+            return
+        if self._equivalent(first, second):
+            self._warned_duplicates.add(key)
+            self._context.diagnostics.emit(
+                "simplhdl.duplicate_reference",
+                message=f"Equivalent overlapping file declarations: '{first}' and '{second}'",
+                locations=[
+                    DiagnosticLocation(
+                        model_object=_Reference(self, file),
+                        source_location=getattr(file, "_source_location", None),
+                    )
+                    for file in (first, second)
+                ],
+            )
+
+    def _compilation_graph(self, usage=None, *, usages=None):
+        """Project declaration constraints onto independently selected active references.
+
+        One graph covers every usage, so every ordered union is a filtered
+        view of the same acyclic plan rather than a new coalescing decision.
+        """
+        source = self._core.defaultDesign._files
+        graph = nx.DiGraph()
+        groups = {}
+        representatives = {file: set() for file in source}
+        node_usages = {}
+        buckets = {}
+        for file in source:
+            identity = self._compilation_identity(file)
+            for item in sorted(set(file.usedin)):
+                buckets.setdefault((identity, item), []).append(file)
+            if not file.usedin:
+                representatives[file].add(file)
+
+        for (_, item), files in buckets.items():
+            equivalent_groups = []
+            for file in files:
+                members = next((members for members in equivalent_groups if self._equivalent(members[0], file)), None)
+                if members is None:
+                    members = []
+                    equivalent_groups.append(members)
+                members.append(file)
+            for members in equivalent_groups:
+                # Prefer a declaration applicable to more usages; ties keep
+                # declaration order. The choice remains provisional.
+                representative = max(members, key=lambda file: len(set(file.usedin)))
+                node_usages.setdefault(representative, set()).add(item)
+                for file in members:
+                    representatives[file].add(representative)
+                    group = groups.setdefault(representative, [])
+                    if file not in group:
+                        group.append(file)
+
+        for file in source:
+            if file in node_usages:
+                graph.add_node(file, usages=node_usages[file])
+            elif not file.usedin:
+                graph.add_node(file)
+                groups[file] = [file]
+        positions = {file: index for index, file in enumerate(source)}
+        for first, second in source.edges:
+            first_refs, second_refs = representatives[first], representatives[second]
+            for a in sorted(first_refs, key=positions.get):
+                for b in sorted(second_refs, key=positions.get):
+                    # Ordering a coalesced reference against itself is redundant.
+                    if a is b:
+                        continue
+                    graph.add_edge(a, b)
+                    graph[a][b].setdefault("declarations", []).append((first, second))
+        selected = {usage} if usage is not None else usages
+        if selected is not None:
+            for node in graph:
+                graph.nodes[node]["selected"] = bool(set(selected).intersection(graph.nodes[node].get("usages", ())))
+        return graph, groups
+
+    def _validate_compilation_orders(self):
+        graph, groups = self._compilation_graph()
+        if not nx.is_directed_acyclic_graph(graph):
+            self._report_compilation_cycle(graph, groups, "the ordered union")
+
+    def _report_compilation_cycle(self, graph, groups, selection):
+        edges = nx.find_cycle(graph)
+        locations = [
+            DiagnosticLocation(
+                model_object=_Reference(self, file), source_location=getattr(file, "_source_location", None)
+            )
+            for node, _ in edges
+            for file in groups[node]
+        ]
+        declarations = [edge for first, second in edges for edge in graph[first][second]["declarations"]]
+        locations.extend(self._fileset_dependency_locations(declarations))
+        self._context.diagnostics.emit(
+            "simplhdl.model_validation",
+            message=f"Contradictory compilation order for {selection}",
+            locations=locations,
+        )
+
+    def _warn_compilation_overrides(self):
+        graph, groups = self._compilation_graph()
+        for dependent, predecessor in graph.edges:
+            key = (dependent, predecessor, dependent.order, predecessor.order)
+            if dependent.order >= predecessor.order or key in self._warned_order_overrides:
+                continue
+            self._warned_order_overrides.add(key)
+            locations = [
+                DiagnosticLocation(
+                    model_object=_Reference(self, file), source_location=getattr(file, "_source_location", None)
+                )
+                for node in (dependent, predecessor)
+                for file in groups[node]
+            ]
+            locations.extend(self._fileset_dependency_locations(graph[dependent][predecessor]["declarations"]))
+            self._context.diagnostics.emit(
+                "simplhdl.order_override",
+                message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                locations=locations,
+            )
 
     def _remember_source(self, reference):
         if not hasattr(self._core, "_v1_source_references"):
@@ -458,6 +687,8 @@ class ProjectView(Project):
                 design.validate_filesets()
             self._core.elaborate()
             self._core.validate()
+            self._warn_duplicate_references()
+            self._validate_compilation_orders()
             for dependent, predecessor in self._core.defaultDesign._files.edges:
                 key = (dependent, predecessor, dependent.order, predecessor.order)
                 if dependent.order < predecessor.order and key not in self._warned_order_overrides:
@@ -474,6 +705,7 @@ class ProjectView(Project):
                         ]
                         + self._fileset_dependency_locations(((dependent, predecessor),)),
                     )
+            self._warn_compilation_overrides()
         except ProjectError as exc:
             locations = []
             if isinstance(exc, ProjectCycleError):
@@ -509,6 +741,45 @@ class ProjectView(Project):
             self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
 
+    def filesets(self):
+        return tuple(_Fileset(self, item) for item in self._core.defaultDesign.filesets(order=FilesetOrder.HIERARCHY))
+
+    def ordering(self, files):
+        files = tuple(files)
+        selected = {self._active_reference(reference): reference for reference in files}
+        graph, groups = self._compilation_graph()
+
+        def choices(node):
+            if node in selected:
+                return (selected[node],)
+            return tuple(selected[item] for item in groups[node] if item in selected)
+
+        result = []
+        for dependent, predecessor in graph.edges:
+            for first in choices(dependent):
+                for second in choices(predecessor):
+                    if first != second and (first, second) not in result:
+                        result.append((first, second))
+        return tuple(result)
+
+    def _references_for_core_selection(self, files):
+        """Adapt a temporary legacy selector to public active model references."""
+        selected = set(files)
+        return [reference for reference in self.files() if reference._file in selected]
+
+    def _reference_for_core_inspection(self, file):
+        """Adapt a core File for temporary inspection serialization."""
+        return _Reference(self, file)
+
+    def _core_files_for_inspection(self, references):
+        """Adapt active public references for temporary core inspection selection."""
+        files = []
+        for reference in references:
+            if not isinstance(reference, _Reference) or reference._project is not self or not reference.is_active:
+                raise ValueError("Inspection selection requires active references from this project")
+            files.append(reference._file)
+        return tuple(files)
+
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()
         fileset = _DistinctCoreFileset(name, library=self._resolve_library(library))
@@ -542,28 +813,40 @@ class ProjectView(Project):
     def files(self, *, view="active", usage=None, file_type=None, library=None, generated=None, order="compile"):
         if view not in {"active", "source"} or order not in {"compile", "hierarchy"}:
             raise NotImplementedError("This v1 file query is not implemented")
-        traversal = FileOrder.COMPILE if order == "compile" else FileOrder.HIERARCHY
-        active = [_Reference(self, file) for file in self._core.defaultDesign.files(order=traversal)]
-        for reference in active:
-            if not reference.generated:
-                self._remember_source(reference)
+        usages = {usage} if isinstance(usage, str) else set(usage) if usage is not None else None
         if view == "active":
-            references = active
+            graph, groups = self._compilation_graph(usages=usages)
+            if not nx.is_directed_acyclic_graph(graph):
+                self._report_compilation_cycle(graph, groups, "the ordered union")
+                self._context.check_diagnostics()
+            files = list(nx.topological_sort(graph))
+            files.sort(reverse=True, key=lambda file: file.order)
+            if order == "compile":
+                files.reverse()
+            references = [_Reference(self, file) for file in files if usages is None or graph.nodes[file]["selected"]]
         else:
+            # Source inspection traverses declarations, not the coalesced
+            # compile plan, so distinct original contexts remain visible.
+            graph = self._core.defaultDesign._files
+            files = list(nx.topological_sort(graph))
+            files.sort(reverse=True, key=lambda file: file.order)
+            if order == "compile":
+                files.reverse()
             references = []
-            for reference in active:
+            for file in files:
+                reference = _Reference(self, file)
                 if reference.generated:
                     for source in self._sources_for_generated(reference._file):
                         if source not in references:
                             references.append(source)
                 else:
+                    self._remember_source(reference)
                     references.append(reference._file._v1_source_reference)
-        usages = {usage} if isinstance(usage, str) else set(usage) if usage is not None else None
         return [
             reference
             for reference in references
             if generated is None or reference.generated == generated
-            if usages is None or usages.intersection(reference.usage)
+            if view == "active" or usages is None or usages.intersection(reference.usage)
             if library is None or reference.library == library
             if file_type is None
             or (reference.file_type is not None and self._context.file_types.is_kind_of(reference.file_type, file_type))
@@ -617,23 +900,30 @@ class ProjectView(Project):
     def validate_compile_plan(self, files):
         files = tuple(files)
         positions = {self._active_reference(reference): index for index, reference in enumerate(files)}
+        _, groups = self._compilation_graph()
         start = len(self._context.diagnostics.diagnostics)
         for file in positions:
-            for predecessor in getattr(file, "_v1_required_after", ()):
-                if predecessor not in positions:
-                    message = f"Compile plan for '{file}' is missing required predecessor '{predecessor}'"
-                elif positions[predecessor] > positions[file]:
-                    message = f"Compile plan places '{file}' before required predecessor '{predecessor}'"
-                else:
-                    continue
-                self._context.diagnostics.emit(
-                    "simplhdl.model_validation",
-                    message=message,
-                    locations=[
-                        DiagnosticLocation(model_object=_Reference(self, file)),
-                        DiagnosticLocation(model_object=_Reference(self, predecessor)),
-                    ],
-                )
+            for declaration in groups.get(file, (file,)):
+                for predecessor in getattr(declaration, "_v1_required_after", ()):
+                    selected = [
+                        candidate
+                        for candidate in positions
+                        if candidate is predecessor or predecessor in groups.get(candidate, ())
+                    ]
+                    if not selected:
+                        message = f"Compile plan for '{file}' is missing required predecessor '{predecessor}'"
+                    elif any(positions[candidate] > positions[file] for candidate in selected):
+                        message = f"Compile plan places '{file}' before required predecessor '{predecessor}'"
+                    else:
+                        continue
+                    self._context.diagnostics.emit(
+                        "simplhdl.model_validation",
+                        message=message,
+                        locations=[
+                            DiagnosticLocation(model_object=_Reference(self, declaration)),
+                            DiagnosticLocation(model_object=_Reference(self, predecessor)),
+                        ],
+                    )
         return ValidationResult(self._context.diagnostics.diagnostics[start:])
 
     def add_generated_file(
@@ -646,6 +936,8 @@ class ProjectView(Project):
         file_type,
         replaces=None,
         after=(),
+        insert_after=None,
+        insert_before=None,
         source_location=None,
         library=None,
         usage=None,
@@ -656,6 +948,12 @@ class ProjectView(Project):
         if not isinstance(fileset, _Fileset) or fileset._project is not self:
             raise ProjectError("Fileset does not belong to this project")
         after = tuple(self._active_reference(item) for item in after)
+        if insert_after is not None and insert_before is not None:
+            raise ProjectError("Cannot insert an output both before and after a reference")
+        placement = insert_after if insert_after is not None else insert_before
+        anchor = self._active_reference(placement) if placement is not None else None
+        if anchor is not None and (replaces is not None or anchor.parent is not fileset._fileset):
+            raise ProjectError("Insertion anchor must belong to the output Fileset and cannot accompany replacement")
         registry = self._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -689,7 +987,7 @@ class ProjectView(Project):
             if not replaced_file.generated:
                 self._remember_source(_Reference(self, replaced_file))
         file_class = registry._core_class(file_type) if file_type is not None else None
-        file = (file_class or UnknownFile)(self._new_path(path), generated=True)
+        file = (file_class or UnknownFile)(self._new_path(path), generated=True, _distinct_reference=True)
         file._v1_file_type = file_type
         file._v1_declared_file_type = file_type
         file._v1_properties = output_properties
@@ -702,7 +1000,21 @@ class ProjectView(Project):
         )
         file._v1_inputs_complete = inputs_complete
         file._source_location = source_location
-        if replaces is None:
+        if anchor is not None and insert_after is not None:
+            graph = fileset._fileset._files
+            incoming = list(graph.in_edges(anchor, data=True))
+            graph.add_node(file)
+            file._parent = fileset._fileset
+            if order is None:
+                file.order = anchor.order
+            for predecessor, _, data in incoming:
+                graph.remove_edge(predecessor, anchor)
+                graph.add_edge(predecessor, file, **dict(data))
+            graph.add_edge(file, anchor)
+            fileset._fileset._roots = [file if item is anchor else item for item in fileset._fileset._roots]
+        elif anchor is not None:
+            fileset._fileset.insert_file_after(anchor, file)
+        elif replaces is None:
             fileset._fileset.add_file(file)
         else:
             if replaced_file.generated:
@@ -742,4 +1054,5 @@ class ProjectView(Project):
         file._v1_required_after = (*getattr(file, "_v1_required_after", ()), *after)
         for predecessor in after:
             fileset._fileset._files.add_edge(file, predecessor)
+        self._core.defaultDesign._compile_graph = self._compilation_graph
         return _Reference(self, file)

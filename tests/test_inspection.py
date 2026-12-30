@@ -7,13 +7,12 @@ from argparse import Namespace
 
 import pytest
 
-from simplhdl.plugin.flow import FlowCategory, FlowTools
+from simplhdl.plugin.flow import FlowCategory
 from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.project.files import (
     File,
     FileFactory,
     Jinja2File,
-    QuartusIpFile,
     QuartusQsfFile,
     SystemVerilogFile,
     UnknownFile,
@@ -22,7 +21,6 @@ from simplhdl.project.files import (
     VivadoXciFile,
 )
 from simplhdl.project.fileset import FileOrder
-from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_quartus.spd import QuartusGenerator
 from simplhdl_quartus.quartusflow import QuartusFlow
 from simplhdl_vivado.vivadoflow import VivadoFlow
@@ -56,23 +54,6 @@ def test_replace_rejects_existing_file(fileset, tmp_path):
         fileset.replace_file(first, second)
 
 
-def test_generator_selection_and_templating(fileset, project, tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_HDL_MODULE", "my_module")
-    path = tmp_path / "top.sv.j2"
-    path.write_text("module {{ os.environ['TEST_HDL_MODULE'] }}; endmodule\n")
-    source = Jinja2File(path, usedin=[UsedIn.SIMULATION])
-    fileset.add_file(source)
-    flow = Namespace(category=FlowCategory.SIMULATION)
-    gen = Jinja2Generator("jinja2", Namespace(), project, tmp_path / "out")
-    assert gen.get_files(flow) == [source]
-    assert gen.get_files(Namespace(category=FlowCategory.IMPLEMENTATION)) == []
-    gen.run(flow)
-    generated = fileset.files()[0]
-    assert isinstance(generated, SystemVerilogFile)
-    assert generated.parent_file is source and generated.generated
-    assert generated.path.read_text() == "module my_module; endmodule"
-
-
 def test_generator_priority_overrides(monkeypatch, tmp_path):
     class Early(GeneratorBase):
         priority = 100
@@ -96,17 +77,43 @@ def test_generator_priority_overrides(monkeypatch, tmp_path):
     assert [name for name, _, _ in GeneratorFactory.get_ordered_generators()] == ["early", "normal"]
 
 
-def test_quartus_copy_retains_source_provenance(fileset, project, tmp_path):
+def test_quartus_copy_retains_source_provenance(tmp_path, monkeypatch):
+    from importlib.metadata import EntryPoint
+
+    from simplhdl.__main__ import main
+    from simplhdl.api.v1 import Flow, FlowInfo
+    from simplhdl.plugin.flow import FlowFactory
+    from simplhdl.plugin.parser import ParserFactory
+    from simplhdl.project.project import Project as CoreProject
+    from simplhdl_parser.simplhdlparser import SimplHdlParser
+
     source_path = tmp_path / "core.ip"
     source_path.write_text("ip contents")
-    original = QuartusIpFile(source_path)
-    fileset.add_file(original)
-    generator = QuartusGenerator("quartus_generator", Namespace(), project, tmp_path / "build")
-    flow = Namespace(category=FlowCategory.IMPLEMENTATION, tools={FlowTools.QUARTUS})
-    generator.run(flow)
-    assert original.generated
-    assert original.parent_file.path == source_path
-    assert original.path == tmp_path / "build" / "ips" / "core.ip"
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    observed = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(
+                ([file.path for file in project.files(view="source")], [file.path for file in project.files()])
+            )
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert observed == [([source_path], [tmp_path / "build/inspect/quartus_generator/ips/core.ip"])]
+    assert source_path.read_text() == "ip contents"
 
 
 def test_vivado_ip_expansion_retains_source_provenance(fileset, project, tmp_path, monkeypatch):
@@ -216,4 +223,44 @@ def test_info_flow_with_no_matching_files(tmp_path, monkeypatch):
         text=True,
     )
     assert result.returncode == 0, result.stderr
+    assert "timing.xdc" not in result.stdout
+
+
+@pytest.mark.parametrize(("flow", "unrelated"), [("vivado", "unrelated.ip"), ("quartus", "unrelated.xci")])
+def test_implementation_inspection_excludes_other_vendor_ip(tmp_path, monkeypatch, flow, unrelated):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text(f"#%SimplAPI=1.0\nfiles:\n  - top.sv\n  - {unrelated}\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / unrelated).write_text("")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", flow, "--files"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(tmp_path / "top.sv") in result.stdout
+    assert unrelated not in result.stdout
+
+
+@pytest.mark.parametrize("flow", ["vcs", "rivierapro"])
+def test_v1_vendor_simulator_inspection_excludes_implementation_only_files(tmp_path, monkeypatch, flow):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "timing.xdc").write_text("")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", flow, "--files"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(tmp_path / "top.sv") in result.stdout
     assert "timing.xdc" not in result.stdout

@@ -352,7 +352,8 @@ def test_info_flow_encrypt_without_generate_keeps_original_inputs(tmp_path, monk
 
 
 @pytest.mark.parametrize("inspection", ["encrypt", "info"])
-def test_encrypt_info_rejects_shared_hierarchy(tmp_path, monkeypatch, caplog, inspection):
+def test_encrypt_info_renders_shared_hierarchy(tmp_path, monkeypatch, capsys, inspection):
+    monkeypatch.setenv("COLUMNS", "240")
     fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
 
     class TestParser(Parser):
@@ -366,15 +367,17 @@ def test_encrypt_info_rejects_shared_hierarchy(tmp_path, monkeypatch, caplog, in
                 shared = project.add_fileset("shared")
                 first.depends_on(shared)
                 second.depends_on(shared)
-                first.add_file(tmp_path / "source.sv", file_type="systemverilogfile")
+                shared.add_file(tmp_path / "source.sv", file_type="systemverilogfile")
 
     options = ["--info"] if inspection == "encrypt" else ["--flow", "encrypt", "--filesets"]
-    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options, cli_flow=inspection) == 1
-    assert "Cannot faithfully inspect" in caplog.text
-    assert not (tmp_path / "build" / inspection / "filesets.png").exists()
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options, cli_flow=inspection) is None
+    output = capsys.readouterr().out
+    assert str(tmp_path / "source.sv") in output
+    assert "shared (shared)" in output
+    assert (tmp_path / "build" / inspection / "filesets.png").is_file()
 
 
-def test_info_flow_encrypt_rejects_paths_legacy_inspection_would_rewrite(tmp_path, monkeypatch, caplog):
+def test_info_flow_encrypt_preserves_declared_symlink_path(tmp_path, monkeypatch, capsys):
     source = tmp_path / "source.sv"
     source.write_text("source")
     alias = tmp_path / "alias.sv"
@@ -392,15 +395,18 @@ def test_info_flow_encrypt_rejects_paths_legacy_inspection_would_rewrite(tmp_pat
         run_flow(
             tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--flow", "encrypt", "--files"], cli_flow="info"
         )
-        == 1
+        is None
     )
-    assert "Cannot faithfully inspect" in caplog.text
-    assert not (tmp_path / "build/info/files.png").exists()
+    output = capsys.readouterr().out
+    assert str(alias) in output
+    assert str(source) not in output
+    assert (tmp_path / "build/info/files.png").is_file()
 
 
 @pytest.mark.parametrize("generate", [False, True])
 def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch, capsys, generate):
     simulation, implementation, both = (tmp_path / name for name in ("sim.sv", "impl.sv", "both.sv"))
+    ran = []
     for source in (simulation, implementation, both):
         source.write_text("source")
 
@@ -416,8 +422,13 @@ def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch
                 fileset.add_file(both, file_type="systemverilogfile")
 
     class TestGenerator(Generator):
+        @staticmethod
+        def inspection_applies(flow):
+            return False
+
         def run(self, context, config, project, flow, generator_dir):
             assert flow.categories == {"implementation"}
+            ran.append(True)
 
     options = ["--flow", "encrypt", "--files"] + (["--generate"] if generate else [])
     assert (
@@ -425,9 +436,12 @@ def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch
         is None
     )
     output = capsys.readouterr().out
+    if generate:
+        output = output.split("ACTIVE FILES:", 1)[1]
     assert str(implementation) in output
     assert str(both) in output
     assert str(simulation) not in output
+    assert ran == ([True] if generate else [])
 
 
 def test_info_flow_encrypt_ignores_unselected_alias(tmp_path, monkeypatch, capsys):
@@ -585,3 +599,138 @@ def test_inspection_renders_distinct_filesets_with_same_name(tmp_path, monkeypat
     assert output.count("same (work)") == 2
     assert str(first) in output and str(second) in output
     assert (tmp_path / "build" / inspection / "filesets.png").is_file()
+
+
+@pytest.mark.parametrize("inspection", ["encrypt", "info-encrypt", "info-lint"])
+def test_inspection_keeps_diamond_aliases_and_model_unchanged(tmp_path, monkeypatch, capsys, inspection):
+    monkeypatch.setenv("COLUMNS", "240")
+    fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "source.sv"
+    source.write_text("original source")
+    alias = tmp_path / "declared.sv"
+    alias.symlink_to(source)
+    extra_a, extra_b = tmp_path / "first.sv", tmp_path / "second.sv"
+    extra_a.write_text("first")
+    extra_b.write_text("second")
+    retained = []
+
+    def snapshot(project):
+        return (
+            [(fs, fs.name, tuple(fs.dependencies)) for fs in project.filesets()],
+            [(ref.path, ref.fileset, ref.usage) for ref in project.files()],
+        )
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                root = project.add_fileset("root")
+                left = project.add_fileset("left")
+                right = project.add_fileset("right")
+                shared = project.add_fileset("shared")
+                root.depends_on(left)
+                root.depends_on(right)
+                left.depends_on(shared)
+                right.depends_on(shared)
+                shared.add_file(alias, file_type="systemverilogfile")
+                project.add_fileset("same").add_file(extra_a, file_type="systemverilogfile")
+                project.add_fileset("same").add_file(extra_b, file_type="systemverilogfile")
+            retained.append((project, snapshot(project)))
+
+    flow_name, flow = ("lint", LintFlow) if inspection == "info-lint" else ("encrypt", EncryptFlow)
+    options = ["--info"] if inspection == "encrypt" else ["--flow", flow_name, "--filesets"]
+    cli_flow = "encrypt" if inspection == "encrypt" else "info"
+    assert run_flow(tmp_path, monkeypatch, TestParser, flow_name, flow, options, cli_flow=cli_flow) is None
+    output = capsys.readouterr().out
+    assert str(alias) in output and str(source) not in output
+    assert "shared (shared)" in output
+    assert output.count("same (work)") == 2
+    assert str(extra_a) in output and str(extra_b) in output
+    assert (tmp_path / "build" / cli_flow / "files.png").is_file()
+    assert (tmp_path / "build" / cli_flow / "filesets.png").is_file()
+    project, before = retained[0]
+    assert snapshot(project) == before
+    assert source.read_text() == "original source" and alias.is_symlink()
+
+
+@pytest.mark.parametrize("flow_name,flow", [("encrypt", EncryptFlow), ("lint", LintFlow)])
+def test_inspection_without_generate_does_not_construct_generators(tmp_path, monkeypatch, capsys, flow_name, flow):
+    source = tmp_path / "input.sv"
+    source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="systemverilogfile")
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            raise AssertionError("inspection must not construct Generators")
+
+        @staticmethod
+        def inspection_applies(info):
+            return False
+
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            flow_name,
+            flow,
+            ["--flow", flow_name, "--files"],
+            TestGenerator,
+            cli_flow="info",
+        )
+        is None
+    )
+    assert str(source) in capsys.readouterr().out
+
+
+def test_encrypt_info_does_not_overwrite_a_graph_named_source(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "build/encrypt/files.png"
+    source.parent.mkdir(parents=True)
+    source.write_text("original source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--info"]) == 1
+    assert source.read_text() == "original source"
+    assert not (source.parent / "filesets.png").exists()
+    assert not log.exists()
+
+
+def test_lint_fix_can_intentionally_modify_selected_source(tmp_path, monkeypatch):
+    fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "black"])
+    black = tmp_path / "bin/black"
+    black.write_text('#!/bin/sh\nprintf "formatted\\n" > "$1"\n')
+    black.chmod(0o755)
+    vhdl, python = tmp_path / "source.vhd", tmp_path / "test.py"
+    vhdl.write_text("vhdl")
+    python.write_text("original")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(vhdl, file_type="vhdlfile")
+                fileset.add_file(python, file_type="cocotbpythonfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, ["--fix"]) is None
+    assert python.read_text() == "formatted\n"
+    assert vhdl.read_text() == "vhdl"

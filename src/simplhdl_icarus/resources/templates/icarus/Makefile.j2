@@ -3,18 +3,27 @@ IVERILOG := iverilog
 
 VVP_FILE := sim.vvp
 CMDS_FILE := cmds.f
-TOP := -s {{toplevels}} {{"-s simplhdl_iverilog_dump" if wavedump else ""}}
+TOP := {% for top in toplevels.split() %}-s {{top}} {% endfor %}{{"-s simplhdl_iverilog_dump" if wavedump else ""}}
 
 IVERILOG_FLAGS := {{iverilog_args}}
 VVP_FLAGS := {{vvp_args}}
 
+{% if cocotbtop %}
 -include cocotb.mk
+{% endif %}
 -include sources.mk
 
-$(VVP_FILE): $(SRCS)
+$(VVP_FILE): $(SRCS) $(CMDS_FILE) Makefile
 	$(IVERILOG) $(IVERILOG_FLAGS) -f $(CMDS_FILE) $(TOP) -o $(VVP_FILE)
 
 compile: $(VVP_FILE)
 
+elaborate: compile
+
 simulate: compile
-	$(VVP) $(VVP_FLAGS) $(VVP_FILE) {{waves}}
+	$(VVP) $(VVP_FLAGS) $(VVP_FILE) {{waves}} {{plusargs}}
+
+{% if wavedump %}
+gui: simulate
+	gtkwave waves.{{wavedump}}
+{% endif %}

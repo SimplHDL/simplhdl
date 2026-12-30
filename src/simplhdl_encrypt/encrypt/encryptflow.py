@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import List
 
 from simplhdl.api.v1 import Flow, FlowInfo
+from simplhdl.api.v1.inspection import Inspector
 from simplhdl.plugin import FlowError
 from simplhdl.utils import sh
 
@@ -15,9 +16,6 @@ VENDORS = ["cadence", "mentor", "synopsys", "spyglass", "dsim", "veloce", "dcfcf
 
 
 class EncryptFlow(Flow):
-    # Temporary input-selection hint for the core's legacy inspection bridge.
-    _legacy_inspection_usage = "implementation"
-
     @classmethod
     def parse_args(cls, subparsers):
         # Temporary bridge for the legacy MCP argument introspector (ticket 27).
@@ -36,13 +34,17 @@ class EncryptFlow(Flow):
             raise FlowError("Both --inplace and --no-encrypt options are enabled.")
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        return project.files(usage="implementation")
+
     def run(self, context, config, project, info):
         args = context.cli.args
         if shutil.which("encrypt_1735") is None:
             logger.error("encrypt_1735: not found in PATH")
             raise FileNotFoundError("Quartus is not setup correctly")
         if args.info:
-            # The core temporarily performs the legacy inspection after this hook.
+            Inspector(project).print_info(info.build_dir)
             return
         outputdir = args.outdir or info.build_dir
         outputdir.mkdir(parents=True, exist_ok=True)

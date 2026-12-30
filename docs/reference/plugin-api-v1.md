@@ -21,6 +21,10 @@ For examples, lifecycle, diagnostics, and unresolved design questions, see the
 
 ::: simplhdl.api.v1.FileReference
 
+::: simplhdl.api.v1.LibraryInfo
+
+::: simplhdl.api.v1.inspection.Inspector
+
 ::: simplhdl.api.v1.FileType
 
 ::: simplhdl.api.v1.FileTypeRegistry

@@ -1,0 +1,66 @@
+project_new -overwrite -part "{{project.part}}" "{{project.name}}"
+set_global_assignment -name TOP_LEVEL_ENTITY "{{project.top_levels[0]}}"
+set_global_assignment -name VERILOG_INPUT_VERSION SYSTEMVERILOG_2012
+set_global_assignment -name VHDL_INPUT_VERSION VHDL_2008
+set_global_assignment -name IP_SEARCH_PATHS "qsys/**/*"
+{% for parameter, value in project.parameters.items() %}
+set_parameter -name {{parameter}} {{value}}
+{% endfor %}
+{% for generic, value in project.generics.items() %}
+set_parameter -name {{generic}} {{value}}
+{% endfor %}
+{% for define, value in project.defines.items() %}
+set_global_assignment -name VERILOG_MACRO "{{define}}={{value}}"
+{% endfor %}
+{% for file in files %}
+{% if kind(file, 'hdlsearchpath') %}
+set_global_assignment -name SEARCH_PATH "{{file.path}}"
+{% elif kind(file, 'verilogincludefile') %}
+set_global_assignment -name VERILOG_INCLUDE_FILE "{{file.path}}"
+set_global_assignment -name SEARCH_PATH "{{file.path.parent}}"
+{% elif kind(file, 'systemverilogfile') %}
+set_global_assignment -library {{file.library}} -name SYSTEMVERILOG_FILE "{{file.path}}"
+{% elif kind(file, 'verilogfile') %}
+set_global_assignment -library {{file.library}} -name VERILOG_FILE "{{file.path}}"
+{% elif kind(file, 'vhdlfile') %}
+set_global_assignment -library {{file.library}} -name VHDL_FILE "{{file.path}}"
+{% elif kind(file, 'sdcfile') %}
+{% if file.properties.get('scope') is not none %}
+set_global_assignment -name SDC_ENTITY_FILE "{{file.path}}" -entity "{{file.properties.get('scope')}}"
+{% else %}
+set_global_assignment -name SDC_FILE "{{file.path}}"
+{% endif %}
+{% elif kind(file, 'tclfile') %}
+set_global_assignment -name TCL_SCRIPT_FILE "{{file.path}}"
+{% elif kind(file, 'quartussourcetclfile') %}
+set_global_assignment -name SOURCE_TCL_SCRIPT_FILE "{{file.path}}"
+{% elif kind(file, 'quartusipfile') %}
+set_global_assignment -name IP_FILE "{{file.path}}"
+{% elif kind(file, 'quartusqipfile') %}
+set_global_assignment -name QIP_FILE "{{file.path}}"
+{% elif kind(file, 'quartusqsysfile') %}
+set_global_assignment -name QSYS_FILE "{{file.path}}"
+set_global_assignment -name SEARCH_PATH "{{file.path.parent}}"
+{% elif kind(file, 'memoryinitfile') %}
+set_global_assignment -name MIF_FILE "{{file.path}}"
+set_global_assignment -name SEARCH_PATH "{{file.path.parent}}"
+{% elif kind(file, 'memoryhexfile') %}
+set_global_assignment -name HEX_FILE "{{file.path}}"
+set_global_assignment -name SEARCH_PATH "{{file.path.parent}}"
+{% elif kind(file, 'quartusqsffile') %}
+source "{{file.path}}"
+{% elif kind(file, 'quartusinifile') %}
+file copy -force "{{file.path}}" "quartus.ini"
+{% elif kind(file, 'quartusstpfile') %}
+{% else %}
+set_global_assignment -name SOURCE_FILE "{{file.path}}"
+set_global_assignment -name SEARCH_PATH "{{file.path.parent}}"
+{% endif %}
+{% endfor %}
+{% for file in files if kind(file, 'quartusstpfile') %}
+set_global_assignment -name SIGNALTAP_FILE "{{file.path}}"
+{% if loop.last %}
+set_global_assignment -name ENABLE_SIGNALTAP ON
+set_global_assignment -name USE_SIGNALTAP_FILE "{{file.path}}"
+{% endif %}
+{% endfor %}
