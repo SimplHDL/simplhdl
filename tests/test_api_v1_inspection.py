@@ -1136,6 +1136,11 @@ def test_static_generator_hints_preserve_legacy_inspection_without_construction(
     assert not marker.exists()
     assert str(source) in capsys.readouterr().out
     assert ("conservative view" in caplog.text) == (hinted != "type")
+    if hinted != "type":
+        warning = (tmp_path / "build/info/simplhdl.log").read_text().lower()
+        assert "may be incomplete" in warning
+        assert "possible inputs" in warning
+        assert "may not be selected by the flow" in warning
 
 
 @pytest.mark.parametrize("legacy_generator", [False, True])

@@ -173,7 +173,10 @@ def inspection_selection(
         complete = False
         if warn:
             logging.getLogger(__name__).warning(
-                "Generator '%s' %s; displaying a conservative view that may be incomplete", generator.__name__, reason
+                "Generator '%s' %s; displaying a conservative view that may be incomplete and may contain "
+                "possible inputs that may not be selected by the Flow",
+                generator.__name__,
+                reason,
             )
         selected.update(ordered)
 
@@ -183,7 +186,8 @@ def inspection_selection(
         # A description alone is not a declaration of the files that Flow consumes.
         if flow_files is None and warn:
             logging.getLogger(__name__).warning(
-                "V1 Flow file selection is not declared; displaying a conservative view that may be incomplete"
+                "V1 Flow file selection is not declared; displaying a conservative view that may be incomplete "
+                "and may contain possible inputs that may not be selected by the Flow"
             )
         selected = set(ordered if flow_files is None else flow_files)
     elif flow.supported_file_types is None:
