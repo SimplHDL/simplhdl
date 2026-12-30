@@ -330,3 +330,177 @@ def test_opaque_values_that_cannot_be_safely_detached_are_rejected(tmp_path, mon
 
     assert main() is None
     assert observed == ["original"]
+
+
+@pytest.mark.parametrize("category", ["defines", "parameters", "generics", "plusargs"])
+def test_setting_names_are_detached_from_assignment_and_iteration_aliases(tmp_path, monkeypatch, category):
+    spec = tmp_path / "settings.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class MutableName(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            return not getattr(self, "changed", False) and super().__eq__(other)
+
+        def __str__(self):
+            return "different text"
+
+    class UnhashableName(str):
+        __hash__ = None
+
+    class SettingsParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            settings = getattr(project, category)
+            retained = MutableName("retained")
+            with project.edit():
+                settings[retained] = "first"
+                settings[MutableName("iterated")] = "second"
+            iterated = next(name for name in settings if str.__str__(name) == "iterated")
+            if isinstance(iterated, MutableName):
+                iterated.changed = True
+            retained.changed = True
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            settings = getattr(project, category)
+            query = MutableName("retained")
+            query.changed = True
+            observed.append((settings.get("retained"), settings.get("iterated"), settings.get(query), list(settings)))
+            with project.edit():
+                settings[UnhashableName("retained")] = "replaced"
+                del settings[MutableName("iterated")]
+            assert dict(settings) == {"retained": "replaced"}
+
+    class SettingsFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SettingsParser, "generator": SettingsGenerator, "settings": SettingsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "settings"])
+
+    assert main() is None
+    assert observed == [("first", "second", "first", ["retained", "iterated"])]
+    assert all(type(name) is str for name in observed[0][3])
+
+
+def test_v1_handles_legacy_string_subclass_names(tmp_path, monkeypatch):
+    spec = tmp_path / "legacy.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class MutableName(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            return not getattr(self, "changed", False) and super().__eq__(other)
+
+        def __str__(self):
+            return "different text"
+
+    legacy_name = MutableName("legacy")
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.defines[legacy_name] = "original"
+            return Fileset("legacy-settings")
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            settings = project.defines
+            names = list(settings)
+            legacy_name.changed = True
+            observed.append((names, settings.get("legacy")))
+            with project.edit():
+                settings[MutableName("legacy")] = "updated"
+            observed.append((list(settings), settings.get("legacy")))
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy-settings")
+
+        def run(self):
+            observed.append((list(self.project.defines), self.project.defines.get("legacy")))
+
+    classes = {"parser": LegacyParser, "generator": SettingsGenerator, "legacy-settings": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-settings"]
+    )
+
+    assert main() is None
+    assert observed == [(["legacy"], "original"), (["legacy"], "updated"), (["legacy"], "updated")]
+    assert all(type(name) is str for names, _ in observed for name in names)
+
+
+def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monkeypatch):
+    spec = tmp_path / "legacy.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class DistinctName(str):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.defines[DistinctName("same")] = "first"
+            project.defines[DistinctName("same")] = "second"
+            return Fileset("legacy-settings")
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with pytest.raises(ProjectError, match="duplicate project setting name"):
+                list(project.defines)
+            with project.edit():
+                with pytest.raises(ProjectError, match="duplicate project setting name"):
+                    project.defines["same"] = "replacement"
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy-settings")
+
+        def run(self):
+            observed.extend(self.project.defines.values())
+
+    classes = {"parser": LegacyParser, "generator": SettingsGenerator, "legacy-settings": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-settings"]
+    )
+
+    assert main() is None
+    assert observed == ["first", "second"]

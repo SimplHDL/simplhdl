@@ -842,6 +842,8 @@ class Project:
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
     mutable value, edit a detached copy and reassign it inside an edit; in-place changes to a retrieved value alone do
     not update the model. The same applies to values returned by mapping methods such as get and setdefault.
+    Setting names are strings; string subclasses are interpreted by their underlying text and exposed as ordinary
+    strings. If distinct legacy names have the same underlying text, v1 access fails rather than silently merging them.
 
     Supported value types and exact operations remain provisional. For now, detached values can contain built-in
     None, bool, int, float, complex, str, bytes, bytearray, list, tuple, dict, set, and frozenset values, including

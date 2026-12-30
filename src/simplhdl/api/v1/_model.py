@@ -55,22 +55,47 @@ class _Settings(MutableMapping[str, object]):
         self._project = project
         self._settings = settings
 
+    def _entries(self):
+        # Legacy plugins can still insert a str subclass directly. Compare its
+        # underlying text without invoking mutable hash or equality overrides.
+        entries = {}
+        for key, value in self._settings.items():
+            name = str.__str__(key)
+            if name in entries:
+                raise ProjectError(f"Cannot faithfully represent duplicate project setting name {name!r}")
+            entries[name] = value
+        return entries
+
+    def _canonicalize_names(self, entries):
+        if any(type(key) is not str for key in self._settings):
+            self._settings.clear()
+            self._settings.update(entries)
+
     def __getitem__(self, key):
-        return self._detached(self._settings[key])
+        return self._detached(self._entries()[str.__str__(key)])
 
     def __setitem__(self, key, value):
         self._project._require_edit()
-        self._settings[key] = self._detached(value)
+        name = str.__str__(key)
+        detached = self._detached(value)
+        entries = self._entries()
+        self._canonicalize_names(entries)
+        self._settings[name] = detached
 
     def __delitem__(self, key):
         self._project._require_edit()
-        del self._settings[key]
+        name = str.__str__(key)
+        entries = self._entries()
+        if name not in entries:
+            raise KeyError(name)
+        self._canonicalize_names(entries)
+        del self._settings[name]
 
     def __iter__(self):
-        return iter(self._settings)
+        return iter(self._entries())
 
     def __len__(self):
-        return len(self._settings)
+        return len(self._entries())
 
 
 class _Reference(FileReference):
