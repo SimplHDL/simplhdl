@@ -13,6 +13,7 @@ from simplhdl import Project
 from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.plugin import FlowTools, ImplementationFlow
 from simplhdl.plugin import FlowError
+from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.project.files import (
     ConstraintFile,
     File,
@@ -32,6 +33,7 @@ from simplhdl_encrypt.encrypt.encryptflow import encrypt
 from ..quartusflow import LegacyQuartusFlow as QuartusFlow
 from ..quartusflow import _invoke_quartus, auxiliary_flow_log, prepare_quartus_project
 from ..resources.templates import quartus as templates
+from ..staging import owned_input_and_tool_paths
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +216,30 @@ def archive(directory: Path, destination: Path) -> Path:
     return destination
 
 
+def _snapshot_flow_files(builddir: Path):
+    result = {}
+    for path in builddir.rglob("*"):
+        if path.is_file() or path.is_symlink():
+            stat = path.lstat()
+            result[str(path.relative_to(builddir))] = (
+                stat.st_mode,
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            )
+    return result
+
+
+def _destination_state(path: Path):
+    try:
+        stat = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_mode, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
     def __init__(self, *legacy_args):
         # Temporary construction support for legacy inspection.
@@ -229,6 +255,9 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         parser.add_argument("-s", "--structure", choices=["flat", "hierarchy"], default="hierarchy")
 
     def describe(self, context, config, project, build_dir):
+        self._before_generators = _snapshot_flow_files(build_dir.resolve())
+        output = context.cli.args.archivefile or build_dir / f"{project.name}.zip"
+        self._archive_before_generators = _destination_state(output)
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
     def run(self, context, config, project, info):
@@ -246,6 +275,21 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         files = project.files(usage="implementation")
         protected = {reference.path.resolve() for reference in project.files(view="source")}
         protected.update(reference.path.resolve() for reference in project.files())
+        ip_files = [file for file in files if kind(file, "quartusipfile") or kind(file, "quartusqsysfile")]
+        declared_sources = {reference.path.resolve() for reference in project.files(view="source")}
+
+        def staging_paths():
+            return {path.resolve() for path in owned_input_and_tool_paths(ip_files, declared_sources)}
+
+        protected.update(staging_paths())
+        # A Generator owns its dedicated output directory even for side products
+        # that are intentionally not registered in the Project Model.
+        generator_dirs = [(builddir / name).resolve() for name, _, _ in GeneratorFactory.get_ordered_generators()]
+
+        def is_generator_output(path):
+            resolved = path.resolve()
+            return path.exists() and any(resolved.is_relative_to(directory) for directory in generator_dirs)
+
         marker = builddir / ".simplhdl-quartus-export.json"
         if marker.is_symlink() or marker.resolve() in protected:
             raise FlowError(f"Unsafe export ownership record: {marker}")
@@ -256,6 +300,16 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
                 record = json.loads(marker.read_text())
                 if record.get("plugin") != "simplhdl.quartus-export" or not isinstance(record.get("files"), dict):
                     raise ValueError("invalid record")
+                for key in ("vendor_outputs", "generator_outputs"):
+                    names = record.get(key, [])
+                    if not isinstance(names, list) or any(
+                        not isinstance(name, str)
+                        or not Path(name).parts
+                        or Path(name).is_absolute()
+                        or ".." in Path(name).parts
+                        for name in names
+                    ):
+                        raise ValueError("invalid recorded outputs")
             except (OSError, ValueError, AttributeError) as exc:
                 raise FlowError(f"Unknown ownership of {marker}") from exc
         else:
@@ -279,6 +333,23 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
 
         def save():
             marker.write_text(json.dumps(record))
+
+        current = _snapshot_flow_files(builddir)
+        changed = {name for name, state in current.items() if self._before_generators.get(name) != state}
+        changed -= {"simplhdl.log", ".simplhdl-quartus-export-log.json"}
+        record["generator_outputs"] = sorted(set(record.get("generator_outputs", ())) | changed)
+
+        def produced_paths():
+            names = (*record.get("vendor_outputs", ()), *record.get("generator_outputs", ()))
+            return {(builddir / name).resolve() for name in names}
+
+        def snapshot():
+            return _snapshot_flow_files(builddir)
+
+        def remember_vendor_outputs(before):
+            after = snapshot()
+            changed = {name for name, state in after.items() if before.get(name) != state}
+            record["vendor_outputs"] = sorted(set(record.get("vendor_outputs", ())) | changed)
 
         excluded = ("quartusqsffile", "hdlsearchpath", "quartusipfile", "quartusqsysfile")
         roots = [
@@ -309,10 +380,23 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             check_destination(destination)
         outputs = [builddir / "project.tcl", builddir / "run.tcl", builddir / "quartus.log"]
         output = args.archivefile if args.archivefile else builddir / f"{project.name}.zip"
+        before_generators = (
+            self._archive_before_generators
+            if args.archivefile
+            else self._before_generators.get(str(output.relative_to(builddir)))
+        )
         if not output.parent.exists():
             raise FileNotFoundError(f"Output directory {output.parent.resolve()} does not exist")
-        if output.resolve() in protected or output.is_symlink() or (output.exists() and output.stat().st_nlink != 1):
+        if (
+            output.resolve() in protected
+            or output.resolve() in produced_paths()
+            or _destination_state(output) != before_generators
+            or output.is_symlink()
+            or is_generator_output(output)
+            or (output.exists() and output.stat().st_nlink != 1)
+        ):
             raise FlowError(f"Unsafe export archive: {output}")
+        initial_output = _destination_state(output)
         reserved = [marker, builddir / "simplhdl.log", builddir / ".simplhdl-quartus-export-log.json"]
         if output.resolve() in {path.resolve() for path in [*reserved, *outputs, *destinations]}:
             raise FlowError(f"Export archive collides with another output: {output}")
@@ -345,6 +429,7 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
 
         # Query membership is stable, but each query creates new reference wrappers.
         path_map = {(file.path.resolve(), file.file_type, file.library): paths[id(file)] for file in files}
+        before = snapshot()
         try:
             prepared = prepare_quartus_project(
                 context,
@@ -353,6 +438,7 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
                 path_for=lambda file: path_map[(file.path.resolve(), file.file_type, file.library)],
             )
         finally:
+            remember_vendor_outputs(before)
             for path in outputs[:2]:
                 if path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1:
                     record["files"][str(path)] = stamp(path)
@@ -363,16 +449,35 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         for path in outputs[:2]:
             if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
                 raise FlowError(f"Unsafe export output: {path}")
-        _invoke_quartus(
-            ["quartus_sh", "-t", "run.tcl", "project", "-project", project.name],
-            project_view=project,
-            cwd=builddir,
-            output=True,
-            log=builddir / "quartus.log",
-        )
+        before = snapshot()
+        try:
+            _invoke_quartus(
+                ["quartus_sh", "-t", "run.tcl", "project", "-project", project.name],
+                project_view=project,
+                cwd=builddir,
+                output=True,
+                log=builddir / "quartus.log",
+            )
+        finally:
+            remember_vendor_outputs(before)
+            save()
         if outputs[2].exists():
             record["files"][str(outputs[2])] = stamp(outputs[2])
             save()
+        vendor_project_files = {builddir / f"{project.name}.qsf", builddir / f"{project.name}.qpf"}
+
+        def check_archive_destination():
+            current_protected = protected | staging_paths() | produced_paths() | vendor_project_files
+            if (
+                output.resolve() in current_protected
+                or output.is_symlink()
+                or is_generator_output(output)
+                or (output.exists() and (not output.is_file() or output.stat().st_nlink != 1))
+                or _destination_state(output) != initial_output
+            ):
+                raise FlowError(f"Export archive collides with a current input or output: {output}")
+
+        check_archive_destination()
         with tempfile.NamedTemporaryFile(
             prefix=".simplhdl-export-", suffix=".zip", dir=builddir.parent, delete=False
         ) as temp:
@@ -383,6 +488,7 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
                 for file in builddir.rglob("*"):
                     if file.is_file() and file != output.resolve():
                         zipf.write(file, arcname=Path(output.stem) / file.relative_to(builddir))
+            check_archive_destination()
             shutil.move(temporary, output)
         finally:
             temporary.unlink(missing_ok=True)

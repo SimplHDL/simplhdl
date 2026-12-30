@@ -176,6 +176,20 @@ def check_tool_workspaces(records, forbidden=()) -> None:
         _check_workspace(owner.parent / recorded["workspace"], owner, source, forbidden)
 
 
+def owned_input_and_tool_paths(references, forbidden=()):
+    """Return Quartus-owned staged paths and their related source inputs."""
+    paths = set()
+    for owner, source in tool_workspaces(references, forbidden):
+        recorded = _read_owner(owner, source)
+        paths.add(owner)
+        for name in recorded["files"]:
+            paths.add(owner.parent / name)
+            if source.suffix.lower() != ".zip":
+                paths.add(source.parent / name)
+        paths.update(owner.parent / name for name in recorded.get("tool_paths", []))
+    return paths
+
+
 def simulation_spd_choice(owner: Path, source: Path) -> str | None:
     return _read_owner(owner, source).get("simulation_spd")
 
