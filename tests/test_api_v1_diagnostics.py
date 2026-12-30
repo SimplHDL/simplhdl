@@ -6,7 +6,17 @@ from importlib.metadata import EntryPoint
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import DiagnosticLocation, Flow, FlowInfo, Parser, RunContext, SourceLocation
+from simplhdl.api.v1 import (
+    DiagnosticLocation,
+    DiagnosticRegistry,
+    DiagnosticReporter,
+    Fileset,
+    Flow,
+    FlowInfo,
+    Parser,
+    RunContext,
+    SourceLocation,
+)
 from simplhdl.api.v1 import DiagnosticFailure
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
@@ -102,6 +112,32 @@ def test_diagnostic_scopes_register_and_configure_independently():
     assert [item.message for item in second.diagnostics.diagnostics] == ["second"]
 
 
+def test_unmatched_overrides_warn_after_diagnostic_registration():
+    context = RunContext(severity_overrides={"missing.id": "info", "absent.*": "warning", "late.*": "error"})
+    assert not context.diagnostics.diagnostics
+    context.diagnostic_registry.register("late.found", default_severity="warning")
+    result = context.diagnostics.validate_overrides()
+    assert result.can_continue
+    assert len(result.diagnostics) == 2
+    assert all(item.severity == "warning" for item in result.diagnostics)
+    assert {item.message for item in result.diagnostics} == {
+        "No registered diagnostic matches severity override 'missing.id'",
+        "No registered diagnostic matches severity override 'absent.*'",
+    }
+
+
+def test_standalone_diagnostic_scope_can_promote_unmatched_override_warning():
+    registry = DiagnosticRegistry()
+    reporter = DiagnosticReporter(
+        registry, severity_overrides={"unknown.*": "warning", "simplhdl.unmatched_severity_override": "error"}
+    )
+    result = reporter.validate_overrides()
+    assert not result.can_continue
+    assert len(result.diagnostics) == 1
+    assert result.diagnostics[0].severity == "error"
+    assert "unknown.*" in result.diagnostics[0].message
+
+
 def test_cli_promotion_prevents_later_lifecycle_stages(tmp_path, monkeypatch, capsys):
     events = []
 
@@ -127,6 +163,85 @@ def test_cli_promotion_prevents_later_lifecycle_stages(tmp_path, monkeypatch, ca
     output = capsys.readouterr()
     assert (output.out + output.err).count("promoted message") == 1
     assert len(events) == 1 and events[0].severity == "error"
+
+
+@pytest.mark.parametrize("promotion", [None, "simplhdl.unmatched_severity_override", "simplhdl.*"])
+def test_cli_reports_unmatched_overrides_and_can_promote_them(tmp_path, monkeypatch, capsys, promotion):
+    events = []
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("known.late", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            events.append("recognize")
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    options = [
+        "--diagnostic-severity",
+        "unknown.id=info",
+        "--diagnostic-severity",
+        "unknown.namespace.*=warning",
+        "--diagnostic-severity",
+        "known.*=info",
+    ]
+    if promotion:
+        options += ["--diagnostic-severity", f"{promotion}=error"]
+    monkeypatch.setattr(sys, "argv", sys.argv[:1] + options + sys.argv[1:])
+    assert main() == (1 if promotion else None)
+    output = capsys.readouterr().err
+    assert output.count("severity override 'unknown.id'") == 1
+    assert output.count("severity override 'unknown.namespace.*'") == 1
+    assert "severity override 'known.*'" not in output
+    assert ("error:" if promotion else "warning:") in output
+    assert events == ([] if promotion else ["recognize", "flow"])
+
+
+def test_unrelated_entry_point_import_failure_does_not_block_healthy_flow(tmp_path, monkeypatch, caplog):
+    events = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            events.append("parse")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    entries = [
+        EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in ("broken", "parser", "test")
+    ]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    load_healthy = EntryPoint.load
+
+    def load(entry):
+        if entry.name == "broken":
+            raise ImportError("missing optional dependency")
+        return load_healthy(entry)
+
+    monkeypatch.setattr(EntryPoint, "load", load)
+    assert main() is None
+    assert events == ["parse", "flow"]
+    assert "missing optional dependency" in caplog.text
 
 
 def test_duplicate_registration_fails_before_project_creation(tmp_path, monkeypatch, capsys):
@@ -182,6 +297,10 @@ def test_model_validation_result_reports_cycle_and_stops_flow(tmp_path, monkeypa
     assert len(result.diagnostics) == 1
     assert result.diagnostics[0].severity == "error"
     assert "Cyclic dependency found" in result.diagnostics[0].message
+    locations = result.diagnostics[0].locations
+    assert all(isinstance(location.model_object, Fileset) for location in locations)
+    assert {location.model_object.name for location in locations} == {"first", "second"}
+    assert all(location.source_location is None for location in locations)
 
 
 def test_model_cycle_cannot_be_demoted_by_cli(tmp_path, monkeypatch, capsys):
@@ -232,22 +351,24 @@ def test_unregistered_emission_is_a_reported_plugin_failure(tmp_path, monkeypatc
     assert not events
 
 
-def test_plugin_loading_failure_has_structured_pre_project_diagnostic(monkeypatch):
+def test_plugin_registration_failure_has_structured_pre_project_diagnostic(monkeypatch):
     entry = EntryPoint(name="broken", value="tests:broken", group="simplhdl.plugins")
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
 
-    def fail_load(entry):
-        raise RuntimeError("import failed")
+    class BrokenParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            raise RuntimeError("registration failed")
 
-    monkeypatch.setattr(EntryPoint, "load", fail_load)
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: BrokenParser)
     context = RunContext()
     with pytest.raises(DiagnosticFailure):
         load_plugins(context)
     (diagnostic,) = context.diagnostics.diagnostics
     assert diagnostic.severity == "fatal"
-    assert "broken" in diagnostic.message and "import failed" in diagnostic.message
+    assert "broken" in diagnostic.message and "registration failed" in diagnostic.message
 
 
 def test_edit_success_exposes_empty_validation_result(tmp_path, monkeypatch):

@@ -17,6 +17,14 @@ class ProjectError(Exception):
     pass
 
 
+class ProjectCycleError(ProjectError):
+    """A dependency cycle with its participating core model objects."""
+
+    def __init__(self, message: str, objects: tuple[object, ...]) -> None:
+        super().__init__(message)
+        self.objects = objects
+
+
 class _ProjectSingleton(type):
     """Keep one project instance until its state is explicitly reset."""
 

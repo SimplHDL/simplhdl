@@ -406,6 +406,23 @@ class DiagnosticReporter:
                 raise ValueError(f"Invalid diagnostic severity setting: {pattern}={severity}")
         self._overrides.update(overrides)
 
+    def validate_overrides(self) -> ValidationResult:
+        """Report unmatched overrides after all diagnostic definitions have been registered.
+
+        Call once after registration and configuration are complete for this scope. The
+        returned result contains only diagnostics produced by this check.
+        """
+        diagnostics = []
+        for pattern in self._overrides:
+            if not self.registry.matches(pattern):
+                diagnostics.append(
+                    self.emit(
+                        "simplhdl.unmatched_severity_override",
+                        message=f"No registered diagnostic matches severity override '{pattern}'",
+                    )
+                )
+        return ValidationResult(diagnostics)
+
     @property
     def diagnostics(self) -> Sequence[Diagnostic]:
         """Diagnostics emitted in this scope, in reporting order."""
@@ -488,13 +505,18 @@ class DiagnosticRegistry:
     or a per-run context.
     User severity overrides are core configuration because they can apply across plugins.
     Emitting an unregistered identifier is a plugin error; the core does not silently register it or invent a
-    severity. Warning for unmatched overrides is planned but not yet implemented. Related plugins may share a namespace,
+    severity. Unmatched overrides warn when checked after registration. Related plugins may share a namespace,
     but each complete identifier is registered only once; multiple plugins may emit that registered diagnostic.
     Namespace allocation is still under review.
     """
 
     def __init__(self) -> None:
-        self._definitions: dict[str, str] = {}
+        self._definitions: dict[str, str] = {
+            "simplhdl.plugin_registration": "fatal",
+            "simplhdl.plugin_error": "fatal",
+            "simplhdl.model_validation": "error",
+            "simplhdl.unmatched_severity_override": "warning",
+        }
 
     def register(self, identifier: str, *, default_severity: str) -> None:
         """Register a diagnostic identifier and its default severity.
@@ -515,6 +537,12 @@ class DiagnosticRegistry:
             return self._definitions[identifier]
         except KeyError as exc:
             raise ValueError(f"Unregistered diagnostic identifier: {identifier}") from exc
+
+    def matches(self, pattern: str) -> bool:
+        """Whether an identifier or dotted namespace wildcard matches a registered definition."""
+        if pattern.endswith(".*"):
+            return any(identifier.startswith(pattern[:-1]) for identifier in self._definitions)
+        return pattern in self._definitions
 
 
 class RunContext:
@@ -565,9 +593,6 @@ class RunContext:
     ) -> None:
         self.cli = CliArguments(args or Namespace())
         self.diagnostic_registry = DiagnosticRegistry()
-        self.diagnostic_registry.register("simplhdl.plugin_registration", default_severity="fatal")
-        self.diagnostic_registry.register("simplhdl.plugin_error", default_severity="fatal")
-        self.diagnostic_registry.register("simplhdl.model_validation", default_severity="error")
         self.diagnostics = DiagnosticReporter(
             self.diagnostic_registry, sink=sink, severity_overrides=severity_overrides
         )

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Type
 import networkx as nx
 
 from .files import filter_files
-from .project import ProjectError
+from .project import ProjectCycleError
 from .fileset import FileOrder, FilesetOrder
 
 if TYPE_CHECKING:
@@ -116,14 +116,14 @@ class Design:
             cycle_edges = nx.find_cycle(self._filesets)
             # Format the cycle into a human-readable string like "A -> C -> A"
             path = " -> ".join(str(u) for u, v in cycle_edges) + f" -> {cycle_edges[0][0]}"
-            raise ProjectError(f"Cyclic dependency found: {path}")
+            raise ProjectCycleError(f"Cyclic dependency found: {path}", tuple(u for u, _ in cycle_edges))
         is_dag_file = nx.is_directed_acyclic_graph(self._files)
         logger.debug(f"Files DAG check: {is_dag_file}")
         if not is_dag_file:
             cycle_edges = nx.find_cycle(self._files)
             # Format the cycle into a human-readable string like "A -> C -> A"
             path = " -> ".join(str(u) for u, v in cycle_edges) + f" -> {cycle_edges[0][0]}"
-            raise ProjectError(f"Cyclic dependency found: {path}")
+            raise ProjectCycleError(f"Cyclic dependency found: {path}", tuple(u for u, _ in cycle_edges))
 
     def elaborate(self) -> None:
         """

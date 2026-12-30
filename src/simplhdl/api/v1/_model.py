@@ -8,10 +8,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import EditSession, FileReference, Fileset, Project, ValidationResult
+from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
 from ...project.files import File, FileFactory, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
-from ...project.project import ProjectError
+from ...project.project import ProjectCycleError, ProjectError
 
 
 class _EditSession(EditSession):
@@ -123,7 +123,14 @@ class ProjectView(Project):
             self._core.elaborate()
             self._core.validate()
         except ProjectError as exc:
-            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc))
+            locations = []
+            if isinstance(exc, ProjectCycleError):
+                for obj in exc.objects:
+                    if isinstance(obj, CoreFileset):
+                        locations.append(DiagnosticLocation(model_object=_Fileset(self, obj)))
+                    elif isinstance(obj, File):
+                        locations.append(DiagnosticLocation(model_object=_Reference(self, obj)))
+            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
         return ValidationResult(self._context.diagnostics.diagnostics[start:])
 
     def check_healthy(self):

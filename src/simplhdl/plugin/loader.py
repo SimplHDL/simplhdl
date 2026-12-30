@@ -49,9 +49,15 @@ def load_external_plugins(context: RunContext | None = None) -> None:
     """
     for plugin in get_external_plugins("simplhdl.plugins"):
         try:
-            # 1. Load the class/function explicitly
             PluginClass = plugin.load()
+        except Exception as e:
+            # An unloadable entry point has no knowable API version. Preserve the
+            # legacy migration behavior rather than disabling unrelated workflows.
+            logger.error(f"Failed to load plugin {plugin.name}: {e}")
+            logger.debug("Plugin load failed", exc_info=True)
+            continue
 
+        try:
             # 2. Check if the class inherits from the expected base (GeneratorBase)
             # You might need to import GeneratorBase here for the check.
             if not issubclass(PluginClass, (ParserBase, GeneratorBase, FlowBase, Parser, Generator, Flow)):

@@ -50,6 +50,8 @@ def main():
                 context.diagnostics.configure({pattern: severity})
             except ValueError as exc:
                 raise ProjectError(str(exc)) from exc
+        context.diagnostics.validate_overrides()
+        context.check_diagnostics()
         levels = [logging.INFO, logging.DEBUG, logging.NOTSET]
         level = levels[min(args.verbose, len(levels) - 1)]
         if level < logging.INFO:
