@@ -59,7 +59,9 @@ class Simplhdl:
         return project
 
     def run(self):
-        builddir = self.builddir.joinpath(self.args.flow)
+        # Keep the caller's path spelling (including symlinks), but supply absolute
+        # directories to both legacy and v1 plugins.
+        builddir = self.builddir.absolute().joinpath(self.args.flow)
         project = self.create_project(builddir)
         if self.args.flow == "run" and getattr(self.args, "target", None) and not getattr(self.args, "list", None):
             target = project.get_target(self.args.target)
@@ -138,7 +140,8 @@ class Simplhdl:
                     args._simplhdl_explicit.add(name)
             self.args = args
             self.context.cli = CliArguments(args)
-            builddir = args.outputdir / args.flow
+            # Relative Target output roots belong to the Target's working context.
+            builddir = args.outputdir.absolute() / args.flow
             project.buildDir = builddir
             self.run_prepared_flow(project, builddir)
 
