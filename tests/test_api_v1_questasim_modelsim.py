@@ -116,6 +116,91 @@ def test_questasim_info_prints_the_prepared_project(tmp_path, monkeypatch, capsy
     assert "FEATURE" in output
 
 
+def test_questasim_info_inspects_generated_views_without_repeating_generators(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: smoke\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; else touch tool-invoked; fi\n')
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    calls = []
+
+    class Replace(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            calls.append("run")
+            original = project.files()[0]
+            generated = generator_dir / "generated.sv"
+            generated.write_text("module top; endmodule\n")
+            with project.edit():
+                project.add_generated_file(
+                    generated,
+                    fileset=original.fileset,
+                    file_type="systemverilogfile",
+                    replaces=original,
+                    inputs=[original],
+                )
+
+    classes = {"simplhdl_parser": SimplHdlParser, "replace": Replace, "questasim": QuestaSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--info"]
+    )
+
+    assert main() is None
+    output = "".join(capsys.readouterr().out.split())
+    build = tmp_path / "build/questasim"
+    assert "SOURCEFILES:" in output and "ACTIVEFILES:" in output
+    source_view, active_view = output.split("ACTIVEFILES:", 1)
+    assert str(source) in source_view
+    assert str(build / "replace/generated.sv") in active_view
+    assert str(source) not in active_view
+    assert calls == ["run"]
+    assert source.read_text() == "module top; endmodule\n"
+    assert (build / "files.png").is_file() and (build / "filesets.png").is_file()
+    assert (build / "simplhdl.log").is_file()
+    assert not (build / "tool-invoked").exists()
+
+
+def test_questasim_clean_takes_precedence_over_info(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text(
+        '#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; else printf "%s\\n" "$@" > qrun.args; fi\n'
+    )
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "questasim": QuestaSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--info", "--clean"],
+    )
+
+    assert main() is None
+    build = tmp_path / "build/questasim"
+    assert (build / "qrun.args").read_text().splitlines() == ["-clean"]
+    assert not (build / "files.png").exists()
+
+
 def test_modelsim_cli_compiles_ordered_generated_inputs_and_settings(tmp_path, monkeypatch):
     (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: first\nfiles: [child.vhd]\n")
     (tmp_path / "child.vhd").write_text("entity child is end;\n")

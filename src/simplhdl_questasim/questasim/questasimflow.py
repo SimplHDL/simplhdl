@@ -418,8 +418,9 @@ class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
         self.version = self.get_qrun_version()
         files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile", "cfile", "cppfile")
         self.cocotb = SiemensCocotb(self, files)
-        if self.args.info:
-            raise FlowError("QuestaSim --info requires the API v1 inspection migration")
+        if self.args.info and not self.args.clean:
+            Inspector(project).print_info(self.builddir)
+            return
         ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
         outputs = [self.builddir / name for name in (qrunfile, "vsim-run.do", "modelsim.tcl", "visualizer.tcl")]
         if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
