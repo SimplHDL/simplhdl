@@ -327,9 +327,16 @@ class ProjectView(Project):
         if usage is not None:
             reference._file.usedin = list(usage)
         if "library" in fields:
+            core_library = None
+            if library is not None:
+                design = self._core.defaultDesign
+                core_library = next((item for item in design.libraries if item.name == library), None)
+                if core_library is None:
+                    core_library = Library(library)
+                    design.add_library(core_library)
             reference._file._v1_library = library
             if hasattr(reference._file, "_library"):
-                reference._file._library = Library(library) if library is not None else None
+                reference._file._library = core_library
 
     def add_generated_file(
         self,

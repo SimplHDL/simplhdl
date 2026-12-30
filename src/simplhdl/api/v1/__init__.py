@@ -865,11 +865,13 @@ class FileType:
         Args:
             name: Type identifier to register.
             parents: More general type identifiers, if any.
-            default_usage: Non-empty override, or None to inherit the parent default or use the base default.
+            default_usage: One usage string, a non-empty collection, or None to inherit or use the base default.
             properties: Optional mapping of property names to provisional definitions.
         """
         self.name = str.__str__(name)
         self.parents = tuple(str.__str__(parent) for parent in parents)
+        if isinstance(default_usage, str):
+            default_usage = (default_usage,)
         self.default_usage = None if default_usage is None else frozenset(str.__str__(item) for item in default_usage)
         if self.default_usage is not None and not self.default_usage:
             raise ValueError("File type usage must not be empty")

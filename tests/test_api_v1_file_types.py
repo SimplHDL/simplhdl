@@ -213,6 +213,49 @@ def test_usage_defaults_overrides_and_empty_values(tmp_path, monkeypatch):
     ]
 
 
+def test_single_string_usage_through_type_defaults_add_and_update(tmp_path, monkeypatch):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    observed = []
+
+    class TypeParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("plugin.parent", default_usage="simulation"))
+            context.file_types.register(FileType("plugin.child", parents=["plugin.parent"]))
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(tmp_path / "inherited", file_type="plugin.child")
+                fileset.add_file(tmp_path / "explicit", file_type="plugin.child", usage="simulation")
+                updated = fileset.add_file(tmp_path / "updated", usage="implementation")
+                project.update_file(updated, usage="simulation")
+
+    class TypeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend((ref.path.name, set(ref.usage)) for ref in project.files(usage="simulation"))
+
+    classes = {"parser": TypeParser, "type-test": TypeFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "type-test"])
+
+    assert main() is None
+    assert observed == [
+        ("inherited", {"simulation"}),
+        ("explicit", {"simulation"}),
+        ("updated", {"simulation"}),
+    ]
+
+
 def test_core_type_properties_and_plugin_specialization_share_legacy_file(tmp_path, monkeypatch):
     from simplhdl.plugin.flow import FlowBase
     from simplhdl.project.files import HdlFile
@@ -256,6 +299,119 @@ def test_core_type_properties_and_plugin_specialization_share_legacy_file(tmp_pa
 
     assert main() is None
     assert observed == [(True, False, "next")]
+
+
+def test_updated_libraries_are_visible_to_legacy_flows_without_duplicates(tmp_path, monkeypatch):
+    from simplhdl.plugin.flow import FlowBase
+
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    observed = []
+
+    class TypeParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs", library="work")
+                changed = fileset.add_file(tmp_path / "changed.sv", file_type="systemverilogfile", library="first")
+                fallback = fileset.add_file(tmp_path / "fallback.sv", file_type="systemverilogfile")
+                generic = fileset.add_file(tmp_path / "generic")
+                project.update_file(changed, library="next")
+                project.update_file(changed, library="next")
+                project.update_file(generic, library="generic-library")
+                project.update_file(generic, library="generic-library")
+                project.update_file(fallback, library="temporary")
+                project.update_file(fallback, library=None)
+                assert fallback.library == "work"
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy-types")
+
+        def run(self):
+            files = list(self.get_files())
+            observed.append(
+                (
+                    [file.library.name for file in files[:2]],
+                    [library.name for library in self.project.defaultDesign.libraries],
+                )
+            )
+
+    classes = {"parser": TypeParser, "legacy-types": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-types"]
+    )
+
+    assert main() is None
+    file_libraries, registered_libraries = observed[0]
+    assert file_libraries == ["next", "work"]
+    assert registered_libraries.count("next") == 1
+    assert registered_libraries.count("generic-library") == 1
+    assert registered_libraries.count("temporary") == 1
+    assert registered_libraries.count("work") == 1
+
+
+def test_update_reuses_existing_library_metadata_from_legacy_parser(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Generator
+    from simplhdl.plugin.flow import FlowBase
+    from simplhdl.plugin.parser import ParserBase
+    from simplhdl.project.attributes import Library
+    from simplhdl.project.files import SystemVerilogFile
+    from simplhdl.project.fileset import Fileset
+
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    library_path = tmp_path / "precompiled"
+    library_path.mkdir()
+    observed = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_library(Library("precompiled", path=library_path, external=True))
+            fileset = Fileset("legacy-inputs")
+            fileset.add_file(SystemVerilogFile(tmp_path / "source.sv"))
+            return fileset
+
+    class TypeGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit():
+                project.update_file(project.files()[0], library="precompiled")
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy-types")
+
+        def run(self):
+            library = next(iter(self.get_files())).library
+            names = [item.name for item in self.project.defaultDesign.libraries]
+            observed.append((library.name, library.path, library.external, names.count("precompiled")))
+
+    classes = {"parser": LegacyParser, "generator": TypeGenerator, "legacy-types": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-types"]
+    )
+
+    assert main() is None
+    assert observed == [("precompiled", library_path, True, 1)]
 
 
 def test_type_definition_snapshots_and_provisional_multiple_parent_resolution():
