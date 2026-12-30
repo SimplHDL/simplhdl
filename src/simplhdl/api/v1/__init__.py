@@ -472,7 +472,8 @@ class DiagnosticReporter:
         """Report unmatched overrides after all diagnostic definitions have been registered.
 
         Call once after registration and configuration are complete for this scope. The
-        returned result contains only diagnostics produced by this check.
+        returned result contains only diagnostics produced by this check, but its continuation
+        status also reflects any earlier effective error or fatal diagnostic in the scope.
         """
         diagnostics = []
         for pattern in self._overrides:
@@ -483,7 +484,7 @@ class DiagnosticReporter:
                         message=f"No registered diagnostic matches severity override '{pattern}'",
                     )
                 )
-        return ValidationResult(diagnostics)
+        return ValidationResult(diagnostics, can_continue=not self.failed)
 
     @property
     def diagnostics(self) -> Sequence[Diagnostic]:
@@ -691,14 +692,18 @@ class ValidationResult:
     Attributes:
         diagnostics: Diagnostics produced by validation.
         can_continue: Whether execution can continue after validation.
+
+    Args:
+        diagnostics: Diagnostics produced by this validation.
+        can_continue: Whether earlier failures permit continuation, independently of these diagnostics.
     """
 
     diagnostics: Sequence[Diagnostic]
     can_continue: bool
 
-    def __init__(self, diagnostics: Sequence[Diagnostic] = ()) -> None:
+    def __init__(self, diagnostics: Sequence[Diagnostic] = (), *, can_continue: bool = True) -> None:
         self.diagnostics = tuple(diagnostics)
-        self.can_continue = not any(item.severity in ("error", "fatal") for item in self.diagnostics)
+        self.can_continue = can_continue and not any(item.severity in ("error", "fatal") for item in self.diagnostics)
 
 
 class EditSession:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Thread
 
 import pytest
 
@@ -10,9 +10,127 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase
 from simplhdl.plugin.generator import GeneratorBase
+from simplhdl.plugin.parser import ParserBase
+from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import ProjectError
 
 from tests.test_api_v1_diagnostics import install_plugins
+
+
+def test_legacy_generator_can_join_worker_modifying_project(tmp_path, monkeypatch):
+    finished = Event()
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class LegacyGenerator(GeneratorBase):
+        def run(self, flow):
+            def worker():
+                try:
+                    self.project.defines["worker"] = "done"
+                finally:
+                    finished.set()
+
+            thread = Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(timeout=1)
+            assert not thread.is_alive(), "joined worker must not be blocked by its hook"
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(project.defines["worker"])
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "legacy": LegacyGenerator, "test": TestFlow})
+    try:
+        assert main() is None
+        assert observed == ["done"]
+    finally:
+        assert finished.wait(5)
+
+
+def test_legacy_parser_and_flow_can_join_model_workers(tmp_path, monkeypatch):
+    observed = []
+
+    def joined_write(project, name):
+        thread = Thread(target=lambda: project.defines.__setitem__(name, "done"), daemon=True)
+        thread.start()
+        thread.join(timeout=1)
+        assert not thread.is_alive(), "joined worker must not be blocked by its hook"
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            joined_write(project, "parser")
+            return Fileset("inputs")
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            joined_write(self.project, "flow")
+            observed.append(dict(self.project.defines))
+
+    install_plugins(monkeypatch, tmp_path, {"parser": LegacyParser, "test": LegacyFlow})
+    assert main() is None
+    assert observed == [{"parser": "done", "flow": "done"}]
+
+
+def test_validation_results_do_not_allow_continuation_after_fatal_diagnostic(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("test.abort", default_severity="fatal")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                predecessor = fileset.add_file(tmp_path / "predecessor.sv")
+                project.add_generated_file(
+                    tmp_path / "generated.sv", fileset=fileset, file_type="systemverilogfile", after=[predecessor]
+                )
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            generated = project.files(generated=True)[0]
+            context.diagnostics.emit("test.abort", message="stop")
+            empty_plan = project.validate_compile_plan([])
+            incomplete_plan = project.validate_compile_plan([generated])
+            overrides = context.diagnostics.validate_overrides()
+            with pytest.raises(ProjectError):
+                with project.edit():
+                    project.defines["late"] = True
+            observed.extend([empty_plan, incomplete_plan, overrides])
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pytest.fail("fatal diagnostic must stop the flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    assert len(observed) == 3
+    assert all(not result.can_continue for result in observed)
+    assert not observed[0].diagnostics and not observed[2].diagnostics
+    assert any("predecessor.sv" in diagnostic.message for diagnostic in observed[1].diagnostics)
 
 
 def test_nested_edits_share_the_outer_validation(tmp_path, monkeypatch):
@@ -372,14 +490,8 @@ def test_failed_edit_rejects_a_waiting_peer(tmp_path, monkeypatch):
     assert peer_finished.is_set()
 
 
-def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monkeypatch):
-    ready, attempted = Event(), Event()
+def test_legacy_generator_can_join_worker_using_v1_model(tmp_path, monkeypatch):
     state = {}
-
-    def read():
-        assert ready.wait(5)
-        attempted.set()
-        return state["project"].defines["state"]
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -393,24 +505,26 @@ def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monk
     class LegacyGenerator(GeneratorBase):
         def run(self, flow):
             self.project.defines["state"] = "partial"
-            ready.set()
-            assert attempted.wait(5)
-            self.project.defines["state"] = "complete"
+
+            def worker():
+                with state["project"].edit():
+                    assert state["project"].defines["state"] == "partial"
+                    state["project"].defines["state"] = "complete"
+
+            thread = Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(timeout=1)
+            assert not thread.is_alive()
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"default"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            state["observed"] = state["future"].result(timeout=5)
+            state["observed"] = project.defines["state"]
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "legacy": LegacyGenerator, "test": TestFlow})
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        state["future"] = pool.submit(read)
-        try:
-            assert main() is None
-        finally:
-            ready.set()
+    assert main() is None
     assert state["observed"] == "complete"
 
 

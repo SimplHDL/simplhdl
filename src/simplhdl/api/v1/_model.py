@@ -712,14 +712,15 @@ class ProjectView(Project):
 
     @contextmanager
     def legacy_execution(self):
-        """Temporarily serialize an unversioned hook against v1 model access."""
+        """Check a temporary legacy hook without holding the model lock across plugin code."""
         with self._lock:
             self.check_healthy()
-            try:
-                yield
-            except BaseException:
+        try:
+            yield
+        except BaseException:
+            with self._lock:
                 self._failed = True
-                raise
+            raise
 
     @contextmanager
     def generation(self, *, debug=False):
@@ -818,7 +819,10 @@ class ProjectView(Project):
                     "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc), cause=exc
                 )
             )
-        return ValidationResult(diagnostics)
+        return self._validation_result(diagnostics)
+
+    def _validation_result(self, diagnostics):
+        return ValidationResult(diagnostics, can_continue=not (self._failed or self._context.diagnostics.failed))
 
     def _validation_locations(self, exc):
         locations = []
@@ -856,8 +860,8 @@ class ProjectView(Project):
                 self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
             )
         self._pending_diagnostics.clear()
-        if self._context.diagnostics.failed:
-            return ValidationResult(diagnostics)
+        if self._failed or self._context.diagnostics.failed:
+            return self._validation_result(diagnostics)
         try:
             # Hierarchies must be acyclic before preparation can traverse them.
             # File cycles can be diagnosed after preparation has recorded all
@@ -893,7 +897,7 @@ class ProjectView(Project):
                     "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc)
                 )
             )
-        return ValidationResult(diagnostics)
+        return self._validation_result(diagnostics)
 
     def check_healthy(self):
         self._context.check_diagnostics()
@@ -1091,7 +1095,7 @@ class ProjectView(Project):
                             ],
                         )
                     )
-        return ValidationResult(diagnostics)
+        return self._validation_result(diagnostics)
 
     def add_generated_file(
         self,

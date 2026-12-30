@@ -95,10 +95,6 @@ class Simplhdl:
             with self.project_view.legacy_execution():
                 fileset = parser.parse(spec_path, project, self.args)
                 project.defaultDesign.add_fileset(fileset)
-        if not isinstance(parser, V1Parser):
-            with self.project_view.legacy_execution():
-                project.elaborate()
-                project.validate()
         self.project_view.validate()
         self.context.check_diagnostics()
         return project
@@ -294,9 +290,6 @@ class Simplhdl:
                     self.project_view.generator_completed()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
-        with self.project_view.legacy_execution():
-            flow.project.elaborate()
-
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)

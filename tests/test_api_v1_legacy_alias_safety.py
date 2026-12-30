@@ -1650,6 +1650,46 @@ def test_legacy_parser_model_is_validated_before_flow_description(tmp_path, monk
     assert "generated" in diagnostics.lower()
 
 
+def test_legacy_parser_fileset_cycle_reports_model_validation(tmp_path, monkeypatch, capsys):
+    events = []
+    contexts = []
+
+    class ProbeParser(Parser):
+        priority = 100
+
+        def recognize(self, context, config, requested):
+            contexts.append(context)
+            return None
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            first = Fileset("first")
+            second = Fileset("second")
+            first.add_fileset(second)
+            second.add_fileset(first)
+            return first
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            events.append("describe")
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+    install_plugins(monkeypatch, tmp_path, {"probe": ProbeParser, "parser": LegacyParser, "test": TestFlow})
+    assert main() == 1
+    assert not events
+    diagnostics = capsys.readouterr().err
+    assert "simplhdl.model_validation" in diagnostics
+    assert "cycle" in diagnostics.lower() or "cyclic" in diagnostics.lower()
+    assert "first" in diagnostics and "second" in diagnostics
+    assert "Unexpected run failure" not in diagnostics
+    (diagnostic,) = contexts[0].diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.model_validation" and diagnostic.severity == "error"
+    assert {location.model_object.name for location in diagnostic.locations} == {"first", "second"}
+
+
 def test_v1_file_validation_reports_unrepresentable_legacy_usage(tmp_path, monkeypatch, capsys):
     events = []
 

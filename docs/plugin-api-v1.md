@@ -87,6 +87,9 @@ validation result. Full validation diagnostics are available through the run con
 During migration, the temporary legacy adapter coordinates defines, parameters, generics, plusargs, project name and
 part, design top levels, hooks, targets, the build directory, and public Design, Fileset, and File operations with v1
 edits. It copies mutable inputs, guards supported nested built-in containers, and reports values it cannot safely isolate.
+Individual legacy operations are coordinated, but a legacy hook is not an implicit grouped edit: concurrent v1 reads
+may see its completed operations before the hook returns. Joined plugin workers can use the shared model without a
+plugin-managed lock; a conflicting legacy write during an active v1 edit is reported as an error.
 File provenance and Target references belonging to a different Project Model cannot be shared when they cannot be
 coordinated. The legacy `File.set_path_relative_to()` setting is process-global: it is coordinated with the current
 legacy Project, not isolated between independently active Projects. Avoid changing it while another Project is active.
@@ -665,8 +668,9 @@ before execution rather than silently ignoring the constraint or automatically a
 may omit predecessors without failing. How precompiled dependencies are represented is still under review.
 
 The core provides `project.validate_compile_plan(files)` for a flow's final selection. It returns a `ValidationResult`
-with diagnostics and a `can_continue` flag. Normal validation outcomes are not raised as exceptions; misuse and
-unexpected failures may raise exceptions. The flow remains responsible for tool-specific checks.
+with diagnostics and a `can_continue` flag. Its diagnostics describe this plan; `can_continue` is also false if the run
+has already failed. Normal validation outcomes are not raised as exceptions; misuse and unexpected failures may raise
+exceptions. The flow remains responsible for tool-specific checks.
 
 ```python
 result = project.validate_compile_plan(files)
