@@ -584,6 +584,8 @@ class DiagnosticRegistry:
             "simplhdl.invalid_config_option": "warning",
             "simplhdl.missing_required_option": "fatal",
             "simplhdl.invalid_plugin_config": "fatal",
+            "simplhdl.file_type_mapping_conflict": "error",
+            "simplhdl.unavailable_file_type": "warning",
         }
 
     def register(self, identifier: str, *, default_severity: str) -> None:
@@ -661,11 +663,11 @@ class RunContext:
         severity_overrides: Mapping[str, str] | None = None,
     ) -> None:
         self.cli = CliArguments(args or Namespace())
-        self.file_types = FileTypeRegistry()
         self.diagnostic_registry = DiagnosticRegistry()
         self.diagnostics = DiagnosticReporter(
             self.diagnostic_registry, sink=sink, severity_overrides=severity_overrides
         )
+        self.file_types = FileTypeRegistry(self.diagnostics)
         self.options = OptionResolver(self.diagnostics)
         self._plugin_config: dict[str, dict[str, dict[str, object]]] | None = None
 
@@ -673,6 +675,7 @@ class RunContext:
         """Stop execution if any effective error or fatal diagnostic has been emitted."""
         if self.diagnostics.failed:
             raise DiagnosticFailure
+        self.file_types._check_mapping_conflicts()
 
 
 class ValidationResult:
@@ -847,6 +850,7 @@ class Fileset:
         *,
         library: str | None = None,
         file_type: str | None = None,
+        detect_type: bool = True,
         usage: Sequence[str] | None = None,
         source_location: SourceLocation | None = None,
         order: float | None = None,
@@ -871,6 +875,7 @@ class Fileset:
             path: Absolute file or directory path. A parser resolves declarations according to its specification format.
             library: HDL library override, or None to use the fileset default.
             file_type: Explicit type identifier from the project specification, if supplied.
+            detect_type: Detect from the suffix if no type is supplied; False explicitly chooses unknown. Provisional.
             usage: Intended usages, such as simulation or implementation; file types provide defaults.
             source_location: Location of the file declaration, if available.
             order: Optional numeric compile-order override; lower values compile first. Conflicts with dependencies
@@ -964,18 +969,23 @@ class FileTypeRegistry:
     values, and get returns detached effective definitions. This is not a released contract.
 
     User configuration can alter default extension mappings and resolve competing default claims before mappings are
-    activated. Each effective extension maps to one canonical type; unresolved conflicts are errors. Different-length
+    activated. Plugins can use the provisional class hook ``register_file_types(registry)`` to register types before
+    parsing. The provisional core TOML table ``[file_types.extensions]`` maps quoted suffixes to type identifiers.
+    Each effective extension maps to one canonical type; unresolved conflicts are errors. Different-length
     suffixes can coexist, with the longest match used for discovery. The configuration format and plugin registration
     hook are still under review. A user mapping to an unregistered type produces a warning by default. Files relying on
     that mapping remain unknown when the type is unavailable; the core does not silently substitute another plugin's
     type. User mappings are core configuration because the effective mapping is shared across plugins.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, diagnostics: DiagnosticReporter | None = None) -> None:
         from ...project import files as core_files
 
+        self._diagnostics = diagnostics
         self._types: dict[str, FileType] = {}
         self._core_classes: dict[str, type] = {}
+        self._extension_defaults: dict[str, set[str]] = {}
+        self._extension_overrides: dict[str, str] = {}
         classes = [
             cls
             for cls in vars(core_files).values()
@@ -992,16 +1002,16 @@ class FileTypeRegistry:
                 properties["scope"] = FileProperty(cls.__dict__["_default_scope"], affects_compilation=True)
             self.register(FileType(name, parents=parents, default_usage=usage, properties=properties))
             self._core_classes[name] = cls
+        for suffix, cls in core_files.FileFactory._registered_extensions.items():
+            self._extension_defaults.setdefault(suffix.lower(), set()).add(cls.__name__.lower())
 
     def register(self, file_type: FileType, *, extensions: Sequence[str] = ()) -> None:
-        """Register a file type; extension mappings are not yet implemented.
+        """Register a file type and optional default suffix claims.
 
         Args:
             file_type: Type to register.
-            extensions: Reserved for future default filename suffix mappings; currently must be empty.
+            extensions: Filename suffixes this type claims by default. This syntax is provisional.
         """
-        if extensions:
-            raise NotImplementedError("Extension mapping is not implemented")
         name = str.__str__(file_type.name)
         parents = tuple(str.__str__(parent) for parent in file_type.parents)
         if not name or name in self._types:
@@ -1014,6 +1024,31 @@ class FileTypeRegistry:
             default_usage=file_type.default_usage,
             properties=file_type.properties,
         )
+        for suffix in extensions:
+            suffix = str.__str__(suffix).lower()
+            if not suffix:
+                raise ValueError("File type suffix must not be empty")
+            self._extension_defaults.setdefault(suffix, set()).add(name)
+
+    def _configure_extensions(self, mappings: Mapping[str, str]) -> None:
+        overrides = {}
+        for suffix, name in mappings.items():
+            if not isinstance(suffix, str) or not suffix or not isinstance(name, str) or not name:
+                raise ValueError("File type mappings require non-empty suffix and type strings")
+            normalized = suffix.lower()
+            if normalized in overrides:
+                raise ValueError(f"Duplicate file type mapping for {suffix!r}")
+            overrides[normalized] = name
+        self._extension_overrides = overrides
+
+    def _check_mapping_conflicts(self) -> None:
+        for suffix, claims in sorted(self._extension_defaults.items()):
+            if len(claims) > 1 and suffix not in self._extension_overrides:
+                message = f"Conflicting file type mappings for {suffix!r}: {', '.join(sorted(claims))}"
+                if self._diagnostics is None:
+                    raise ValueError(message)
+                self._diagnostics.emit("simplhdl.file_type_mapping_conflict", message=message)
+                raise DiagnosticFailure
 
     def get(self, name: str) -> FileType:
         """Return an effective, detached type definition; first declared parent wins conflicts.
@@ -1066,7 +1101,27 @@ class FileTypeRegistry:
         Returns:
             Registered type identifier, or None when unknown.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self._check_mapping_conflicts()
+        filename = Path(path).name.lower()
+        matches = [
+            suffix
+            for suffix in self._extension_defaults.keys() | self._extension_overrides.keys()
+            if filename.endswith(suffix)
+        ]
+        if not matches:
+            return None
+        suffix = max(matches, key=len)
+        name = self._extension_overrides.get(suffix)
+        if name is None:
+            name = next(iter(self._extension_defaults[suffix]))
+        if name not in self._types:
+            if self._diagnostics is not None:
+                self._diagnostics.emit(
+                    "simplhdl.unavailable_file_type",
+                    message=f"File type mapping for {suffix!r} names unavailable type {name!r}",
+                )
+            return None
+        return name
 
     def is_kind_of(self, file_type: str, parent: str) -> bool:
         """Check whether a registered type is the specified type or a specialization of it.
@@ -1332,7 +1387,8 @@ class Project:
 
         The current provisional implementation compares resolved path where possible, effective type, library,
         generated status, and properties marked as affecting compilation. Descriptive properties do not distinguish
-        uses. For each usage, the current implementation selects a representative for equivalent declarations,
+        uses. An unavailable declared type remains distinct from other unavailable or unspecified types. For each
+        usage, the current implementation selects a representative for equivalent declarations,
         preferring one applicable to more usages and breaking ties by declaration order. Queries for multiple usages
         return the ordered union of those individually selected live references. A shared compilation plan retains
         declaration constraints and is validated independently of the selected usages. The selected representative

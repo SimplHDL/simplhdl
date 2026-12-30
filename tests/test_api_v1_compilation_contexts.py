@@ -481,6 +481,31 @@ def test_same_source_in_different_libraries_remains_distinct(tmp_path, monkeypat
     assert set(observed) == {(tmp_path / "common.vhd", "one"), (tmp_path / "common.vhd", "two")}
 
 
+def test_unavailable_explicit_types_do_not_silently_collapse_distinct_declarations(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                for name in ("unavailable.one", "unavailable.two"):
+                    project.add_fileset(name).add_file(tmp_path / "source", file_type=name)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend((ref.file_type, ref.declared_file_type) for ref in project.files())
+            assert not any(d.identifier == "simplhdl.duplicate_reference" for d in context.diagnostics.diagnostics)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert set(observed) == {(None, "unavailable.one"), (None, "unavailable.two")}
+
+
 def test_equivalent_overlapping_declarations_warn_but_disjoint_usages_do_not(tmp_path, monkeypatch):
     results = []
 
