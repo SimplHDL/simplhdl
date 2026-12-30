@@ -49,6 +49,34 @@ ALU_SYN_DIR = REPO_ROOT / "examples" / "hdl" / "alu" / "syn"
 ALU_UVM_DIR = REPO_ROOT / "examples" / "hdl" / "alu" / "sim" / "uvm" / "testcases" / "test_add"
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_vivado_mcp_returns_current_invocation_logs(tmp_path, monkeypatch, stale):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - core.xci\n"
+    )
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text('#!/bin/sh\necho "CURRENT-VIVADO-MESSAGE" > vivado.log\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    old = tmp_path / "_build/vivado/simplhdl.log"
+    if stale:
+        old.parent.mkdir(parents=True)
+        old.write_text("STALE-USER-DATA")
+
+    result = asyncio.run(run_flow(flow="vivado", project_dir=str(tmp_path), step="project", verbose=1))
+
+    assert result["returncode"] == 0, result
+    assert result["log_file"] is not None
+    assert "project.tcl" in Path(result["log_file"]).read_text()
+    logs = read_flow_log(flow="vivado", project_dir=str(tmp_path))["logs"]
+    assert "project.tcl" in logs["simplhdl.log"]
+    assert "CURRENT-VIVADO-MESSAGE" in logs["vivado.log"]
+    if stale:
+        assert old.read_text() == "STALE-USER-DATA"
+
+
 def test_get_project_info_and_state_isolation():
     info_syn = get_project_info(project_dir=str(ALU_SYN_DIR))
     assert info_syn["name"] == "alu"
