@@ -3,12 +3,13 @@
 When a SimplHDL project includes `.rdl` (`SystemRdlFile`) files, `PeakRdlGenerator` automatically compiles them using
 `systemrdl-compiler` (passing `project.defines`) and generates:
 
-1. **SystemVerilog Register Blocks** (`peakrdl-regblock`) for all unique leaf `addrmap` nodes (inserted into the fileset
-   immediately after the source `.rdl` file so they compile before dependent RTL).
+1. **SystemVerilog Register Blocks** (`peakrdl-regblock`) for all unique leaf `addrmap` nodes, in the source Fileset
+   before the `.rdl` reference and dependent RTL. The generated package is a required predecessor of its module.
 2. **PyUVM Register Abstraction Layer (RAL) Models** (`peakrdl-pyuvm`) in
-   `_build/<flow>/systemrdl/peakrdl-pyuvm/ralmodel.py` when running a simulation flow that contains at least one `.py`
-   (`CocotbPythonFile`) file.
-3. **HTML Documentation** (`peakrdl-html`) in `_build/<flow>/systemrdl/peakrdl-docs/`.
+   `_build/<flow>/peakrdl_generator/systemrdl/peakrdl-pyuvm/ralmodel.py` when running a simulation flow that contains at least one `.py`
+   (`CocotbPythonFile`) file. Additional root maps use `<root_type_name>_ralmodel.py` in the same directory.
+3. **HTML Documentation** (`peakrdl-html`) in `_build/<flow>/peakrdl_generator/systemrdl/peakrdl-docs/`. Documentation
+   is owned by the plugin and is not registered in the Project Model.
 4. **Custom Hierarchy Templates** rendered from `SIMPLHDL_SYSTEMRDL_TEMPLATES` for each root `addrmap`.
 
 ## Configuration (`SIMPLHDL_CONFIG`)
@@ -18,6 +19,10 @@ Set the `SIMPLHDL_CONFIG` environment variable to point to a TOML configuration 
 ```bash
 export SIMPLHDL_CONFIG=/path/to/simplhdl.toml
 ```
+
+During migration, the existing `[peakrdl.*]` tables below remain supported. The provisional API v1 plugin section
+`[plugins.generator.peakrdl_generator.*]` accepts the same nested `regblock`, `pyuvm`, and `html` options and overrides
+individual options in the legacy tables. Exact configuration syntax remains provisional.
 
 ### Example `simplhdl.toml`
 
@@ -73,11 +78,12 @@ export SIMPLHDL_SYSTEMRDL_TEMPLATES=/path/to/templates
 - Every template whose filename ends with `.j2` is rendered for each root `addrmap`, in sorted filename order. Other
   files, including `.j2.disable`, are ignored. Directories with no matching templates are allowed.
 - Each template is rendered to
-  `_build/<flow>/systemrdl/<template_dir_name>/<root_type_name>_<template_name_without_j2>`.
+  `_build/<flow>/peakrdl_generator/systemrdl/<template_dir_name>/<root_type_name>_<template_name_without_j2>`.
   For example, `interconnect.sv.j2` produces `<root_type_name>_interconnect.sv`. Nested template paths are searched,
   but only the template's filename is used for the output; conflicting output paths cause an error.
-- If the output file ends with `.sv`, `.v`, or `.vhd`, it is automatically inserted into the project fileset right after
-  the source `.rdl` file.
+- If the output file ends with `.sv`, `.v`, or `.vhd`, it is registered in the source Fileset before the source `.rdl`
+  reference. Generated references report the known SystemRDL inputs as partial provenance; includes and template files
+  may provide additional inputs not represented in the model.
 
 ### Template Context Globals
 
