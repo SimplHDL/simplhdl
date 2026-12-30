@@ -1302,6 +1302,18 @@ class Project:
         """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
+    def set_library(
+        self, name: str, *, path: str | Path | None | object = UNSET, external: bool | object = UNSET
+    ) -> None:
+        """Add or update library metadata inside an edit, regardless of plugin role.
+
+        Omitted fields keep their current values; new libraries default to an implicit name-based path and non-external
+        status. An explicit None path restores the name-based path. The path is interpreted as in the shared model,
+        which resolves a declared path when read. This provisional operation does not declare precompiled dependencies
+        or affect compile-plan validation.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
     @property
     def hooks(self) -> Mapping[str, Sequence[str]]:
         """Snapshot of existing project hook commands, for incremental Flow migration.

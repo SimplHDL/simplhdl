@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 import networkx as nx
 
-from . import DiagnosticLocation, EditSession, FileReference, Fileset, LibraryInfo, Project, ValidationResult
+from . import UNSET, DiagnosticLocation, EditSession, FileReference, Fileset, LibraryInfo, Project, ValidationResult
 from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
@@ -369,6 +369,20 @@ class ProjectView(Project):
             LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
             for library in self._core.defaultDesign.libraries
         )
+
+    def set_library(self, name, *, path=UNSET, external=UNSET):
+        self._require_edit()
+        if not isinstance(name, str) or not name:
+            raise ProjectError("Library name must be nonempty text")
+        if path is not UNSET and path is not None and not isinstance(path, (str, Path)):
+            raise ProjectError("Library path must be text, a path, or None")
+        if external is not UNSET and not isinstance(external, bool):
+            raise ProjectError("Library external flag must be a boolean")
+        library = self._resolve_library(name)
+        if path is not UNSET:
+            library._path = None if path is None else Path(path)
+        if external is not UNSET:
+            library._external = external
 
     @property
     def hooks(self):

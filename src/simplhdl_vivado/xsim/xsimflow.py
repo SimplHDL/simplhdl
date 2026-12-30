@@ -67,7 +67,10 @@ class XsimFlow(SimulationFlowV1):
         if any(name.startswith("UVM_") for name in project.plusargs):
             vlog_options.extend(["-L", "uvm"])
         include_options = [arg for path in self.include_dirs() for arg in ("-i", str(path))]
-        libraries = dict.fromkeys(file.library or "work" for file in files)
+        external_libraries = {library.name for library in project.libraries if library.external}
+        libraries = dict.fromkeys(
+            file.library or "work" for file in files if (file.library or "work") not in external_libraries
+        )
         commands = [self.command(["mkdir", "-p", "--", library], "") for library in libraries]
         for file in files:
             library = file.library or "work"

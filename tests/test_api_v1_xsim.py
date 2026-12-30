@@ -4,17 +4,20 @@ import os
 import subprocess
 import sys
 from importlib.metadata import EntryPoint
+from pathlib import Path
 
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import Generator, Parser
+from simplhdl.api.v1 import Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Library
 from simplhdl.project.files import SystemVerilogFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
+from simplhdl.project.project import ProjectError
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_vivado.xsim.xsimflow import XsimFlow
@@ -345,3 +348,167 @@ def test_xsim_remains_available_to_cli_inspection(tmp_path, monkeypatch):
     )
     assert result.returncode == 0, result.stderr
     assert "top.sv (generated)" in result.stdout
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_xsim_checks_v1_external_library_metadata_before_tools(tmp_path, monkeypatch, capsys, exists):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    original = tmp_path / "original"
+    external = tmp_path / "external"
+    if exists:
+        external.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("xvhdl", "xvlog", "xsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\ntouch compiled\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.set_library("extlib", path=original, external=True)
+                project.add_fileset("inputs", library="extlib").add_file(source)
+                project.top_levels = ["extlib.top"]
+
+    class Update(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            before = next(lib for lib in project.libraries if lib.name == "extlib")
+            assert (before.name, before.path, before.external) == ("extlib", original, True)
+            with project.edit():
+                project.set_library("extlib", path=external)
+                project.set_library("extlib", external=True)
+                project.add_fileset("also", library="extlib")
+                after = next(lib for lib in project.libraries if lib.name == "extlib")
+                assert (after.path, after.external) == (external, True)
+                assert before.path == original
+
+    classes = {"parser": Inputs, "update": Update, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "xsim", "--step", "compile"]
+    )
+
+    result = main()
+    build = tmp_path / "build/xsim"
+    if exists:
+        assert result is None
+        assert (build / "compiled").exists()
+        assert not (build / "extlib").exists()
+    else:
+        assert result == 1
+        error = capsys.readouterr().err
+        assert "External library extlib" in error and str(external) in error
+        assert not (build / "compiled").exists()
+
+
+def test_v1_flow_can_update_legacy_library_metadata_inside_edit(tmp_path, monkeypatch):
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    library_path = tmp_path / "external"
+    observed = []
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            fileset = Fileset("inputs", library=Library("extlib", library_path, external=True))
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    class Update(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"inspection"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            before = next(lib for lib in project.libraries if lib.name == "extlib")
+            with pytest.raises(ProjectError):
+                project.set_library("extlib", external=False)
+            with project.edit():
+                project.set_library("extlib", external=False)
+                current = next(lib for lib in project.libraries if lib.name == "extlib")
+                assert (current.path, current.external) == (library_path, False)
+                project.set_library("extlib", path=None, external=True)
+                updated = next(lib for lib in project.libraries if lib.name == "extlib")
+                assert (updated.path, updated.external) == (Path("extlib"), True)
+                assert (before.path, before.external) == (library_path, True)
+                assert project.files()[0].library == "extlib"
+            observed.append(True)
+
+    classes = {"parser": Inputs, "inspect": Update}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert observed == [True]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_xsim_checks_legacy_external_library_before_tools(tmp_path, monkeypatch, capsys, exists):
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    external = tmp_path / "external"
+    if exists:
+        external.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("xvhdl", "xvlog", "xsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\ntouch compiled\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("extlib.top")
+            fileset = Fileset("inputs", library=Library("extlib", external, external=True))
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    classes = {"parser": Inputs, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "xsim", "--step", "compile"]
+    )
+
+    result = main()
+    build = tmp_path / "build/xsim"
+    if exists:
+        assert result is None
+        assert (build / "compiled").exists()
+        assert not (build / "extlib").exists()
+    else:
+        assert result == 1
+        error = capsys.readouterr().err
+        assert "External library extlib" in error and str(external) in error
+        assert not (build / "compiled").exists()
