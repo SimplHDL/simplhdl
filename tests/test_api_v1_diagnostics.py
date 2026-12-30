@@ -244,6 +244,44 @@ def test_unrelated_entry_point_import_failure_does_not_block_healthy_flow(tmp_pa
     assert "missing optional dependency" in caplog.text
 
 
+def test_nonclass_entry_point_does_not_block_healthy_plugins(tmp_path, monkeypatch, caplog, capsys):
+    events = []
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.notice", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.diagnostics.emit("example.notice", message="healthy plugin warning")
+            events.append("parse")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    entries = [
+        EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in ("invalid", "parser", "test")
+    ]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    load_healthy = EntryPoint.load
+    monkeypatch.setattr(
+        EntryPoint, "load", lambda entry: (lambda: None) if entry.name == "invalid" else load_healthy(entry)
+    )
+
+    assert main() is None
+    assert events == ["parse", "flow"]
+    assert "invalid" in caplog.text and "not a valid" in caplog.text
+    assert capsys.readouterr().err.count("healthy plugin warning") == 1
+
+
 def test_duplicate_registration_fails_before_project_creation(tmp_path, monkeypatch, capsys):
     events = []
 

@@ -58,9 +58,9 @@ def load_external_plugins(context: RunContext | None = None) -> None:
             continue
 
         try:
-            # 2. Check if the class inherits from the expected base (GeneratorBase)
-            # You might need to import GeneratorBase here for the check.
-            if not issubclass(PluginClass, (ParserBase, GeneratorBase, FlowBase, Parser, Generator, Flow)):
+            if not isinstance(PluginClass, type) or not issubclass(
+                PluginClass, (ParserBase, GeneratorBase, FlowBase, Parser, Generator, Flow)
+            ):
                 logger.warning(f"Plugin {plugin.name} is not a valid ParserBase, GeneratorBase, FlowBase.")
                 continue
 
