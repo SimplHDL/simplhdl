@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -13,6 +12,7 @@ from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.files import UnknownFile
+from simplhdl_parser.simplhdlparser import SimplHdlParser
 
 
 def test_selected_target_runs_flow_with_parsed_arguments_and_working_context(tmp_path, monkeypatch):
@@ -333,14 +333,20 @@ def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeyp
     assert (str(output / "info" / "legacy" / "generator" / "generated.txt") in printed) == generate
 
 
-def test_legacy_implicit_target_selection_remains_available(tmp_path, monkeypatch):
+def test_legacy_implicit_target_selection_remains_available(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
     (tmp_path / "project.yml").write_text(
         "#%SimplAPI=1.0\ntargets:\n  first: info --libraries\n  second: info --hooks\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-m", "simplhdl", "run"], cwd=tmp_path, capture_output=True, text=True, check=False
-    )
-    assert result.returncode == 0, result.stderr
-    assert "LIBRARIES:" in result.stdout
-    assert "HOOKS:" not in result.stdout
+    entries = [EntryPoint(name="legacy_parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: SimplHdlParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "run"])
+
+    assert main() is None
+    printed = capsys.readouterr().out
+    assert "LIBRARIES:" in printed
+    assert "HOOKS:" not in printed
