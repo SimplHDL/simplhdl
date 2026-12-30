@@ -108,19 +108,24 @@ def test_part_and_top_levels_reject_writes_outside_edits_and_detach_collections(
 def test_legacy_parser_values_are_visible_and_detached_in_v1(tmp_path, monkeypatch):
     observed = []
 
+    class PartName(str):
+        def __str__(self):
+            return "different text"
+
     class LegacyParser(ParserBase):
         def is_valid_format(self, filename):
             return True
 
         def parse(self, filename, project, args):
             project.name = "legacy-name"
-            project.part = "legacy-part"
+            project.part = PartName("legacy-part")
             project.defaultDesign.toplevels = [["legacy-top"]]
             return Fileset("legacy")
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             project.top_levels[0].append("read-alias")
+            assert type(project.part) is str
             observed.append((project.name, project.part, project.top_levels))
             tops = [["new-top"]]
             with project.edit():
@@ -233,3 +238,138 @@ def test_legacy_nested_collection_with_unsafe_copy_is_not_exposed(tmp_path, monk
 
     run_plugins(tmp_path, monkeypatch, LegacyParser, TestGenerator, TestFlow)
     assert observed == ["safe-top"]
+
+
+def test_part_requires_text_or_none_without_mutable_aliases(tmp_path, monkeypatch):
+    observed = []
+
+    class PartName(str):
+        def __str__(self):
+            return "different text"
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            retained = ["not-a-part"]
+            text = PartName("device")
+            with project.edit():
+                project.part = text
+                with pytest.raises(ProjectError, match="part.*text"):
+                    project.part = retained
+            retained.append("outside")
+            text.changed = True
+            with pytest.raises(ProjectError, match="edit"):
+                project.part = "outside"
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(project.part)
+            assert type(project.part) is str
+            with project.edit():
+                project.part = None
+
+    class TestFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            observed.append(self.project.part)
+
+    run_plugins(tmp_path, monkeypatch, TestParser, TestGenerator, TestFlow)
+    assert observed == ["device", None]
+
+
+def test_v1_does_not_expose_legacy_mutable_part_alias(tmp_path, monkeypatch):
+    observed = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.part = ["legacy-part"]
+            return Fileset("legacy")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with pytest.raises(ProjectError, match="part.*text"):
+                project.part
+            with project.edit():
+                project.part = "replacement"
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(project.part)
+
+    run_plugins(tmp_path, monkeypatch, LegacyParser, TestGenerator, TestFlow)
+    assert observed == ["replacement"]
+
+
+@pytest.mark.parametrize("binary", [b"top", bytearray(b"top"), memoryview(b"top")])
+def test_binary_top_levels_are_rejected_without_changing_shared_model(tmp_path, monkeypatch, binary):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.top_levels = "top"
+                with pytest.raises(ProjectError, match="top.levels.*bytes"):
+                    project.top_levels = binary
+                assert project.top_levels == ["top"]
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(project.top_levels)
+            with project.edit():
+                project.top_levels = ()
+
+    class TestFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            observed.append(list(self.project.defaultDesign.toplevels))
+
+    run_plugins(tmp_path, monkeypatch, TestParser, TestGenerator, TestFlow)
+    assert observed == [["top"], []]
+
+
+@pytest.mark.parametrize("binary", [b"top", bytearray(b"top")])
+def test_legacy_binary_top_levels_are_not_silently_exposed_as_integers(tmp_path, monkeypatch, binary):
+    observed = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.toplevels = binary
+            return Fileset("legacy")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with pytest.raises(ProjectError, match="top.levels.*bytes"):
+                project.top_levels
+            with project.edit():
+                project.top_levels = ["replacement"]
+
+    class TestFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            observed.extend(self.project.defaultDesign.toplevels)
+
+    run_plugins(tmp_path, monkeypatch, LegacyParser, TestGenerator, TestFlow)
+    assert observed == ["replacement"]

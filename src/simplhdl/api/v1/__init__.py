@@ -1219,10 +1219,13 @@ class Project:
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
 
     The part and top_levels attributes use the shared model's device part and default design top levels. Assignments
-    require an edit; top_levels is detached on assignment and read, so changes to a retrieved collection must be
-    reassigned inside an edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other
-    values use the same provisional safe detachment rules as settings; unsupported values are rejected rather than
-    exposing a mutable alias. Their exact value representations remain provisional.
+    require an edit. Part must be text or None, including when read from a legacy-populated model; string subclasses
+    are interpreted by their underlying text and exposed as ordinary strings. Top levels accept a single text value or
+    a sequence, but reject bytes, bytearray, and memoryview rather than interpreting their bytes as top-level values.
+    Top levels are detached on assignment and read, so changes to a retrieved collection must be reassigned inside an
+    edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other values use the same
+    provisional safe detachment rules as settings; unsupported values are rejected rather than exposing a mutable
+    alias. Their exact value representations remain provisional. Legacy plugins do not use these v1 guards.
 
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
