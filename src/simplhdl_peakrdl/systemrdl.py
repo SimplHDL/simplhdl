@@ -266,6 +266,11 @@ def _record_output(generator, source_path, output, file_class, *, after=None, de
 class PeakRdlGenerator(Generator):
     supported_file_types = (SystemRdlFile,)
 
+    @staticmethod
+    def inspection_applies(flow):
+        """Static source types cover all possible inspection inputs for this Flow."""
+        return True
+
     def accepts_inspection_input(self, file, flow):
         """Offer the legacy inspection view a hint without restricting generator execution."""
         if not isinstance(file, SystemRdlFile):

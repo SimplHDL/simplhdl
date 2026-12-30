@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Generator, cast
 
 from simplhdl.api.v1 import Flow as V1Flow
-from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files
+from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files, inspection_selection
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
 from simplhdl.plugin.loader import get_external_plugins, load_plugins
@@ -290,14 +290,13 @@ def serialize_files(
 
     file_order = _resolve_order_files(order)
     all_files = design.files(order=file_order)
-    selected = set(
-        inspection_files(
-            project,
-            flow=getattr(project, "_inspection_flow", None),
-            generators=getattr(project, "_inspection_generators", []),
-            include_generator_inputs=not getattr(project, "_inspection_generated", False),
-        )
+    selected_files, selection_declared = inspection_selection(
+        project,
+        flow=getattr(project, "_inspection_flow", None),
+        generators=getattr(project, "_inspection_generators", []),
+        include_generator_inputs=not getattr(project, "_inspection_generated", False),
     )
+    selected = set(selected_files)
 
     results: list[dict[str, Any]] = []
     for file in all_files:
@@ -328,7 +327,7 @@ def serialize_files(
             "order": float(file.order),
             "generated": file.generated,
             "parent_file": str(file.parent_file.path) if file.parent_file else None,
-            "selection_declared": _inspection_selection_declared(project),
+            "selection_declared": selection_declared,
         }
         if hasattr(file, "scope") and getattr(file, "scope") is not None:
             entry["scope"] = getattr(file, "scope")
@@ -340,13 +339,14 @@ def serialize_files(
 
 
 def _inspection_selection_declared(project: Project) -> bool:
-    flow = getattr(project, "_inspection_flow", None)
-    return flow is None or (
-        flow.supported_file_types is not None
-        and all(
-            getattr(generator, "supported_file_types", None) is not None for generator in project._inspection_generators
-        )
+    _, complete = inspection_selection(
+        project,
+        flow=getattr(project, "_inspection_flow", None),
+        generators=getattr(project, "_inspection_generators", []),
+        include_generator_inputs=not getattr(project, "_inspection_generated", False),
+        warn=False,
     )
+    return complete
 
 
 def serialize_fileset_tree(project: Project, order: str = "compile") -> dict[str, Any]:

@@ -140,6 +140,11 @@ class Spd:
 class QuartusGenerator(GeneratorBase):
     supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
 
+    @staticmethod
+    def inspection_applies(flow):
+        """Describe legacy IP staging applicability without constructing a Generator."""
+        return "simulation" in flow.categories or ("implementation" in flow.categories and "quartus" in flow.tools)
+
     def accepts_file(self, file, flow=None):
         if flow is None or flow.category == FlowCategory.DEFAULT:
             return False

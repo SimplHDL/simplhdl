@@ -155,6 +155,66 @@ def test_flow_inspection_without_generation_does_not_construct_generators(tmp_pa
     assert not marker.exists()
 
 
+@pytest.mark.parametrize(("flow", "unrelated"), [("vivado", "unrelated.ip"), ("quartus", "unrelated.xci")])
+def test_implementation_mcp_inspection_excludes_other_vendor_ip(tmp_path, monkeypatch, flow, unrelated):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text(f"#%SimplAPI=1.0\nfiles:\n  - top.sv\n  - {unrelated}\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / unrelated).write_text("")
+
+    files = list_files(project_dir=str(tmp_path), flow=flow)
+
+    assert [Path(file["path"]).name for file in files] == ["top.sv"]
+    assert files[0]["selection_declared"] is True
+
+
+@pytest.mark.parametrize("hint", ["instance", "raises", "invalid", "nonstatic"])
+def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incomplete(tmp_path, monkeypatch, hint):
+    from simplhdl.api.v1 import Generator
+    from simplhdl.project.files import UnknownFile
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    marker = tmp_path / "constructed"
+
+    class TestGenerator(Generator):
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self):
+            marker.write_text("constructed")
+
+        def accepts_inspection_input(self, file, flow):
+            return isinstance(file, UnknownFile)
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    if hint == "raises":
+
+        def broken_hint(flow):
+            raise ValueError("unavailable")
+
+        TestGenerator.inspection_applies = staticmethod(broken_hint)
+    elif hint == "invalid":
+        TestGenerator.inspection_applies = staticmethod(lambda flow: None)
+    elif hint == "nonstatic":
+        TestGenerator.inspection_applies = lambda self, flow: False
+
+    monkeypatch.setitem(GeneratorFactory.registry, "instance_hint_probe", TestGenerator)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles:\n  - needed.txt\n")
+    (tmp_path / "needed.txt").write_text("")
+
+    files = list_files(project_dir=str(tmp_path), flow="icarus")
+
+    assert [Path(file["path"]).name for file in files] == ["needed.txt"]
+    assert files[0]["selection_declared"] is False
+    tree = get_fileset_tree(project_dir=str(tmp_path), flow="icarus")
+    assert tree["selection_declared"] is False
+    assert [Path(path).name for fs in tree["filesets"] for path in fs["files"]] == ["needed.txt"]
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("flow", ["quartus", "vivado"])
 @pytest.mark.parametrize("generate", [False, True])
 def test_flow_inspection_lists_unknown_file(tmp_path, monkeypatch, flow, generate):

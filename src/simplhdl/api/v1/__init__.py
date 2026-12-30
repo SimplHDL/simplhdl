@@ -1733,6 +1733,12 @@ class Generator:
     the same edit, and a generator with no edits may omit it. Generator-specific CLI options are not supported in API
     v1.
 
+    During provisional legacy-Flow inspection, a Generator may offer a side-effect-free static or class method
+    ``inspection_applies(flow_info)``. False declares no possible inputs for that Flow; True declares that the static
+    ``supported_file_types`` and normal Flow and Generator usage restrictions cover all possible inputs. An unusable
+    hint falls back to a conservative, incomplete inspection selection. Type-only v1 hints do not imply any Flow usage
+    restriction. Hints are never consulted to decide whether to construct or run a Generator.
+
     A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
     default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is
     the default. In parallel mode, users can set a maximum number of concurrent generators within a priority group;

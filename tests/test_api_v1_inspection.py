@@ -10,8 +10,8 @@ import pytest
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
-from simplhdl.plugin.flow import FlowBase, FlowFactory
-from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.flow import FlowBase, FlowCategory, FlowFactory, FlowTools
+from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.attributes import Library
 from simplhdl.project.files import SystemVerilogFile, UnknownFile
@@ -746,7 +746,8 @@ def test_static_generator_hints_preserve_legacy_inspection_without_construction(
     assert ("conservative view" in caplog.text) == (hinted != "type")
 
 
-def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_generator", [False, True])
+def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch, legacy_generator):
     spec = tmp_path / "project.spec"
     source = tmp_path / "source.txt"
     marker = tmp_path / "generator-ran"
@@ -764,6 +765,10 @@ def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch
     class TestGenerator(Generator):
         supported_file_types = (SystemVerilogFile,)
 
+        @staticmethod
+        def inspection_applies(flow):
+            raise AssertionError("Generator execution must not consult inspection hints")
+
         def run(self, context, config, project, flow, generator_dir):
             marker.write_text("ran despite unmatched inspection hint")
 
@@ -777,7 +782,21 @@ def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch
         def run(self):
             raise AssertionError("inspection must not run the inspected Flow")
 
-    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    class LegacyGenerator(GeneratorBase):
+        supported_file_types = (UnknownFile,)
+
+        @staticmethod
+        def inspection_applies(flow):
+            raise AssertionError("Generator execution must not consult inspection hints")
+
+        def run(self, flow):
+            marker.write_text("ran despite unmatched inspection hint")
+
+    classes = {
+        "parser": TestParser,
+        "generator": LegacyGenerator if legacy_generator else TestGenerator,
+        "legacy": LegacyFlow,
+    }
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
@@ -860,3 +879,194 @@ def test_generated_flow_inspection_keeps_all_sources_and_filters_active_files(tm
     source, active = capsys.readouterr().out.split("ACTIVE FILES:")
     assert "SOURCE FILES:" in source and str(hdl) in source and str(other) in source
     assert str(hdl) in active and str(other) not in active
+
+
+@pytest.mark.parametrize("legacy_generator", [False, True])
+def test_unevaluated_instance_hint_includes_possible_inputs(tmp_path, monkeypatch, capsys, caplog, legacy_generator):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "needed.txt"
+    marker = tmp_path / "constructed"
+    spec.write_text("")
+    source.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class TestGenerator(Generator):
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self):
+            marker.write_text("constructed")
+
+        def accepts_inspection_input(self, file, flow):
+            return isinstance(file, UnknownFile)
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    class LegacyFlow(FlowBase):
+        supported_file_types = (SystemVerilogFile,)
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    class LegacyGenerator(GeneratorBase):
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self, name, args, project, builddir):
+            marker.write_text("constructed")
+
+        def accepts_file(self, file, flow=None):
+            return isinstance(file, UnknownFile)
+
+        def run(self, flow):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    classes = {
+        "parser": TestParser,
+        "generator": LegacyGenerator if legacy_generator else TestGenerator,
+        "legacy": LegacyFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "legacy", "--files"],
+    )
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out
+    assert not marker.exists()
+    assert "incomplete" in caplog.text.lower()
+
+
+@pytest.mark.parametrize("applies", [False, True])
+def test_static_inspection_hint_receives_public_flow_description(tmp_path, monkeypatch, capsys, applies):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "possible.txt"
+    marker = tmp_path / "constructed"
+    spec.write_text("")
+    source.write_text("")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class TestGenerator(Generator):
+        supported_file_types = (UnknownFile,)
+
+        def __init__(self):
+            marker.write_text("constructed")
+
+        @staticmethod
+        def inspection_applies(flow):
+            assert isinstance(flow, FlowInfo)
+            seen.append((flow.categories, flow.tools, flow.build_dir))
+            return applies
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    class LegacyFlow(FlowBase):
+        supported_file_types = (SystemVerilogFile,)
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def __init__(self, name, args, project, builddir):
+            super().__init__(name, args, project, builddir)
+            self.category = FlowCategory.IMPLEMENTATION
+            self.tools.add(FlowTools.VIVADO)
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "legacy", "--files"],
+    )
+
+    assert main() is None
+    assert (str(source) in capsys.readouterr().out) is applies
+    assert not marker.exists()
+    assert seen == [(frozenset({"implementation"}), frozenset({"vivado"}), tmp_path / "build/info/legacy")]
+
+
+def test_v1_type_hint_does_not_assume_flow_usage_restricts_generator(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "simulation-only.txt"
+    spec.write_text("")
+    source.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, usage="simulation")
+
+    class TestGenerator(Generator):
+        supported_file_types = (UnknownFile,)
+
+        def __init__(self):
+            raise AssertionError("inspection without generation must not construct Generators")
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    class LegacyFlow(FlowBase):
+        supported_file_types = (SystemVerilogFile,)
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def __init__(self, name, args, project, builddir):
+            super().__init__(name, args, project, builddir)
+            self.category = FlowCategory.IMPLEMENTATION
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "legacy", "--files"],
+    )
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out
