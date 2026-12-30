@@ -11,6 +11,8 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, Generator, cast
 
+from simplhdl.api.v1 import Flow, Generator as V1Generator, Parser, RunContext
+from simplhdl.api.v1._runtime import plugin_config, plugin_errors
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
@@ -85,9 +87,12 @@ def _build_simpl_arg_parser() -> tuple[argparse.ArgumentParser, Any]:
         help="output directory for build files",
     )
     subparsers = parser.add_subparsers(title="Flows", dest="flow")
-    flows_map = cast(dict[str, type[FlowBase]], FlowFactory.get_flows())
-    for flow_class in flows_map.values():
-        flow_class.parse_args(subparsers)
+    flows_map = FlowFactory.get_flows()
+    for name, flow_class in flows_map.items():
+        if issubclass(flow_class, Flow):
+            flow_class.add_arguments(subparsers.add_parser(name))
+        else:
+            flow_class.parse_args(subparsers)
     return parser, subparsers
 
 
@@ -183,7 +188,19 @@ def load_project(
             outputdir=output_path,
             verbose=0,
         )
-        simpl = Simplhdl(args)
+        run = RunContext(args)
+        for _, _, plugin_cls in _v1_plugins():
+            register = getattr(plugin_cls, "register_diagnostics", None)
+            if callable(register):
+                with plugin_errors(run):
+                    register(run.diagnostic_registry)
+            register_types = getattr(plugin_cls, "register_file_types", None)
+            if callable(register_types):
+                plugin_config(run, "parser", "")
+                with plugin_errors(run):
+                    register_types(run.file_types)
+        run.check_diagnostics()
+        simpl = Simplhdl(args, run)
         # New inspection requests use the same isolated location as `simpl info`.
         # Keep the older run_generators_for_flow path for compatibility.
         builddir = (
@@ -599,24 +616,59 @@ def build_server_instructions() -> str:
     )
 
 
-def register_external_mcp_extensions(mcp: Any) -> list[str]:
+def _plugin_registries() -> list[tuple[str, dict[str, Any]]]:
+    return [
+        ("parser", ParserFactory.registry),
+        ("generator", GeneratorFactory.registry),
+        ("flow", FlowFactory.get_flows()),
+    ]
+
+
+def _v1_plugins() -> list[tuple[str, str, type]]:
+    plugins = []
+    seen: set[type] = set()
+    for role, registry in _plugin_registries():
+        for name, plugin_cls in registry.items():
+            if issubclass(plugin_cls, (Parser, V1Generator, Flow)) and plugin_cls not in seen:
+                seen.add(plugin_cls)
+                plugins.append((role, name, plugin_cls))
+    return plugins
+
+
+def register_external_mcp_extensions(mcp: Any, startup: RunContext | None = None) -> list[str]:
     """
     Allow third-party plugins to register additional MCP tools/resources on `mcp`:
-    1. Any registered ParserBase, GeneratorBase, or FlowBase subclass defining a
-       `register_mcp_tools(mcp)` classmethod/staticmethod.
-    2. Any entry point registered under the `simplhdl.mcp` entry-point group.
+    1. V1 plugins defining `register_mcp(server, config, diagnostics)`.
+    2. Legacy plugins defining `register_mcp_tools(mcp)`.
+    3. Callables registered under the `simplhdl.mcp` entry-point group.
+
+    V1 definitions and diagnostics belong to this startup, not to an inspection run.
+    The legacy paths remain provisional migration behavior.
     """
     ensure_plugins_loaded()
     logger = logging.getLogger(__name__)
     loaded_extensions: list[str] = []
 
-    plugin_registries: list[dict[str, Any]] = [
-        ParserFactory.registry,
-        GeneratorFactory.registry,
-        FlowFactory.get_flows(),
-    ]
+    startup = startup or RunContext()
+    v1_plugins = _v1_plugins()
+    for _, _, plugin_cls in v1_plugins:
+        register = getattr(plugin_cls, "register_diagnostics", None)
+        if callable(register):
+            with plugin_errors(startup):
+                register(startup.diagnostic_registry)
+    startup.diagnostics.validate_overrides()
+    startup.check_diagnostics()
+    for role, name, plugin_cls in v1_plugins:
+        hook = getattr(plugin_cls, "register_mcp", None)
+        if callable(hook):
+            config = plugin_config(startup, role, name)
+            with plugin_errors(startup):
+                hook(mcp, config, startup.diagnostics)
+            startup.check_diagnostics()
+            loaded_extensions.append(f"{plugin_cls.__module__}.{plugin_cls.__name__}")
+
     seen_classes: set[Any] = set()
-    for registry in plugin_registries:
+    for _, registry in _plugin_registries():
         for name, plugin_cls in registry.items():
             if plugin_cls in seen_classes:
                 continue

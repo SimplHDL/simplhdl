@@ -1706,6 +1706,10 @@ class Flow:
     context.cli.explicit() distinguishes user-supplied values from argument-parser defaults when resolving settings.
 
     API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
+    A flow may optionally define a classmethod or staticmethod ``register_mcp(server, config, diagnostics)`` at server
+    startup, with its own plugin configuration section and a server-scoped diagnostic reporter. Definitions come from
+    the scope-neutral ``register_diagnostics(registry)`` hook. The MCP SDK is optional, and unexpected hook exceptions
+    fail server startup with the cause retained. Existing extension integration remains provisional.
     Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is
     provisional and only partially implemented.
     """

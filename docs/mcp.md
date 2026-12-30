@@ -120,7 +120,22 @@ changing its environment or installed plugins.
 
 ## Extending `simpl-mcp` from Third-Party Plugins
 
-Third-party SimplHDL plugins can extend `simpl-mcp` in two ways:
+API v1 plugins may define a classmethod or staticmethod `register_mcp(server, config, diagnostics)` on a Parser,
+Generator, or Flow. The hook runs at server startup, receives its plugin section from `SIMPLHDL_CONFIG` (provisionally
+`[plugins.<role>.<name>]`), and can register tools or resources on the server. Declare diagnostic identifiers once in
+the scope-neutral `register_diagnostics(registry)` hook; the server and each project run register them independently.
+Expected startup problems should be reported through the supplied reporter; an effective error stops startup. An
+unexpected hook exception also stops startup and retains its traceback. Plugin-owned outputs may be exposed by plugin
+tools or resources; there is no core artifact registry.
+
+Configure server-startup diagnostic severity independently of run diagnostics, for example:
+
+```bash
+simpl-mcp --diagnostic-severity 'example.*=error'
+```
+
+The API and integration with older hooks are provisional until API v1 is released. During migration, existing extensions
+continue to work:
 
 1. Define `@classmethod def register_mcp_tools(cls, mcp)` on any `ParserBase`, `GeneratorBase`, or `FlowBase` plugin
    class.

@@ -517,6 +517,7 @@ def test_mcp_server_creation_and_third_party_extensions(monkeypatch):
 
 def test_missing_mcp_dependency_has_install_message(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "mcp", None)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
     assert main([]) == 1
     assert 'MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"' in capsys.readouterr().err
 

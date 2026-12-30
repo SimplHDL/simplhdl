@@ -5,9 +5,12 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import traceback
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from simplhdl import __version__
+from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
 
 from .context import (
     build_flow_cli_args,
@@ -247,8 +250,17 @@ def read_flow_log(
     return read_log_file(flow=flow, project_dir=project_dir, outputdir=outputdir, tail_lines=tail_lines)
 
 
-def create_server() -> Any:
-    """Create and configure the SimplHDL MCP server, including third-party extensions."""
+def create_server(
+    *,
+    severity_overrides: Mapping[str, str] | None = None,
+    diagnostic_sink: Callable[[Diagnostic], None] | None = None,
+) -> Any:
+    """Create the server with independently configured startup diagnostics.
+
+    API v1 extensions receive their startup plugin section and server-scoped reporter. This
+    configuration and reporter are independent of any subsequent project run. Hook names and
+    legacy extension integration remain provisional until API v1 is released.
+    """
     try:
         from mcp.server.mcpserver import MCPServer
     except ModuleNotFoundError as exc:
@@ -273,7 +285,7 @@ def create_server() -> Any:
 
     mcp.resource("simplhdl://skills/project-spec")(project_spec_skill_resource)
 
-    register_external_mcp_extensions(mcp)
+    register_external_mcp_extensions(mcp, RunContext(sink=diagnostic_sink, severity_overrides=severity_overrides))
     return mcp
 
 
@@ -293,14 +305,43 @@ def parse_mcp_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="stdio",
         help="MCP transport protocol (default: stdio)",
     )
+    parser.add_argument(
+        "--diagnostic-severity",
+        action="append",
+        default=[],
+        metavar="IDENTIFIER=SEVERITY",
+        help="Provisional server-startup diagnostic severity override; namespace patterns end in .*",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_mcp_args(argv)
+    diagnostics: list[Diagnostic] = []
+
+    def display(item: Diagnostic) -> None:
+        diagnostics.append(item)
+        print(f"{item.severity}: {item.identifier}: {item.message}", file=sys.stderr)
+
     try:
-        server = create_server()
+        overrides = {}
+        for setting in args.diagnostic_severity:
+            identifier, separator, severity = setting.partition("=")
+            if not separator:
+                raise ValueError(f"Invalid diagnostic severity setting: {setting}")
+            overrides[identifier] = severity
+        server = create_server(
+            diagnostic_sink=display,
+            severity_overrides=overrides,
+        )
+    except DiagnosticFailure as exc:
+        if exc.__cause__ is not None and any(item.cause is exc.__cause__ for item in diagnostics):
+            traceback.print_exception(type(exc.__cause__), exc.__cause__, exc.__cause__.__traceback__, file=sys.stderr)
+        return 1
     except ImportError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
