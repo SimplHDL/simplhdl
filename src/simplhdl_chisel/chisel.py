@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
 from hashlib import sha256
 from pathlib import Path
 
@@ -11,6 +12,14 @@ from simplhdl.project.files import ChiselBuildFile
 from simplhdl.utils import sh
 
 logger = logging.getLogger(__name__)
+
+
+def _digest(path):
+    digest = sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
 
 
 class ChiselGenerator(Generator):
@@ -30,27 +39,38 @@ class ChiselGenerator(Generator):
         for source in inputs:
             name = source.path.parent.name
             identity = sha256(os.fsencode(str(source.path))).hexdigest()
-            output_dir = generator_dir / "projects" / name / identity
-            # An old workspace may contain symlinks created by the legacy generator.
-            # Refuse to copy through them, which could overwrite original inputs.
-            if any(path.is_symlink() for path in (output_dir, output_dir.parent, output_dir.parent.parent)) or any(
-                (root / entry).is_symlink()
-                for directory, dirs, files in os.walk(output_dir)
-                for root in [Path(directory)]
-                for entry in (*dirs, *files)
+            workspace_root = generator_dir / "projects" / name / identity
+            # Never refresh or delete an old workspace: it may contain user-owned data.
+            # Refuse symlinked parents before creating a uniquely owned directory.
+            if any(
+                path.is_symlink()
+                for path in (generator_dir, workspace_root.parent.parent, workspace_root.parent, workspace_root)
             ):
-                raise ValueError(f"Chisel workspace contains a symlink: {output_dir}")
+                raise ValueError(f"Chisel workspace has a symlinked parent: {workspace_root}")
+            workspace_root.mkdir(parents=True, exist_ok=True)
+            output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=workspace_root))
+
+            source_dir = source.path.parent.resolve()
+            build_root = flow.build_dir.parent.resolve()
+            excluded = (
+                build_root
+                if build_root != source_dir and build_root.is_relative_to(source_dir)
+                else flow.build_dir.resolve()
+            )
 
             def ignore_build(directory, names):
-                return [
-                    name
-                    for name in names
-                    if flow.build_dir.resolve().is_relative_to((Path(directory) / name).resolve())
-                ]
+                return [name for name in names if (Path(directory) / name).resolve().is_relative_to(excluded)]
 
             shutil.copytree(source.path.parent, output_dir, dirs_exist_ok=True, ignore=ignore_build)
+            copied_verilog = {path: _digest(path) for path in output_dir.rglob("*.v") if path.is_file()}
             sh(["sbt", "--sbt-dir", str(sbt_dir.resolve()), "run"], cwd=output_dir, output=True)
-            outputs.append((source, sorted(output_dir.rglob("*.v"))))
+            generated = []
+            for path in sorted(output_dir.rglob("*.v")):
+                if path.is_symlink():
+                    raise ValueError(f"Chisel output is a symlink: {path}")
+                if path.is_file() and (path not in copied_verilog or _digest(path) != copied_verilog[path]):
+                    generated.append(path)
+            outputs.append((source, generated))
 
         with project.edit():
             for source, files in outputs:
@@ -61,6 +81,7 @@ class ChiselGenerator(Generator):
                         fileset=source.fileset,
                         file_type="verilogfile",
                         library=source.library,
+                        usage=source.usage,
                         inputs=[source],
                         insert_after=anchor,
                     )
