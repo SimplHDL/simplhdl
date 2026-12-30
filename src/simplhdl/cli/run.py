@@ -1,3 +1,4 @@
+from argparse import REMAINDER
 from pprint import pprint
 from ..simplhdl import Simplhdl
 from ..plugin.flow import FlowBase, FlowError
@@ -17,6 +18,7 @@ class Run(FlowBase):
             help="List project targets",
         )
         parser.add_argument("-t", "--target", help="Project target to run")
+        parser.add_argument("flow_args", nargs=REMAINDER, help="Flow arguments following --")
 
     def run(self) -> None:
         if self.args.list:
