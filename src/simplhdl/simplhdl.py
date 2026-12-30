@@ -202,7 +202,9 @@ class Simplhdl:
                 with _legacy_inspection_flow(target, target_args, project, builddir / target) as target_flow:
                     if target_flow.supported_file_types is None:
                         logger.warning(
-                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                            "Flow '%s' has not declared file selection; the inspection may be incomplete "
+                            "and may contain possible inputs that may not be selected by the Flow",
+                            target,
                         )
                     if generate:
                         original_args, original_cli = self.args, self.context.cli
