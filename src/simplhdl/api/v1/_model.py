@@ -139,7 +139,10 @@ class _Reference(FileReference):
     @property
     @_stable_read
     def generated(self):
-        return self._file.generated
+        generated = self._file.generated
+        if not isinstance(generated, bool):
+            raise ProjectError("File generated status must be boolean")
+        return generated
 
     @property
     @_stable_read
@@ -186,7 +189,10 @@ class _Reference(FileReference):
     @property
     @_stable_read
     def usage(self):
-        return frozenset(str.__str__(value) for value in self._file.usedin)
+        values = tuple(self._file.usedin)
+        if not values or any(not isinstance(value, str) for value in values):
+            raise ProjectError("File usage must contain one or more text values")
+        return frozenset(str.__str__(value) for value in values)
 
     @property
     @_stable_read
@@ -363,7 +369,8 @@ class ProjectView(Project):
 
     def _report_legacy_error(self, error):
         self._failed = True
-        self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
+        if not any(item.cause is error for item in self._context.diagnostics.diagnostics):
+            self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
 
     @property
     @_stable_read
@@ -496,7 +503,9 @@ class ProjectView(Project):
 
     def _warn_duplicate_pair(self, first, second):
         key = frozenset((first, second))
-        if key in self._warned_duplicates or not set(first.usedin).intersection(second.usedin):
+        if key in self._warned_duplicates or not _Reference(self, first).usage.intersection(
+            _Reference(self, second).usage
+        ):
             return
         if self._equivalent(first, second):
             self._warned_duplicates.add(key)
@@ -526,7 +535,7 @@ class ProjectView(Project):
         buckets = {}
         for file in source:
             identity = self._compilation_identity(file)
-            for item in sorted(set(file.usedin)):
+            for item in sorted(_Reference(self, file).usage):
                 buckets.setdefault((identity, item), []).append(file)
             if not file.usedin:
                 representatives[file].add(file)
@@ -1095,7 +1104,7 @@ class ProjectView(Project):
             graph = fileset._fileset._files
             incoming = list(graph.in_edges(anchor, data=True))
             graph.add_node(file)
-            file._parent = fileset._fileset
+            file.parent = fileset._fileset
             if order is None:
                 file.order = anchor.order
             for predecessor, _, data in incoming:

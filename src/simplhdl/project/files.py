@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import MutableSequence
+from contextlib import nullcontext
+from copy import deepcopy
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Generator, Iterable, Type
 from weakref import WeakValueDictionary
+
+from ._guarded_settings import GuardedCell, GuardedSettings, SettingsCoordinator, _UnsafeLegacyValue
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -33,6 +38,42 @@ class File:
     _default_encrypt: bool = False
     _path_relative_to: Path | None = None
 
+    def __getattribute__(self, name):
+        if not name.startswith("_"):
+            try:
+                attributes = object.__getattribute__(self, "_extra_attributes")
+            except AttributeError:
+                pass
+            else:
+                try:
+                    return attributes[name]
+                except KeyError:
+                    pass
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        if name.startswith("_") or hasattr(getattr(type(self), name, None), "__set__"):
+            object.__setattr__(self, name, value)
+            return
+        try:
+            attributes = object.__getattribute__(self, "_extra_attributes")
+        except AttributeError:
+            object.__setattr__(self, name, value)
+        else:
+            attributes[name] = value
+
+    def __delattr__(self, name):
+        if not name.startswith("_"):
+            try:
+                attributes = object.__getattribute__(self, "_extra_attributes")
+            except AttributeError:
+                pass
+            else:
+                if name in attributes:
+                    del attributes[name]
+                    return
+        object.__delattr__(self, name)
+
     def __new__(cls, file: Path | str, **attributes) -> File:
         # A v1 declaration is a distinct use, even when another declaration
         # names the same physical path. Legacy construction keeps its cache.
@@ -58,75 +99,147 @@ class File:
             logger.debug(f"File {self._path} already initialized")
             return
 
+        self._settings_coordinator = SettingsCoordinator()
+        self._extra_attributes = GuardedSettings(self._settings_coordinator)
+        for name in tuple(self.__dict__):
+            if not name.startswith("_"):
+                self._extra_attributes[name] = self.__dict__.pop(name)
         self._path: Path = Path(file) if isinstance(file, str) else file
         self._graph: nx.DiGraph[File] | None = None
         self._parent: Fileset | None = None
-        self._usedin: list[str] = attributes.get("usedin", self._default_usedin)
-        self._order: float = attributes.get("order", self._default_order)
-        self._encrypt: bool = attributes.get("encrypt", self._default_encrypt)
-        self.generated: bool = attributes.get("generated", False)
-        self.parent_file: File | None = attributes.get("parent_file")
+        self._usedin = GuardedCell(self._settings_coordinator, attributes.get("usedin", self._default_usedin))
+        order = attributes.get("order", self._default_order)
+        self._order = GuardedCell(self._settings_coordinator, float(order) if isinstance(order, FileOrder) else order)
+        self._encrypt = GuardedCell(self._settings_coordinator, attributes.get("encrypt", self._default_encrypt))
+        self._generated = GuardedCell(self._settings_coordinator, attributes.get("generated", False))
+        self._parent_file: File | None = attributes.get("parent_file")
         self._initialized = True
+
+    def __copy__(self):
+        with self._settings_coordinator.read():
+            result = object.__new__(type(self))
+            result.__dict__ = self.__dict__.copy()
+            result._settings_coordinator = SettingsCoordinator()
+            result._settings_coordinator.attach(self._settings_coordinator)
+            result._extra_attributes = GuardedSettings(result._settings_coordinator)
+            result._extra_attributes._value = self._extra_attributes._snapshot()
+            for name in ("_usedin", "_order", "_encrypt", "_generated", "_scope"):
+                cell = getattr(self, name, None)
+                if isinstance(cell, GuardedCell):
+                    setattr(result, name, GuardedCell(result._settings_coordinator, cell._snapshot()))
+            if hasattr(self, "_v1_properties"):
+                result._v1_properties = deepcopy(self._v1_properties)
+            return result
 
     @classmethod
     def set_path_relative_to(cls, path: Path | None) -> None:
-        if path is not None:
-            path = path.resolve()
-        cls._path_relative_to = path
+        from .project import Project
+
+        project = Project._instance
+        guard = project._settings_coordinator.write() if project is not None else nullcontext()
+        with guard:
+            if path is not None:
+                path = path.resolve()
+            cls._path_relative_to = path
 
     @property
     def path(self) -> Path:
-        try:
-            if self._path_relative_to is not None:
-                return self._path.resolve().relative_to(self._path_relative_to.resolve())
-        except ValueError:
-            pass
-        return self._path.resolve()
+        with self._settings_coordinator.read():
+            try:
+                if self._path_relative_to is not None:
+                    return self._path.resolve().relative_to(self._path_relative_to.resolve())
+            except ValueError:
+                pass
+            return self._path.resolve()
 
     @property
     def parent(self) -> Fileset:
-        return self._parent
+        with self._settings_coordinator.read():
+            return self._parent
 
     @parent.setter
     def parent(self, parent: Fileset) -> None:
-        self._parent = parent
+        with self._settings_coordinator.write():
+            if parent is not None:
+                self._attach_model(parent.project._settings_coordinator)
+            self._parent = parent
+
+    def _attach_model(self, coordinator):
+        seen = set()
+        chain = []
+        target = coordinator._target
+        file = self
+        while file is not None and id(file) not in seen:
+            seen.add(id(file))
+            current = file._settings_coordinator._target
+            if current is not file._settings_coordinator and current is not target:
+                raise _UnsafeLegacyValue("File reference belongs to another Project Model")
+            chain.append(file)
+            file = file._parent_file
+        for file in chain:
+            file._settings_coordinator.attach(coordinator)
 
     @property
-    def usedin(self) -> list[str]:
-        return self._usedin
+    def usedin(self) -> MutableSequence[str]:
+        return self._usedin.value
 
     @usedin.setter
     def usedin(self, usedin: list[str]) -> None:
-        if isinstance(usedin, list):
-            self._usedin = usedin
+        if isinstance(usedin, MutableSequence):
+            self._usedin.value = usedin
         else:
-            self._usedin = [usedin]
+            self._usedin.value = [usedin]
 
     @property
     def encrypt(self) -> bool:
-        return self._encrypt
+        return self._encrypt.value
 
     @encrypt.setter
     def encrypt(self, encrypt: bool) -> None:
-        self._encrypt = encrypt
+        self._encrypt.value = encrypt
 
     @property
     def order(self) -> float:
-        return self._order
+        return self._order.value
 
     @order.setter
     def order(self, order: float) -> None:
-        self._order = order
+        self._order.value = float(order) if isinstance(order, FileOrder) else order
+
+    @property
+    def generated(self) -> bool:
+        return self._generated.value
+
+    @generated.setter
+    def generated(self, generated: bool) -> None:
+        self._generated.value = generated
+
+    @property
+    def parent_file(self) -> File | None:
+        with self._settings_coordinator.read():
+            return self._parent_file
+
+    @parent_file.setter
+    def parent_file(self, file: File | None) -> None:
+        with self._settings_coordinator.write():
+            if file is not None:
+                if self._settings_coordinator._target is not self._settings_coordinator:
+                    file._attach_model(self._settings_coordinator)
+                elif file._settings_coordinator._target is not file._settings_coordinator:
+                    self._attach_model(file._settings_coordinator)
+            self._parent_file = file
 
     def __str__(self) -> str:
-        return str(self._path)
+        with self._settings_coordinator.read():
+            return str(self._path)
 
     def __repr__(self) -> str:
-        if self._parent is None:
-            parent_name = None
-        else:
-            parent_name = self._parent.name
-        return f"{self.__class__.__name__}(path={self._path}, parent={parent_name})"
+        with self._settings_coordinator.read():
+            if self._parent is None:
+                parent_name = None
+            else:
+                parent_name = self._parent.name
+            return f"{self.__class__.__name__}(path={self._path}, parent={parent_name})"
 
 
 FileClass = Type[File]
@@ -268,16 +381,18 @@ class HdlFile(File):
 
     @property
     def library(self) -> Library:
-        if not self._library:
-            return self.parent.library
-        return self._library
+        with self._settings_coordinator.read():
+            if not self._library:
+                return self.parent.library
+            return self._library
 
     def __repr__(self) -> str:
-        if self._parent is None:
-            parent_name = None
-        else:
-            parent_name = self._parent.name
-        return f"{self.__class__.__name__}(path={self._path}, parent={parent_name}, library={self._library})"
+        with self._settings_coordinator.read():
+            if self._parent is None:
+                parent_name = None
+            else:
+                parent_name = self._parent.name
+            return f"{self.__class__.__name__}(path={self._path}, parent={parent_name}, library={self._library})"
 
 
 @FileFactory.register(extension=".sv")
@@ -320,15 +435,15 @@ class ConstraintFile(ImplementationFile):
 
     def __init__(self, file: Path, **attributes) -> None:
         super().__init__(file, **attributes)
-        self._scope: str | None = attributes.get("scope", self._default_scope)
+        self._scope = GuardedCell(self._settings_coordinator, attributes.get("scope", self._default_scope))
 
     @property
     def scope(self) -> str | None:
-        return self._scope
+        return self._scope.value
 
     @scope.setter
     def scope(self, scope: str | None) -> None:
-        self._scope = scope
+        self._scope.value = scope
 
 
 class SimulationFile(File):

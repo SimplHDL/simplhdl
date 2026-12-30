@@ -40,6 +40,7 @@ class Project(metaclass=_ProjectSingleton):
 
     def __init__(self, name: str, **attributes) -> None:
         from ._guarded_settings import GuardedCell, GuardedSettings, SettingsCoordinator
+        from ._guarded_targets import GuardedTargets
 
         self._settings_coordinator = SettingsCoordinator()
         self._name = GuardedCell(self._settings_coordinator, name)
@@ -50,8 +51,8 @@ class Project(metaclass=_ProjectSingleton):
         self._defines = GuardedSettings(self._settings_coordinator)
         self._plusargs = GuardedSettings(self._settings_coordinator)
         self._hooks = GuardedSettings(self._settings_coordinator)
-        self._targets: dict[str, Target] = {}
-        self._builddir: Path | None = None
+        self._targets = GuardedTargets(self._settings_coordinator)
+        self._builddir = GuardedCell(self._settings_coordinator, None)
 
     @property
     def name(self) -> str:
@@ -63,11 +64,11 @@ class Project(metaclass=_ProjectSingleton):
 
     @property
     def buildDir(self) -> Path | None:
-        return self._builddir
+        return self._builddir.value
 
     @buildDir.setter
     def buildDir(self, path: Path):
-        self._builddir = path
+        self._builddir.value = path
 
     @property
     def defaultDesign(self) -> Design | None:
@@ -103,7 +104,7 @@ class Project(metaclass=_ProjectSingleton):
         return self._hooks
 
     @property
-    def targets(self) -> dict[str, Target]:
+    def targets(self) -> MutableMapping[str, Target]:
         return self._targets
 
     @property
@@ -156,10 +157,11 @@ class Project(metaclass=_ProjectSingleton):
             self._hooks[name] = [command]
 
     def add_target(self, target: Target) -> None:
-        if target.name in self._targets:
-            logger.warning(f"Ignore '{target.name}', target already exists")
-        else:
-            self._targets[target.name] = target
+        with self._settings_coordinator.write():
+            if target.name in self._targets:
+                logger.warning(f"Ignore '{target.name}', target already exists")
+            else:
+                self._targets[target.name] = target
 
     def validate(self) -> None:
         for design in self._designs:

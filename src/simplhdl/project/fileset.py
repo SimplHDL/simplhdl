@@ -179,7 +179,7 @@ class Fileset:
         # if this is the first file
         elif not self._roots:
             self._files.add_node(file)
-            file._parent = self
+            file.parent = self
             self._roots = [file]
             self._leafs = [file]
         # If this is not the first file add and edge from this file to all
@@ -187,7 +187,7 @@ class Fileset:
         elif self._roots and file not in self._roots:
             for r in self._roots:
                 self._files.add_edge(file, r)
-            file._parent = self
+            file.parent = self
             self._roots = [file]
         if hasattr(file, "library") and file.library is not None:
             self._project.defaultDesign.add_library(file.library)
@@ -200,7 +200,7 @@ class Fileset:
         new_file.parent_file = file
         children = list(self._files.successors(file))
         self._files.add_edge(file, new_file)
-        new_file._parent = self
+        new_file.parent = self
         for child in children:
             if child is new_file:
                 continue
@@ -239,7 +239,7 @@ class Fileset:
                 dependent._v1_required_after = tuple(
                     new_file if item is file else item for item in dependent._v1_required_after
                 )
-        new_file._parent = self
+        new_file.parent = self
         new_file.usedin = list(file.usedin)
         new_file.order = file.order
         new_file.encrypt = file.encrypt

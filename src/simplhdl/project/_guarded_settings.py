@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from argparse import Namespace
 from collections.abc import MutableMapping, MutableSequence, MutableSet
 from contextlib import contextmanager
 from copy import deepcopy
@@ -59,7 +60,10 @@ class SettingsCoordinator:
             try:
                 yield
             except _UnsafeLegacyValue as exc:
-                if target._unsafe is not None:
+                current = self._target
+                if current._unsafe is not None:
+                    current._unsafe(exc)
+                elif target._unsafe is not None:
                     target._unsafe(exc)
                 raise
 
@@ -75,7 +79,8 @@ def _copy_value(value):
             continue
         seen.add(id(item))
         if isinstance(item, _GuardedValue):
-            pending.append(item._value)
+            # Guarded values already contain isolated data; their deepcopy
+            # takes the owning coordinator lock when the snapshot is made.
             continue
         if isinstance(item, str):
             text = str.__str__(item)
@@ -210,6 +215,75 @@ class _GuardedMapping(_GuardedValue, MutableMapping):
     def __ior__(self, other):
         self.update(other)
         return self
+
+
+def _validate_namespace_keys(values):
+    if any(
+        not isinstance(name, str)
+        or name in {"_guard_coordinator", "_guard_values", "__dict__"}
+        or hasattr(Namespace, name)
+        for name in values
+    ):
+        raise _UnsafeLegacyValue("Cannot safely represent Target argument names")
+
+
+class _GuardedNamespaceMapping(_GuardedMapping):
+    def __setitem__(self, key, value):
+        with self._coordinator.write():
+            key = _copy_value(key)
+            _validate_namespace_keys((key,))
+            super().__setitem__(key, value)
+
+    def setdefault(self, key, default=None):
+        with self._coordinator.write():
+            key = _copy_value(key)
+            _validate_namespace_keys((key,))
+            return super().setdefault(key, default)
+
+    def update(self, *args, **kwargs):
+        with self._coordinator.write():
+            values = _copy_value(dict(*args, **kwargs))
+            _validate_namespace_keys(values)
+            self._value.update(values)
+
+
+class GuardedNamespace(Namespace):
+    """A legacy argparse namespace whose public attributes remain coordinated."""
+
+    def __init__(self, coordinator, values):
+        object.__setattr__(self, "_guard_coordinator", coordinator)
+        object.__setattr__(self, "_guard_values", values)
+
+    @property
+    def __dict__(self):
+        return _GuardedNamespaceMapping(self._guard_coordinator, self._guard_values)
+
+    def __getattr__(self, name):
+        try:
+            return self.__dict__[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __setattr__(self, name, value):
+        self.__dict__[name] = value
+
+    def __delattr__(self, name):
+        try:
+            del self.__dict__[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __copy__(self):
+        with self._guard_coordinator.read():
+            return Namespace(
+                **{key: _expose(self._guard_coordinator, value) for key, value in self._guard_values.items()}
+            )
+
+    def __deepcopy__(self, memo):
+        with self._guard_coordinator.read():
+            result = Namespace(**deepcopy(self._guard_values, memo))
+            memo[id(self)] = result
+            return result
 
 
 class _GuardedList(_GuardedValue, MutableSequence):

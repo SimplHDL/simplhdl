@@ -85,11 +85,13 @@ rules. Provisionally, the outer `EditSession.result` reports preparation diagnos
 validation result. Full validation diagnostics are available through the run context at lifecycle boundaries.
 
 During migration, the temporary legacy adapter coordinates defines, parameters, generics, plusargs, project name and
-part, design top levels, hooks, and public Design and Fileset operations with v1 edits. It copies mutable inputs, guards
-supported nested built-in containers, and reports values it cannot safely isolate. This does not promise permanent
-unversioned compatibility or protect unrelated legacy-facing model attributes from concurrent mutation. In particular,
-legacy targets, the project build directory, and File attributes are not covered; concurrent legacy writes through
-those paths remain unsafe.
+part, design top levels, hooks, targets, the build directory, and public Design, Fileset, and File operations with v1
+edits. It copies mutable inputs, guards supported nested built-in containers, and reports values it cannot safely isolate.
+File provenance and Target references belonging to a different Project Model cannot be shared when they cannot be
+coordinated. The legacy `File.set_path_relative_to()` setting is process-global: it is coordinated with the current
+legacy Project, not isolated between independently active Projects. Avoid changing it while another Project is active.
+The adapter does not promise permanent unversioned compatibility or protect private implementation state and unrelated
+legacy-facing attributes from concurrent mutation.
 
 ```python
 with project.edit() as edit:
