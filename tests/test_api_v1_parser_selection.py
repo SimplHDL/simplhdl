@@ -8,7 +8,7 @@ import pytest
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import Flow, FlowInfo, Parser
-from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
@@ -16,7 +16,7 @@ from simplhdl_fusesocparser.fusesocparser import FuseSocParser
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 
 
-def run_plugins(tmp_path, monkeypatch, parsers, requested=None, on_flow=None):
+def run_plugins(tmp_path, monkeypatch, parsers, requested=None, on_flow=None, flow_class=None):
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
@@ -26,7 +26,7 @@ def run_plugins(tmp_path, monkeypatch, parsers, requested=None, on_flow=None):
                 raise AssertionError("unexpected flow")
             on_flow(project)
 
-    classes = {**parsers, "test": TestFlow}
+    classes = {**parsers, "test": flow_class or TestFlow}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
@@ -232,6 +232,62 @@ def test_explicit_bundled_spec_disambiguates_discovery(tmp_path, monkeypatch):
         is None
     )
     assert [file.path for file in observed] == [source]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_bundled_symlink_spec_keeps_selected_directory_context(tmp_path, monkeypatch, explicit):
+    selected_dir = tmp_path / "selected"
+    actual_dir = tmp_path / "actual"
+    selected_dir.mkdir()
+    actual_dir.mkdir()
+    (selected_dir / "hdl").mkdir()
+    (actual_dir / "project.yml").write_text(
+        "#%SimplAPI=1.0\ndependencies:\n  - hdl/child.yml\nfiles:\n  - top.v\ntargets:\n  inspect: test\n"
+    )
+    (selected_dir / "project.yml").symlink_to(actual_dir / "project.yml")
+    (selected_dir / "hdl/child.yml").write_text("#%SimplAPI=1.0\nfiles:\n  - child.v\n")
+    (selected_dir / "hdl/child.v").write_text("module child; endmodule")
+    (selected_dir / "top.v").write_text("module top; endmodule")
+    monkeypatch.chdir(selected_dir)
+    observed = []
+
+    class Inspect(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            observed.append(([file.path for file in self.get_files()], self.project.get_target("inspect").cwd))
+
+    requested = Path("project.yml") if explicit else None
+    assert run_plugins(tmp_path, monkeypatch, {"bundled": SimplHdlParser}, requested, flow_class=Inspect) is None
+    assert observed == [([selected_dir / "hdl/child.v", selected_dir / "top.v"], selected_dir)]
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_v1_recognized_symlink_path_is_passed_unchanged(tmp_path, monkeypatch, explicit):
+    actual = tmp_path / "actual.spec"
+    actual.write_text("example")
+    selected = tmp_path / "selected.spec"
+    selected.symlink_to(actual)
+    events = []
+
+    class SymlinkParser(Parser):
+        def recognize(self, context, config, requested):
+            events.append(("recognize", requested))
+            return selected
+
+        def parse(self, context, config, project, spec_path):
+            events.append(("parse", spec_path))
+
+    requested = selected if explicit else None
+    assert (
+        run_plugins(
+            tmp_path, monkeypatch, {"parser": SymlinkParser}, requested, lambda project: events.append(("flow",))
+        )
+        is None
+    )
+    assert events == [("recognize", requested), ("parse", selected), ("flow",)]
 
 
 def test_invalid_recognition_path_fails_without_parsing(tmp_path, monkeypatch, caplog):

@@ -133,7 +133,8 @@ class SimplHdlParser(ParserBase):
             if filename.is_file():
                 with filename.open() as fp:
                     if fp.readline().strip() == self._format_id:
-                        matches.append(filename.resolve())
+                        # Relative declarations belong to the selected path, not a symlink target.
+                        matches.append(filename.absolute())
         if len(matches) > 1:
             raise ParserError(f"Ambiguous SimplHDL specifications: {', '.join(map(str, sorted(matches)))}")
         return matches[0] if matches else None
