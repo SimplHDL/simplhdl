@@ -10,7 +10,7 @@ from xml.etree.ElementTree import Element, parse
 from zipfile import ZipFile
 
 from simplhdl import Fileset
-from simplhdl.api.v1 import Generator
+from simplhdl.api.v1 import Generator as V1Generator
 from simplhdl.plugin import (
     FlowBase,
     FlowCategory,
@@ -254,7 +254,7 @@ def _qsys_related(source):
     return related
 
 
-class QuartusGenerator(Generator):
+class QuartusGenerator(V1Generator):
     # Used only by the temporary legacy inspection/MCP adapters, never to gate v1 execution.
     supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
 

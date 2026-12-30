@@ -631,3 +631,111 @@ def test_combined_flow_does_not_simulate_implementation_only_ip(tmp_path, monkey
 
     assert main() is None
     assert reached == [[tmp_path / "build/combined/quartus_generator/ips/core.ip"]]
+
+
+def test_staging_one_context_does_not_relocate_distinct_same_path_reference(tmp_path, monkeypatch):
+    source = tmp_path / "core.ip"
+    source.write_text("original IP")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for tool in ("quartus_sh", "quartus"):
+        executable = bindir / tool
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    observed = []
+
+    class ModelParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.part = "part"
+                project.top_levels = ["top"]
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, library="build_lib", usage="implementation")
+                fileset.add_file(source, library="sim_lib", usage="simulation")
+
+    class Observe(Generator):
+        priority = 1
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(
+                (
+                    [(ref.path, ref.library, ref.usage) for ref in project.files()],
+                    [(ref.path, ref.library) for ref in project.files(view="source")],
+                )
+            )
+
+    classes = {"parser": ModelParser, "quartus_generator": QuartusGenerator, "observe": Observe, "quartus": QuartusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus"])
+
+    assert main() is None
+    staged = tmp_path / "build/quartus/quartus_generator/ips/core.ip"
+    assert observed == [
+        (
+            [(staged, "build_lib", {"implementation"}), (source, "sim_lib", {"simulation"})],
+            [(source, "build_lib"), (source, "sim_lib")],
+        )
+    ]
+    assert source.read_text() == staged.read_text() == "original IP"
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_qsys_simulation_generates_root_and_related_ip(tmp_path, monkeypatch, archived):
+    text = '<parameter name="logicalView">sub/core.ip</parameter>'
+    if archived:
+        source = tmp_path / "system.qsys.zip"
+        with ZipFile(source, "w") as archive:
+            archive.writestr("system.qsys", text)
+            archive.writestr("sub/core.ip", "child IP")
+    else:
+        source = tmp_path / "system.qsys"
+        source.write_text(text)
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "sub/core.ip").write_text("child IP")
+    original = source.read_bytes()
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\nfiles: [{source.name}]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        'printf "generated %s\\n" "$name" > "$base/$name.sv"\n'
+        'printf \'<sim><file path="%s.sv" type="SYSTEM_VERILOG" library="work"/></sim>\' "$name" > "$base/$name.spd"\n'
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    observed = []
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(ref.path for ref in project.files(file_type="systemverilogfile", usage="simulation"))
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+
+    assert main() is None
+    stage = tmp_path / "build/simulation/quartus_generator/qsys/system"
+    assert observed == [stage / "system/system.sv", stage / "sub/core/core.sv"]
+    assert source.read_bytes() == original
