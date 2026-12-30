@@ -88,6 +88,7 @@ class Simplhdl:
             attach_model(self.project_view)
         try:
             if self.args.flow == "info":
+                flow.inspection_file_types = self.context.file_types
                 target = getattr(self.args, "infoflow", None)
                 target_flow = flow
                 if target:

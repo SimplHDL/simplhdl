@@ -30,6 +30,7 @@ from simplhdl.project.files import (
     QuartusQsysZipFile,
     SdcFile,
     SystemVerilogFile,
+    UnknownFile,
     UsedIn,
     VerilogFile,
     VhdlFile,
@@ -266,8 +267,11 @@ class QuartusGenerator(V1Generator):
     supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
 
     @staticmethod
-    def legacy_inspection_accepts(file, flow):
+    def accepts_inspection_input(file, flow):
         """Select inputs for the legacy inspection adapter until v1 inspection is migrated."""
+        # A plugin-defined specialization may use an unknown legacy wrapper.
+        if isinstance(file, UnknownFile):
+            return True
         if not isinstance(file, (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)):
             return False
         if flow.category == FlowCategory.SIMULATION:
