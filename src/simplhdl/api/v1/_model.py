@@ -329,6 +329,7 @@ class ProjectView(Project):
         self._edit_owner = None
         self._lock = RLock()
         self._execution = local()
+        self._deferred_generators = 0
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
@@ -617,11 +618,17 @@ class ProjectView(Project):
 
     @contextmanager
     def generator_execution(self, *, deferred=False):
-        state = {"edits": 0, "deferred": deferred}
+        state = {"edits": 0}
         self._execution.generator = state
+        if deferred:
+            with self._lock:
+                self._deferred_generators += 1
         try:
             yield state
         finally:
+            if deferred:
+                with self._lock:
+                    self._deferred_generators -= 1
             del self._execution.generator
 
     @contextmanager
@@ -633,9 +640,6 @@ class ProjectView(Project):
             if outermost:
                 state = getattr(self._execution, "generator", None)
                 if state is not None:
-                    if state["edits"]:
-                        self._failed = True
-                        raise ProjectError("A Generator may use only one outermost project edit")
                     state["edits"] += 1
                 self._editing = True
                 self._edit_owner = get_ident()
@@ -643,8 +647,7 @@ class ProjectView(Project):
                 session = _EditSession()
                 yield session
                 if outermost and not self._failed and not self._context.diagnostics.failed:
-                    state = getattr(self._execution, "generator", None)
-                    if state is not None and state["deferred"]:
+                    if self._deferred_generators:
                         self.prepare()
                     else:
                         session._result = self.validate()

@@ -46,8 +46,8 @@ def test_nested_edits_share_the_outer_validation(tmp_path, monkeypatch):
     assert results[0].can_continue and not results[0].diagnostics
 
 
-def test_generator_cannot_open_two_outer_edits(tmp_path, monkeypatch):
-    events = []
+def test_generator_can_open_multiple_outer_edits(tmp_path, monkeypatch):
+    results = []
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -58,21 +58,54 @@ def test_generator_cannot_open_two_outer_edits(tmp_path, monkeypatch):
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with project.edit():
+            with project.edit() as first:
                 project.defines["first"] = 1
-            with project.edit():
+            with project.edit() as second:
+                assert project.defines["first"] == 1
                 project.defines["second"] = 2
+            results.extend((first.result, second.result))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            events.append("flow")
+            assert dict(project.defines) == {"first": 1, "second": 2}
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    assert main() == 1
-    assert not events
+    assert main() is None
+    assert len(results) == 2
+    assert all(result.can_continue and not result.diagnostics for result in results)
+
+
+def test_multiple_edits_are_allowed_in_parser_and_flow(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            for name in ("parse-first", "parse-second"):
+                with project.edit() as edit:
+                    project.defines[name] = True
+                results.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            for name in ("flow-first", "flow-second"):
+                with project.edit() as edit:
+                    project.defines[name] = True
+                results.append(edit.result)
+            assert len(project.defines) == 4
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert len(results) == 4
+    assert all(result.can_continue and not result.diagnostics for result in results)
 
 
 def test_concurrent_edits_and_reads_do_not_expose_partial_changes(tmp_path, monkeypatch):
@@ -414,10 +447,10 @@ def test_edit_validation_result_excludes_another_workers_diagnostic(tmp_path, mo
     assert {item.identifier for item in all_diagnostics} == {"simplhdl.order_override", "example.peer"}
 
 
-@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
-def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monkeypatch):
+def test_generator_workers_can_make_multiple_outer_edits(tmp_path, monkeypatch):
     first_done, release_first = Event(), Event()
     outcomes = []
+    results = []
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -430,10 +463,11 @@ def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monke
         def run(self, context, config, project, flow, generator_dir):
             def first():
                 try:
-                    with project.edit():
+                    with project.edit() as first_edit:
                         project.defines["first"] = 1
                         with project.edit():
                             project.defines["nested"] = 2
+                    results.append(first_edit.result)
                     first_done.set()
                     assert release_first.wait(5)
                 finally:
@@ -441,13 +475,10 @@ def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monke
 
             def second():
                 assert first_done.wait(5)
-                try:
-                    with project.edit():
-                        project.defines["second"] = 3
-                except ProjectError:
-                    outcomes.append("rejected")
-                else:
-                    outcomes.append("accepted")
+                with project.edit() as second_edit:
+                    assert project.defines["nested"] == 2
+                    project.defines["second"] = 3
+                results.append(second_edit.result)
 
             with ThreadPoolExecutor(max_workers=2) as pool:
                 one = pool.submit(first)
@@ -466,11 +497,12 @@ def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monke
             outcomes.append("flow")
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    assert main() == 1
-    assert outcomes == ["rejected"]
+    assert main() is None
+    assert outcomes == ["flow"]
+    assert len(results) == 2
+    assert all(result.can_continue and not result.diagnostics for result in results)
 
 
-@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
 def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypatch):
     results = []
 
@@ -484,9 +516,10 @@ def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypat
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             def worker():
-                with project.edit() as edit:
-                    project.defines["ready"] = True
-                results.append(edit.result)
+                for name in ("first", "second"):
+                    with project.edit() as edit:
+                        project.defines[name] = True
+                    results.append(edit.result)
 
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(worker).result(timeout=5)
@@ -496,16 +529,164 @@ def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypat
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            assert project.defines["ready"] is True
+            assert project.defines["first"] is True
+            assert project.defines["second"] is True
+            with project.edit() as edit:
+                project.defines["flow"] = True
+            assert edit.result.can_continue
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
     monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
     assert main() is None
-    assert results == [None]
+    assert results == [None, None]
 
 
-@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
-def test_generator_workers_using_parser_captured_project_share_one_edit_allowance(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "edit_kind",
+    [
+        "none",
+        "hook",
+        pytest.param("worker", marks=pytest.mark.xfail(strict=True, reason="Worker edit attribution is unresolved")),
+    ],
+)
+def test_generator_completion_validation_distinguishes_edits(tmp_path, monkeypatch, edit_kind):
+    original = tmp_path / "original.sv"
+    other = tmp_path / "other.sv"
+    original.write_text("original")
+    other.write_text("other")
+    first = tmp_path / "first.sv"
+    second = tmp_path / "second.sv"
+    first.symlink_to(original)
+    second.symlink_to(other)
+    change_requested, changed = Event(), Event()
+    results = []
+
+    def retarget_source():
+        assert change_requested.wait(5)
+        try:
+            second.unlink()
+            second.symlink_to(original)
+        finally:
+            changed.set()
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("input")
+                fileset.add_file(first)
+                fileset.add_file(second)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            if edit_kind != "none":
+
+                def worker():
+                    with project.edit() as edit:
+                        project.defines["ready"] = True
+                    results.append(edit.result)
+
+                if edit_kind == "worker":
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(worker).result(timeout=5)
+                else:
+                    worker()
+            # An external filesystem change makes a repeated validation observable.
+            change_requested.set()
+            assert changed.wait(5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            results.append([item.identifier for item in context.diagnostics.diagnostics])
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        external_change = pool.submit(retarget_source)
+        try:
+            assert main() is None
+        finally:
+            change_requested.set()
+        external_change.result(timeout=5)
+    if edit_kind != "none":
+        edit_result, diagnostics = results
+        assert edit_result.can_continue and not edit_result.diagnostics
+        assert diagnostics == []
+    else:
+        assert results == [["simplhdl.duplicate_reference"]]
+
+
+def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, monkeypatch):
+    original = tmp_path / "original.sv"
+    other = tmp_path / "other.sv"
+    original.write_text("original")
+    other.write_text("other")
+    first = tmp_path / "first.sv"
+    second = tmp_path / "second.sv"
+    first.symlink_to(original)
+    second.symlink_to(other)
+    allow_worker = Event()
+    change_requested, changed = Event(), Event()
+    captured = {}
+    observed = []
+
+    def retarget_source():
+        assert change_requested.wait(5)
+        try:
+            second.unlink()
+            second.symlink_to(original)
+        finally:
+            changed.set()
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("input")
+                fileset.add_file(first)
+                fileset.add_file(second)
+
+            def worker():
+                assert allow_worker.wait(5)
+                with project.edit():
+                    project.defines["parser-worker"] = True
+
+            captured["worker"] = captured["pool"].submit(worker)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            allow_worker.set()
+            captured["worker"].result(timeout=5)
+            change_requested.set()
+            assert changed.wait(5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(item.identifier for item in context.diagnostics.diagnostics)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        captured["pool"] = pool
+        external_change = pool.submit(retarget_source)
+        try:
+            assert main() is None
+        finally:
+            allow_worker.set()
+            change_requested.set()
+        external_change.result(timeout=5)
+    assert observed == ["simplhdl.duplicate_reference"]
+
+
+def test_generator_workers_can_edit_using_parser_captured_project(tmp_path, monkeypatch):
     captured = {}
     outcomes = []
 
@@ -526,13 +707,8 @@ def test_generator_workers_using_parser_captured_project_share_one_edit_allowanc
                     assert project.files()[0].library == "work"
 
             def second():
-                try:
-                    with captured["project"].edit():
-                        captured["project"].defines["late"] = True
-                except ProjectError:
-                    outcomes.append("rejected")
-                else:
-                    outcomes.append("accepted")
+                with captured["project"].edit():
+                    captured["project"].defines["late"] = True
 
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(first).result(timeout=5)
@@ -546,8 +722,8 @@ def test_generator_workers_using_parser_captured_project_share_one_edit_allowanc
             outcomes.append("flow")
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    assert main() == 1
-    assert outcomes == ["rejected"]
+    assert main() is None
+    assert outcomes == ["flow"]
 
 
 def test_parser_worker_edit_is_not_charged_to_running_generator(tmp_path, monkeypatch):

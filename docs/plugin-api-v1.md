@@ -74,8 +74,9 @@ provides a `project.edit()` context manager for grouped, exclusive model edits. 
 and validates the model when the block exits; the faster mode defers full validation until after all generators. An
 exception escaping the edit block fails the run even if a plugin catches it afterward. The core prevents further model
 edits, safely stops or awaits other workers, and retains the traceback. The failed run's model is discarded; rollback is
-not required, and files already written are not automatically rolled back. A generator may use at most one outermost
-edit block per run; a no-op generator may omit it, and the core still validates at completion in the default mode.
+not required, and files already written are not automatically rolled back. A generator may use multiple outermost edit
+blocks; each is prepared and validated at exit in the default mode. A no-op generator may omit edits, and the core still
+validates at completion in the default mode.
 Nested blocks in the same plugin execution share the lock and count as the same edit; validation runs when the outermost
 block exits. An exception escaping an inner block also fails the run, even if caught afterward. If validation on edit
 exit reports an effective error or fatal diagnostic, the core similarly stops accepting further edits and abandons the

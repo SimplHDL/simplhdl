@@ -64,14 +64,15 @@ core provides a `project.edit()` context manager for grouped, exclusive model ed
 prepares and validates the model when the block exits; the faster mode defers full validation until after all generators.
 An exception escaping the edit block fails the run even if a plugin catches it afterward. The core prevents further
 model edits, safely stops or awaits other workers, and retains the traceback. The failed run's model is discarded;
-rollback is not required, and files already written are not automatically rolled back. A generator may use at most one
-outermost edit block per run; a no-op generator may omit it, and the core still validates at completion in the default
-mode. Nested blocks in the same plugin execution share the lock and count as the same edit; validation runs when the
-outermost block exits. An exception escaping an inner block also fails the run, even if caught afterward. If validation
-on edit exit reports an effective error or fatal diagnostic, the core similarly stops accepting further edits and
-abandons the run, safely stopping or awaiting parallel workers. Diagnostics demoted to warnings follow the configured
-continuation rules. The edit context yields an `EditSession`; after the outermost exit its `result` exposes the
-`ValidationResult`, or `None` when full validation is deferred. Normal validation outcomes do not raise exceptions.
+rollback is not required, and files already written are not automatically rolled back. A generator may use multiple
+outermost edit blocks; each is prepared and validated at exit in the default mode. A no-op generator may omit edits, and
+the core still validates at completion in the default mode. Nested blocks in the same plugin execution share the lock
+and count as the same edit; validation runs when the outermost block exits. An exception escaping an inner block also
+fails the run, even if caught afterward. If validation on edit exit reports an effective error or fatal diagnostic, the
+core similarly stops accepting further edits and abandons the run, safely stopping or awaiting parallel workers.
+Diagnostics demoted to warnings follow the configured continuation rules. The edit context yields an `EditSession`;
+after the outermost exit its `result` exposes the `ValidationResult`, or `None` when full validation is deferred. Normal
+validation outcomes do not raise exceptions.
 The run is marked failed regardless of whether the plugin inspects the result.
 
 A generator author declares a numeric priority without naming other generators; higher values run earlier and the base
@@ -724,8 +725,8 @@ minimum, review the interface against these scenarios:
 99. An exception escaping an edit block fails the run even if caught afterward; no subsequent generator or flow can
     commit model changes, and the traceback is retained.
 100. Model reads by other plugins do not observe half-finished edits; separate reads may see different completed edits.
-101. A generator may use at most one outermost edit block per run; a no-op generator may omit it and is still validated
-     at completion in the default mode.
+101. A generator may use multiple outermost edit blocks; a no-op generator may omit edits and is still validated at
+     completion in the default mode.
 102. Plugin model mutations outside `project.edit()` are rejected; read-only queries need no edit block.
 103. Nested edit blocks in the same plugin execution share the lock, count as one edit, and validate on outermost exit.
 104. An exception escaping an inner edit block fails the run even if it is caught afterward.

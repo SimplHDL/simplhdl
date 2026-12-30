@@ -1289,10 +1289,10 @@ class Project:
         Read-only queries do not require one. This is a model-safety rule, not a restriction on plugin roles.
 
         In the default validation mode, the core prepares and validates the model when the edit block exits. The faster
-        mode defers full validation until after all generators. A generator may use at most one outermost edit block
-        per run; its exit validation counts as that generator's validation, without repeating it on return. A generator
-        with no edits may omit the block, and the core still validates at completion in the default mode. Validation
-        uses one stable model state, waiting for an active edit or using a consistent snapshot as needed.
+        mode defers full validation until after all generators. A generator may use multiple outermost edit blocks;
+        each is prepared and validated at exit in the default mode, without repeating that validation on return. A
+        generator with no edits may omit the block, and the core still validates at completion in the default mode.
+        Validation uses one stable model state, waiting for an active edit or using a consistent snapshot as needed.
         Nested edit blocks in the same plugin execution share the lock, count as the same edit, and validate only when
         the outermost block exits. After the outermost exit, the edit session exposes its ValidationResult; when full
         validation is deferred, the result is None. Normal validation outcomes do not raise exceptions.
@@ -1662,9 +1662,8 @@ class Generator:
     during a run; dependent generators need an earlier priority or a user-configured order. All generators at one
     priority finish before the next priority begins. The core serializes plugin mutations of the shared model;
     other plugins' model reads do not observe half-finished edits, but separate reads may see different completed edits.
-    A generator may use at most one outermost edit block per run; nested blocks in the same plugin execution count as
-    the same edit, and a generator with no edits may omit it. Generator-specific CLI options are not supported in API
-    v1.
+    A generator may use multiple outermost edit blocks; nested blocks in the same plugin execution count as the same
+    edit, and a generator with no edits may omit them. Generator-specific CLI options are not supported in API v1.
 
     A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
     default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is
