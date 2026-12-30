@@ -5,6 +5,7 @@ import os
 import re
 from abc import ABCMeta, abstractmethod
 from argparse import Namespace
+from itertools import groupby
 from pathlib import Path
 
 try:
@@ -116,14 +117,18 @@ class ParserFactory:
         1. Explicit overrides (`SIMPLHDL_PARSER` env var, then `SIMPLHDL_CONFIG` `[parser].priority`)
         2. Third-party parser plugins (`priority = 50` default)
         3. `simplhdl_parser` fallback (`priority = 10`)
-        4. Work-in-progress parsers with `priority <= 0` (excluded when `include_wip=False`)
+        4. The unfinished bundled FuseSoC parser (excluded when `include_wip=False`)
         """
         overrides = _load_parser_priority_overrides()
         ordered: list[tuple[str, type[ParserBase], int]] = []
         for name, parser_class in cls.registry.items():
-            default_prio = int(getattr(parser_class, "priority", 50))
-            eff_prio = overrides.get(name, overrides.get(parser_class.__name__, default_prio))
-            if not include_wip and eff_prio <= 0:
+            identity = (parser_class.__module__, parser_class.__name__)
+            unfinished = identity == ("simplhdl_fusesocparser.fusesocparser", "FuseSocParser")
+            default_prio = (
+                0 if unfinished else 10 if identity == ("simplhdl_parser.simplhdlparser", "SimplHdlParser") else 50
+            )
+            eff_prio = overrides.get(name, default_prio)
+            if not include_wip and unfinished:
                 continue
             ordered.append((name, parser_class, eff_prio))
 
@@ -132,7 +137,7 @@ class ParserFactory:
 
     @classmethod
     def get_parser(cls, filename: Path) -> ParserBase:
-        for _, parser_class, _ in cls.get_ordered_parsers(include_wip=True):
+        for _, parser_class, _ in cls.get_ordered_parsers(include_wip=False):
             parser = parser_class()
             if parser.is_valid_format(filename):
                 return parser
@@ -144,21 +149,38 @@ class ParserFactory:
     @classmethod
     def select_for_run(cls, filename, context):
         """Select a parser, retaining the recognized v1 path for its parse hook."""
-        for name, parser_class, _ in cls.get_ordered_parsers(include_wip=True):
-            if issubclass(parser_class, Parser):
-                config = plugin_config(context, "parser", name)
-                with plugin_errors(context):
+        ordered = cls.get_ordered_parsers(include_wip=False)
+        available = {name for name, _, _ in ordered}
+        for name in _load_parser_priority_overrides():
+            if name not in available:
+                logger.warning("Configured parser '%s' is unavailable", name)
+        for _, group in groupby(ordered, key=lambda item: item[2]):
+            matches = []
+            for name, parser_class, _ in group:
+                if issubclass(parser_class, Parser):
+                    config = plugin_config(context, "parser", name)
+                    with plugin_errors(context):
+                        parser = parser_class()
+                        path = parser.recognize(context, config, filename)
+                    context.check_diagnostics()
+                    if path is not None:
+                        if not isinstance(path, Path) or not path.is_absolute():
+                            raise ParserError("A v1 parser must recognize an absolute Path")
+                        matches.append((parser, path, name))
+                else:
                     parser = parser_class()
-                    path = parser.recognize(context, config, filename)
-                context.check_diagnostics()
-                if path is not None:
-                    if not isinstance(path, Path) or not path.is_absolute():
-                        raise ParserError("A v1 parser must recognize an absolute Path")
-                    return parser, path, name
-            else:
-                parser = parser_class()
-                if parser.is_valid_format(filename):
-                    return parser, filename, name
+                    if hasattr(parser, "recognize_spec"):
+                        path = parser.recognize_spec(filename)
+                        if path is not None:
+                            matches.append((parser, path, name))
+                    elif parser.is_valid_format(filename):
+                        matches.append((parser, filename, name))
+            if len(matches) > 1:
+                raise ParserError(
+                    f"Ambiguous project specification: matching parsers {', '.join(m[2] for m in matches)}"
+                )
+            if matches:
+                return matches[0]
         if filename is None:
             raise ParserError("Couldn't find any project specification in current directory")
         raise ParserError(f"Couldn't find Parser for parsing '{filename}'")
