@@ -57,7 +57,7 @@ First definition wins if the same key is defined in multiple files:
   - **UVM note**: Defining any plusarg starting with `UVM_` (e.g., `UVM_TESTNAME`) automatically enables UVM compilation/simulation flags in supported simulators.
 - `targets` (`dict[str, str]`): Named CLI flow invocations runnable with `simpl run -t <target>` (e.g., `sim: questasim --seed 1`).
   - Each target executes with its working directory set to the parent directory of the `.yml` file that defined it.
-  - The first target defined becomes the default target for `simpl run`.
+  - Select a target explicitly with `simpl run -t <target>`; default selection remains provisional.
 
 ## Example Hierarchy
 

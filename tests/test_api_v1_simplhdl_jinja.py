@@ -60,13 +60,11 @@ def test_bundled_parser_uses_selected_spec_context_and_runs_named_v1_target(tmp_
     selected.mkdir()
     actual.mkdir()
     (actual / "project.yml").write_text(
-        '#%SimplAPI=1.0\ndependencies: [child.yml]\nfiles: [top.custom]\n'
+        "#%SimplAPI=1.0\ndependencies: [child.yml]\nfiles: [top.custom]\n"
         'defines: {ROOT: yes}\ntargets: {smoke: "inspect --message hello"}\n'
     )
     (selected / "project.yml").symlink_to(actual / "project.yml")
-    (selected / "child.yml").write_text(
-        "#%SimplAPI=1.0\nlibrary: childlib\nfiles: [child.v]\nparameters: {WIDTH: 8}\n"
-    )
+    (selected / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: childlib\nfiles: [child.v]\nparameters: {WIDTH: 8}\n")
     (selected / "child.v").write_text("module child; endmodule")
     (selected / "top.custom").write_text("module top; endmodule")
     config = tmp_path / "config.toml"
@@ -113,7 +111,7 @@ def test_root_project_identity_and_hdl_settings_reach_v1_flow(tmp_path, monkeypa
     spec = tmp_path / "project.yml"
     spec.write_text(
         '#%SimplAPI=1.0\nproject: demo\npart: xc7z007sclg225-2\ntop: "top glbl"\n'
-        'defines: {FEATURE: 1}\nparameters: {WIDTH: 32}\ngenerics: {SIZE: 16}\nplusargs: {TEST: smoke}\n'
+        "defines: {FEATURE: 1}\nparameters: {WIDTH: 32}\ngenerics: {SIZE: 16}\nplusargs: {TEST: smoke}\n"
     )
     seen = []
 
@@ -219,9 +217,7 @@ def test_generator_renders_only_templates_for_selected_flow_and_keeps_unknown_ou
 def test_shared_spec_is_a_dependency_of_each_parent(tmp_path, monkeypatch):
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ndependencies: [left.yml, right.yml]\n")
     for parent in ("left", "right"):
-        (tmp_path / f"{parent}.yml").write_text(
-            f"#%SimplAPI=1.0\ndependencies: [shared.yml]\nfiles: [{parent}.v]\n"
-        )
+        (tmp_path / f"{parent}.yml").write_text(f"#%SimplAPI=1.0\ndependencies: [shared.yml]\nfiles: [{parent}.v]\n")
         (tmp_path / f"{parent}.v").write_text(f"module {parent}; endmodule")
     (tmp_path / "shared.yml").write_text("#%SimplAPI=1.0\nfiles: [shared.v]\n")
     (tmp_path / "shared.v").write_text("module shared; endmodule")
@@ -253,3 +249,63 @@ def test_shared_spec_is_a_dependency_of_each_parent(tmp_path, monkeypatch):
 
     assert main() is None
     assert seen == [True]
+
+
+def test_template_output_name_collision_fails_before_rendering(tmp_path, monkeypatch):
+    for dirname in ("one", "two"):
+        (tmp_path / dirname).mkdir()
+        (tmp_path / dirname / "top.sv.j2").write_text(f"module {dirname}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [one/top.sv.j2, two/top.sv.j2]\n")
+    seen = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            seen.append(True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() == 1
+    assert not seen
+    assert not (tmp_path / "build/inspect/jinja2/top.sv").exists()
+    assert (tmp_path / "one/top.sv.j2").read_text() == "module one; endmodule\n"
+    assert (tmp_path / "two/top.sv.j2").read_text() == "module two; endmodule\n"
+
+
+def test_template_output_cannot_overwrite_a_project_input(tmp_path, monkeypatch):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module generated; endmodule\n")
+    original = tmp_path / "build/inspect/jinja2/top.sv"
+    original.parent.mkdir(parents=True)
+    original.write_text("module original; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [top.sv.j2, build/inspect/jinja2/top.sv]\n")
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("the flow must not run after an unsafe output")
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() == 1
+    assert original.read_text() == "module original; endmodule\n"
