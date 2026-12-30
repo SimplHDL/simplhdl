@@ -14,6 +14,19 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from simplhdl.plugin import GeneratorError
 
 
+def anchor_output_root(directory: Path, selected_root: str | Path | None) -> Path:
+    """Resolve only the user-selected output root, retaining the relative layout below it."""
+    path = Path(directory).absolute()
+    if selected_root is None:
+        return path
+    root = Path(selected_root).absolute()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return path
+    return root.resolve() / relative
+
+
 def _read_owner(owner: Path, source: Path) -> dict:
     if owner.is_symlink() or not owner.is_file() or owner.stat().st_nlink != 1:
         raise GeneratorError(f"Unknown ownership of {owner}")
@@ -206,30 +219,52 @@ def _check_owned_inputs(recorded: dict, directory: Path, forbidden=()) -> None:
             raise GeneratorError(f"Unknown ownership of {path}")
 
 
-def _source_files(directory: Path, *, excluded: Path | None = None) -> dict[str, bytes]:
+def _selected_root_aliases(roots) -> dict[Path, Path]:
+    aliases = {}
+    for root in roots:
+        path = Path(root).absolute()
+        selected = path.resolve()
+        prefix = Path(path.anchor)
+        for part in path.parts[1:]:
+            prefix = prefix / part
+            if prefix.is_symlink():
+                aliases[prefix.parent.resolve() / prefix.name] = selected
+    return aliases
+
+
+def _source_files(
+    directory: Path, *, excluded: tuple[Path, ...] = (), selected_aliases: dict[Path, Path] | None = None
+) -> dict[str, bytes]:
     """Materialize links inside the source tree as independent regular staged files."""
     root = directory.resolve(strict=True)
     if not root.is_dir():
         raise GeneratorError(f"Unsafe source directory: {directory}")
     contents = {}
 
-    def visit(path: Path, parents: frozenset[Path]) -> None:
+    def visit(path: Path, parents: frozenset[Path], external_root: Path | None = None) -> None:
         try:
             target = path.resolve(strict=True)
         except (OSError, RuntimeError) as exc:
             raise GeneratorError(f"Unsafe source link: {path}") from exc
-        if not target.is_relative_to(root):
-            raise GeneratorError(f"Source link escapes its directory: {path}")
-        if excluded is not None and (target == excluded or target.is_relative_to(excluded)):
-            if path.is_symlink():
-                raise GeneratorError(f"Source link enters the build directory: {path}")
+        if any(target == build or target.is_relative_to(build) for build in excluded):
             return
+        if not target.is_relative_to(root):
+            if external_root is None or not target.is_relative_to(external_root):
+                # Only a symlink in the explicitly selected output path may enter that root.
+                selected = (
+                    (selected_aliases or {}).get(path.parent.resolve() / path.name) if path.is_symlink() else None
+                )
+                if selected is None:
+                    raise GeneratorError(f"Source link escapes its directory: {path}")
+                if not target.is_relative_to(selected):
+                    return
+                external_root = selected
         mode = target.stat().st_mode
         if stat.S_ISDIR(mode):
             if target in parents:
                 raise GeneratorError(f"Cyclic source link: {path}")
             for child in sorted(path.iterdir()):
-                visit(child, parents | {target})
+                visit(child, parents | {target}, external_root)
         elif stat.S_ISREG(mode):
             contents[str(path.relative_to(directory))] = path.read_bytes()
         else:
@@ -379,15 +414,17 @@ def stage_ip(source: Path, directory: Path, *, forbidden=()) -> tuple[Path, bool
     return destination.absolute(), changed
 
 
-def stage_qsys(source: Path, directory: Path, *, build_dir: Path, forbidden=()) -> tuple[Path, bool]:
+def stage_qsys(source: Path, directory: Path, *, build_dir: Path, excluded_roots=(), forbidden=()) -> tuple[Path, bool]:
     target_dir = directory / source.stem
     if target_dir.is_symlink() or (target_dir.exists() and not (target_dir / f".{source.name}.owner.json").exists()):
         raise GeneratorError(f"Unknown ownership of {target_dir}")
     owner = target_dir / f".{source.name}.owner.json"
     _check_workspace(target_dir, owner, source, forbidden)
     source_dir = source.parent.resolve()
-    build_dir = build_dir.resolve()
-    contents = _source_files(source_dir, excluded=build_dir)
+    # Exclude this Flow's generated area, not unrelated source files under the selected root.
+    candidates = (build_dir, directory)
+    excluded = tuple(path.resolve() for path in candidates if not source_dir.is_relative_to(path.resolve()))
+    contents = _source_files(source_dir, excluded=excluded, selected_aliases=_selected_root_aliases(excluded_roots))
     changed = _stage(source, target_dir, contents, workspace=target_dir, forbidden=forbidden)
     return (target_dir / source.name).absolute(), changed
 

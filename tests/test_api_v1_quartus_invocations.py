@@ -23,11 +23,19 @@ from simplhdl_quartus.spd import QuartusGenerator
 
 
 @pytest.mark.parametrize("declared", [False, True])
-def test_simulation_tool_does_not_overwrite_unowned_working_directory_file(tmp_path, monkeypatch, declared):
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_simulation_tool_does_not_overwrite_unowned_working_directory_file(
+    tmp_path, monkeypatch, declared, linked_root
+):
     source = tmp_path / "core.ip"
     source.write_text("first")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    output = tmp_path / "build"
+    if linked_root:
+        actual = tmp_path / "actual-build"
+        actual.mkdir()
+        output.symlink_to(actual, target_is_directory=True)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     calls = tmp_path / "working-directories"
@@ -52,7 +60,7 @@ def test_simulation_tool_does_not_overwrite_unowned_working_directory_file(tmp_p
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulation"])
 
     def run():
         for factory in (ParserFactory, GeneratorFactory, FlowFactory):
@@ -296,3 +304,353 @@ def test_legacy_quartus_flows_refuse_unowned_data_before_tools(tmp_path, monkeyp
     assert main() == 1
     assert unrelated.read_text() == "user data"
     assert not calls.exists()
+
+
+@pytest.mark.parametrize("flow", ["quartus", "quartus-dse", "quartus-export"])
+@pytest.mark.parametrize("relative_output", [False, True])
+def test_quartus_accepts_symlinked_user_selected_output_root(tmp_path, flow, relative_output):
+    source = tmp_path / "core.ip"
+    source.write_text("source IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("related input")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, core.ip]\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    output = tmp_path / "build"
+    output.symlink_to(actual, target_is_directory=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    workspace = actual / flow / "quartus_generator/ips/core"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        if name == "quartus_sh":
+            tool.write_text(f'#!/bin/sh\nprintf "vendor output" > "{workspace}/vendor.generated"\n')
+        else:
+            tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    selected_output = "build" if relative_output else str(output)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", selected_output, flow]
+
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    staged = actual / flow / "quartus_generator/ips/core.ip"
+    assert staged.read_text() == source.read_text() == "source IP"
+    assert (workspace / "vendor.generated").read_text() == "vendor output"
+    source.write_text("updated IP")
+    second = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert second.returncode == 0, second.stderr
+    assert staged.read_text() == source.read_text() == "updated IP"
+    assert (workspace / "vendor.generated").read_text() == "vendor output"
+    assert (tmp_path / "core/input.hex").read_text() == "related input"
+    declared = output / flow / "quartus_generator/ips/core/vendor.generated"
+    spec.write_text(
+        f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - top.sv\n  - core.ip\n  - {declared}\n"
+    )
+    source.write_text("newer IP")
+    blocked = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert blocked.returncode != 0
+    assert declared.read_text() == "vendor output"
+    assert staged.read_text() == "updated IP"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, core.ip]\n")
+    staged.unlink()
+    os.link(source, staged)
+    hardlinked = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert hardlinked.returncode != 0
+    assert source.read_text() == "newer IP"
+    assert os.path.samefile(source, staged)
+    assert output.is_symlink()
+
+
+def test_symlink_inside_staging_remains_unsafe_with_symlinked_output_root(tmp_path):
+    (tmp_path / "core.ip").write_text("source IP")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\npart: device\ntop: top\nfiles: [core.ip]\n")
+    actual = tmp_path / "actual-build"
+    (actual / "quartus/quartus_generator").mkdir(parents=True)
+    output = tmp_path / "build"
+    output.symlink_to(actual, target_is_directory=True)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (actual / "quartus/quartus_generator/ips").symlink_to(victim, target_is_directory=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(output), "quartus"]
+
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert list(victim.iterdir()) == []
+
+
+def test_generated_quartus_inspection_uses_symlinked_output_root(tmp_path):
+    source = tmp_path / "core.ip"
+    source.write_text("source IP")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    output = tmp_path / "build"
+    output.symlink_to(actual, target_is_directory=True)
+    env = os.environ.copy()
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(output),
+        "info",
+        "--flow",
+        "quartus",
+        "--files",
+        "--generate",
+    ]
+
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    staged = actual / "info/quartus/quartus_generator/ips/core.ip"
+    assert staged.read_text() == source.read_text() == "source IP"
+    assert str(staged) in result.stdout.replace("\n", "")
+
+
+def test_output_root_with_symlink_and_parent_keeps_filesystem_semantics(tmp_path):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "core.ip").write_text("source IP")
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [core.ip]\n")
+    outside = tmp_path / "outside"
+    (outside / "nested").mkdir(parents=True)
+    actual = outside / "actual-build"
+    actual.mkdir()
+    (project_dir / "redirect").symlink_to(outside / "nested", target_is_directory=True)
+    output = project_dir / "redirect/../actual-build"
+    unrelated = project_dir / "actual-build"
+    unrelated.mkdir()
+    (unrelated / "user.txt").write_text("user data")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(output), "quartus"]
+
+    result = subprocess.run(command, cwd=project_dir, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert (actual / "quartus/quartus_generator/ips/core.ip").read_text() == "source IP"
+    assert (unrelated / "user.txt").read_text() == "user data"
+    assert not (unrelated / "quartus").exists()
+
+
+@pytest.mark.parametrize("root_kind", ["direct", "parent", "internal", "ancestor"])
+def test_qsys_simulation_with_symlinked_output_root_outside_project(tmp_path, monkeypatch, root_kind):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "system.qsys").write_text('<parameter name="logicalView">sub/core.ip</parameter>')
+    (project_dir / "sub").mkdir()
+    (project_dir / "sub/core.ip").write_text("source IP")
+    (project_dir / "sub/input.hex").write_text("related input")
+    (project_dir / "alias").symlink_to("sub", target_is_directory=True)
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [system.qsys]\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    if root_kind == "direct":
+        output = project_dir / "build"
+        output.symlink_to(actual, target_is_directory=True)
+        output_link = output
+    elif root_kind == "parent":
+        nested = tmp_path / "nested"
+        nested.mkdir()
+        output_link = project_dir / "redirect"
+        output_link.symlink_to(nested, target_is_directory=True)
+        output = project_dir / "redirect/../actual-build"
+    elif root_kind == "internal":
+        output_link = project_dir / "alias"
+        output = output_link / "build"
+        actual = project_dir / "sub/build"
+        actual.mkdir()
+    else:
+        output_link = None
+        output = tmp_path
+        actual = tmp_path
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulation"])
+
+    def run():
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        File._cache.clear()
+        Fileset._cache.clear()
+        return main()
+
+    assert run() is None
+    stage = actual / "simulation/quartus_generator/qsys/system"
+    assert (stage / "sub/input.hex").read_text() == "related input"
+    assert (stage / "alias/input.hex").read_text() == "related input"
+    if root_kind == "internal":
+        assert not (stage / "alias/build").exists()
+    elif output_link is not None:
+        assert not (stage / output_link.name).exists()
+    assert run() is None
+    assert (project_dir / "sub/input.hex").read_text() == "related input"
+    if output_link is not None:
+        assert output_link.is_symlink()
+    outside = tmp_path / "outside.hex"
+    outside.write_text("unrelated")
+    (project_dir / "unsafe").symlink_to(outside)
+    assert run() == 1
+    assert outside.read_text() == "unrelated"
+
+
+def test_qsys_preserves_related_input_inside_symlinked_output_root(tmp_path, monkeypatch):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "system.qsys").write_text('<parameter name="logicalView">build/core.ip</parameter>')
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [system.qsys]\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    source = actual / "core.ip"
+    source.write_text("declared related source")
+    (actual / "core").mkdir()
+    (actual / "core/input.hex").write_text("related input")
+    output = project_dir / "build"
+    output.symlink_to(actual, target_is_directory=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        f'printf "run\\n" >> "{calls}"\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulation"])
+
+    assert main() is None
+    staged = actual / "simulation/quartus_generator/qsys/system/build"
+    assert (staged / "core.ip").read_text() == "declared related source"
+    assert (staged / "core/input.hex").read_text() == "related input"
+    assert source.read_text() == "declared related source"
+    assert (actual / "core/input.hex").read_text() == "related input"
+    assert calls.read_text().splitlines() == ["run", "run"]
+    outside = tmp_path / "outside.hex"
+    outside.write_text("unrelated")
+    (actual / "core/unsafe").symlink_to(outside)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    File._cache.clear()
+    Fileset._cache.clear()
+    assert main() == 1
+    assert outside.read_text() == "unrelated"
+    assert calls.read_text().splitlines() == ["run", "run"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_qsys_keeps_related_input_in_selected_output_root(tmp_path, monkeypatch, linked):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "system.qsys").write_text('<parameter name="logicalView">build/core.ip</parameter>')
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [system.qsys]\n")
+    output = project_dir / "build"
+    if linked:
+        actual = project_dir / "actual-build"
+        actual.mkdir()
+        output.symlink_to(actual, target_is_directory=True)
+    else:
+        output.mkdir()
+    source = output / "core.ip"
+    source.write_text("related source")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulation"])
+
+    assert main() is None
+    stage = output / "simulation/quartus_generator/qsys/system"
+    assert (stage / "build/core.ip").read_text() == "related source"
+    assert source.read_text() == "related source"

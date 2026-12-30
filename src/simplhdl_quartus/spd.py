@@ -297,6 +297,7 @@ class QuartusGenerator(V1Generator):
         if not references:
             return
         from .staging import (
+            anchor_output_root,
             prepare_tool_workdir,
             record_simulation_spd_choice,
             record_tool_outputs,
@@ -306,6 +307,8 @@ class QuartusGenerator(V1Generator):
             stage_zip,
         )
 
+        selected_root = getattr(context.cli.args, "outputdir", None)
+        generator_dir = anchor_output_root(generator_dir, selected_root)
         source_paths = {reference.path.resolve() for reference in project.files(view="source")}
         staged = []
         for reference, kind in references:
@@ -328,8 +331,15 @@ class QuartusGenerator(V1Generator):
                 source = reference.path
                 related = _qsys_related(source)
                 path, changed = stage_qsys(
-                    source, generator_dir / "qsys", build_dir=flow.build_dir, forbidden=source_paths
+                    source,
+                    generator_dir / "qsys",
+                    build_dir=flow.build_dir,
+                    excluded_roots=() if selected_root is None else (Path(selected_root),),
+                    forbidden=source_paths,
                 )
+                for relative in related:
+                    if not (path.parent / relative).is_file():
+                        raise GeneratorError(f"Qsys related input is unavailable in staged copy: {relative}")
             simulation_files = []
             if simulate_reference:
                 owner = path.parent / f".{reference.path.name}.owner.json"
