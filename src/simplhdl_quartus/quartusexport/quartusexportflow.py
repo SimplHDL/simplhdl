@@ -25,7 +25,7 @@ from simplhdl.project.files import (
 )
 from simplhdl_encrypt.encrypt.encryptflow import encrypt
 
-from ..quartusflow import QuartusFlow
+from ..quartusflow import LegacyQuartusFlow as QuartusFlow
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,9 @@ class QuartusExportFlow(ImplementationFlow):
         self.templates = templates
         self.tools.add(FlowTools.QUARTUS)
         self.rootdir = self.directory_root()
+
+    def _attach_v1_project_view(self, project_view):
+        self._quartus_project_view = project_view
 
     def directory_root(self):
         files = []
@@ -123,7 +126,12 @@ class QuartusExportFlow(ImplementationFlow):
     def create_project(self) -> None:
         args = Namespace(step="project", archive=False, gui=False)
         quartus = QuartusFlow("quartus", args, self.project, self.builddir)
-        quartus.run()
+        try:
+            if hasattr(self, "_quartus_project_view"):
+                quartus._attach_v1_project_view(self._quartus_project_view)
+            quartus.run()
+        finally:
+            quartus._close_log()
         try:
             shutil.rmtree(self.builddir.joinpath("dni"))
             shutil.rmtree(self.builddir.joinpath("qdb"))

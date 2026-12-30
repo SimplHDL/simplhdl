@@ -1,20 +1,15 @@
 from __future__ import annotations
 
-from argparse import Namespace
+import logging
 from pathlib import Path
 from shlex import split
 
 import yaml
 
-from simplhdl import (
-    Fileset,
-    Project,
-)
-from simplhdl.__main__ import parse_arguments
-from simplhdl.plugin import ParserBase
+from simplhdl.api.v1 import Parser, SourceLocation
 from simplhdl.plugin.parser import ParserError
-from simplhdl.project.attributes import Library, Target
-from simplhdl.project.files import FileFactory
+
+logger = logging.getLogger(__name__)
 
 SIMPLAPI_1_0_GUIDE = """# SimplHDL Project Specification (`#%SimplAPI=1.0`)
 
@@ -62,7 +57,7 @@ First definition wins if the same key is defined in multiple files:
   - **UVM note**: Defining any plusarg starting with `UVM_` (e.g., `UVM_TESTNAME`) automatically enables UVM compilation/simulation flags in supported simulators.
 - `targets` (`dict[str, str]`): Named CLI flow invocations runnable with `simpl run -t <target>` (e.g., `sim: questasim --seed 1`).
   - Each target executes with its working directory set to the parent directory of the `.yml` file that defined it.
-  - The first target defined becomes the default target for `simpl run`.
+  - Select a target explicitly with `simpl run -t <target>`; default selection remains provisional.
 
 ## Example Hierarchy
 
@@ -109,20 +104,12 @@ targets:
 """
 
 
-class SimplHdlParser(ParserBase):
+class SimplHdlParser(Parser):
     priority: int = 10
     _format_id: str = "#%SimplAPI=1.0"
     format_guide: str = SIMPLAPI_1_0_GUIDE
 
-    def __init__(self):
-        super().__init__()
-        self._core_stack = list()
-        self._core_visited = list()
-
-    def is_valid_format(self, filename: Path | None) -> bool:
-        return self.recognize_spec(filename) is not None
-
-    def recognize_spec(self, filename: Path | None) -> Path | None:
+    def recognize(self, context, config, filename: Path | None) -> Path | None:
         if filename is None:
             filenames = Path(".").glob("*.yml")
         else:
@@ -139,77 +126,53 @@ class SimplHdlParser(ParserBase):
             raise ParserError(f"Ambiguous SimplHDL specifications: {', '.join(map(str, sorted(matches)))}")
         return matches[0] if matches else None
 
-    def parse(self, filename: Path | None, project: Project, args: Namespace) -> Fileset:
-        if filename is None:
-            filename = self.recognize_spec(None)
-        if filename is not None:
-            return self.parse_core(filename, project)
-        raise ParserError("Couldn't find any project specification in current directory")
+    def parse(self, context, config, project, spec_path):
+        targets = set()
+        with project.edit():
+            self.parse_core(spec_path, project, targets, root=True)
 
-    def parse_core(self, filename: Path, project: Project) -> Fileset:  # noqa: C901
-        self._core_stack.append(filename)
-        spec = self.read_spec(filename)
-        libname = spec.get("library")
-        if not libname:
-            library = project.defaultDesign.defaultLibrary
-        else:
-            library = Library(libname)
-
-        fileset = Fileset(str(filename), Library=library)
-        for corefile in spec.get("dependencies", list()):
-            corefile = self.path(corefile)
-            if corefile.absolute() in self._core_visited:
-                continue
-            subfileset = self.parse_core(corefile, project)
-            fileset.add_fileset(subfileset)
-
-        if "top" in spec:
-            fileset.TopLevel = spec.get("top")
-
-        for name, value in spec.get("targets", dict()).items():
-            target = Target(
-                name=name,
-                args=parse_arguments(split(value)),
-                cwd=self._core_stack[-1].parent,
-            )
-            project.add_target(target)
-        for name, value in spec.get("defines", dict()).items():
-            project.add_define(name, value)
-        for name, value in spec.get("parameters", dict()).items():
-            project.add_parameter(name, value)
-        for name, value in spec.get("plusargs", dict()).items():
-            project.add_plusarg(name, value)
-        for name, value in spec.get("generics", dict()).items():
-            project.add_generic(name, value)
-        for filepath in spec.get("files", list()):
-            resolvefilepath = filename.parent.joinpath(filepath).resolve()
-            file = FileFactory.create(resolvefilepath)
-            fileset.add_file(file)
-        # Top level spec
-        if len(self._core_stack) == 1:
-            if "project" in spec:
-                project.name = spec.get("project")
-            if "part" in spec:
-                project.part = spec.get("part")
-            if "top" in spec:
-                project.defaultDesign.toplevels = spec.get("top").split()
-
-        self._core_stack.pop()
-        return fileset
-
-    def read_spec(self, filename: Path) -> dict:
-        self._core_visited.append(filename.resolve())
+    def parse_core(self, filename, project, targets, *, root=False):
         with filename.open() as fp:
-            try:
-                return yaml.safe_load(fp)
-            except yaml.YAMLError as e:
-                raise e
+            spec = yaml.safe_load(fp) or {}
+        library = spec.get("library") or None
+        location = SourceLocation(filename)
+        fileset, created = project.get_or_create_fileset(
+            source_id=(filename.resolve(), filename.parent.resolve(), library),
+            name=str(filename),
+            library=library,
+            source_location=location,
+        )
+        if not created:
+            return fileset
+        for dependency in spec.get("dependencies", []):
+            path = filename.parent.joinpath(dependency).absolute()
+            if not path.exists():
+                raise FileNotFoundError(f"No such file: {path}")
+            fileset.depends_on(self.parse_core(path, project, targets), source_location=location)
 
-    def path(self, filename: str) -> Path:
-        if Path(filename).is_absolute():
-            path = Path(filename).resolve()
-        else:
-            path = self._core_stack[-1].parent.joinpath(filename).resolve()
-        if not path.exists():
-            raise FileNotFoundError(f"No such file: {str(path)}")
-        return path
+        for name, value in spec.get("targets", {}).items():
+            if name in targets:
+                logger.warning("Ignore '%s', target already exists", name)
+                continue
+            tokens = split(value)
+            if not tokens:
+                raise ParserError(f"Target '{name}' has no flow")
+            project.add_target(name, flow=tokens[0], args=tokens[1:], cwd=filename.parent)
+            targets.add(name)
+        for key in ("defines", "parameters", "plusargs", "generics"):
+            settings = getattr(project, key)
+            for name, value in spec.get(key, {}).items():
+                if name in settings:
+                    logger.warning("%s '%s' already exists", key, name)
+                else:
+                    settings[name] = value
+        for path in spec.get("files", []):
+            fileset.add_file(filename.parent.joinpath(path).absolute(), source_location=location)
+        if root:
+            if "project" in spec:
+                project.name = spec["project"]
+            if "part" in spec:
+                project.part = spec["part"]
+            if "top" in spec:
+                project.top_levels = spec["top"].split()
+        return fileset

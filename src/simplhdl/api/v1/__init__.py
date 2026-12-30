@@ -13,6 +13,7 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Sequence, Set
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Generic, TypeVar, cast
@@ -38,6 +39,7 @@ __all__ = [
     "Generator",
     "InvalidOptionValue",
     "InvalidPluginDefaultError",
+    "LibraryInfo",
     "OptionResolution",
     "OptionResolver",
     "OptionSourceLabels",
@@ -802,6 +804,15 @@ class FileReference:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
+    def dependencies(self) -> Sequence[FileReference]:
+        """Direct active ordering predecessors; inactive references cannot be queried.
+
+        This is a snapshot of model edges, not a filtered or validated compile plan. Some predecessors may be absent
+        from a particular file selection, including selections that collapse equivalent references.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
     def is_active(self) -> bool:
         """Whether this reference is currently active in the Project Model.
 
@@ -834,6 +845,11 @@ class Fileset:
     library: str | None
 
     def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def dependencies(self) -> Sequence[Fileset]:
+        """Direct Fileset dependencies as a snapshot, without exposing model graphs."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def depends_on(self, other: Fileset, *, source_location: SourceLocation | None = None) -> None:
@@ -1192,6 +1208,19 @@ class FlowInfo:
         self.build_dir = build_dir
 
 
+@dataclass(frozen=True)
+class LibraryInfo:
+    """Provisional immutable snapshot of an existing shared-model library.
+
+    A declared path is resolved as in the existing model; a library without one
+    uses its name as a relative path. This does not declare precompiled dependencies.
+    """
+
+    name: str
+    path: Path
+    external: bool
+
+
 class Project:
     """The Project Model shared by parsers, generators, and flows.
 
@@ -1263,6 +1292,31 @@ class Project:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
+    def libraries(self) -> Sequence[LibraryInfo]:
+        """Snapshot of default-design libraries, including legacy declarations.
+
+        Returned records and membership are detached from subsequent model edits.
+        The representation and its name remain provisional.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def default_library(self) -> str | None:
+        """Name of the default design's HDL library, or None if none is set.
+
+        This read-only accessor and its name remain provisional.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def hooks(self) -> Mapping[str, Sequence[str]]:
+        """Return a detached snapshot of named project hook commands.
+
+        Hook mutation and the long-term hook interface are provisional.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
     def parameters(self) -> MutableMapping[str, object]:
         """Managed Verilog and SystemVerilog parameters; changes require project.edit()."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
@@ -1288,6 +1342,10 @@ class Project:
         The representation and default-Target policy are provisional. When legacy implicit selection would choose a
         v1 Target, the runner currently requires explicit selection instead, before running any Generator or Flow.
         """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def target_names(self) -> Sequence[str]:
+        """Return the declared Target names in declaration order."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def edit(self) -> AbstractContextManager[EditSession]:
@@ -1319,6 +1377,17 @@ class Project:
 
         Returns:
             A context manager yielding an edit session for grouped, exclusive model edits.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def filesets(self) -> Sequence[Fileset]:
+        """Return each project Fileset once, in hierarchy order, including empty Filesets."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def ordering(self, files: Sequence[FileReference]) -> Sequence[tuple[FileReference, FileReference]]:
+        """Return selected (dependent, predecessor) ordering pairs, accounting for equivalent declarations.
+
+        This exploratory projection omits unselected references; it does not replace final compile-plan validation.
         """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
@@ -1527,6 +1596,7 @@ class Project:
         file_type: str | None,
         replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
+        insert_after: FileReference | None = None,
         insert_before: FileReference | None = None,
         source_location: SourceLocation | None = None,
         library: str | None = None,
@@ -1550,7 +1620,11 @@ class Project:
         whether to use those of an input. How the generator specifies these choices remains under review.
         Multiple inputs can contribute to one output, and one input can contribute to multiple outputs. The after
         argument specifies compile-order constraints separately from provenance: each listed file must be compiled
-        first, but need not be immediately adjacent. Provenance supports inspection by clients such as MCP; it does
+        first, but need not be immediately adjacent. The provisional insert_after and insert_before arguments place an
+        output after or before an active reference in the same Fileset's declared sequence, without adding a final-plan
+        requirement on the input. For insert_after, the output inherits the anchor's numeric order unless an order is
+        specified. These placement arguments cannot be combined with each other or with replacement. Provenance supports
+        inspection by clients such as MCP; it does
         not by itself provide line-level source mapping or define rebuild rules. A generator may include source-line
         directives where supported. The generator decides what input information it can report; the core does not
         discover every format-specific dependency or independently verify completeness. Inputs set to None mean
@@ -1576,6 +1650,7 @@ class Project:
             file_type: Caller-declared registered output type, or None to explicitly mark it unknown.
             replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
+            insert_after: Active reference in the destination Fileset after which to insert the output, if any.
             insert_before: Place the output immediately before this reference in the same Fileset's declared order.
                 This placement does not add a final-plan predecessor requirement. Provisional.
             source_location: Location of the output declaration, if available.
@@ -1677,6 +1752,13 @@ class Generator:
     the same edit, and a generator with no edits may omit it. Generator-specific CLI options are not supported in API
     v1.
 
+    During provisional legacy-Flow inspection, a Generator may offer a side-effect-free static or class method
+    ``inspection_applies(flow_info)``. False declares no possible inputs for that Flow; True declares that the static
+    ``supported_file_types`` or registered ``inspection_input_type``, together with Flow purposes and usage restrictions,
+    cover all possible inputs. The registered hint can be one type name or a tuple of names, including specializations.
+    A type-only or unusable hint falls back to a conservative, incomplete inspection selection. Hints are never consulted
+    to decide whether to construct or run a Generator.
+
     A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
     default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is
     the default. In parallel mode, users can set a maximum number of concurrent generators within a priority group;
@@ -1744,6 +1826,12 @@ class Flow:
     its workflow after generation. The same flow instance receives describe and run. Like other plugins, a flow may
     query or edit the Project Model; edits use project.edit(). Parsed arguments are available through context.cli.args;
     context.cli.explicit() distinguishes user-supplied values from argument-parser defaults when resolving settings.
+
+    For provisional inspection, a Flow may offer a side-effect-free static or class method
+    ``inspection_files(context, config, project, info)`` returning all active references the Flow may consume. The
+    core invokes it after any requested generation, passes only the public run context, configuration, model, and Flow
+    description, and unions the result with Generator input hints. Missing or unusable selectors produce a conservative,
+    incomplete view. Inspection selectors never determine whether Generators execute.
 
     API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
     A flow may optionally define a classmethod or staticmethod ``register_mcp(server, config, diagnostics)`` at server

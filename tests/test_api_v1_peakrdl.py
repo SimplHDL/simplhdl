@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import Flow, FlowInfo, Parser
+from simplhdl.api.v1 import FileType, Flow, FlowInfo, Parser
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
@@ -58,6 +58,56 @@ def test_peakrdl_generates_ordered_hdl_with_provenance_in_public_lifecycle(tmp_p
             seen.append(True)
 
     classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", raising=False)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert seen == [True]
+    assert source.read_text() == text
+
+
+def test_peakrdl_generates_for_multiple_parent_specialization_without_consulting_hint(tmp_path, monkeypatch):
+    source = tmp_path / "registers.custom"
+    text = "addrmap registers { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    source.write_text(text)
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class Inputs(Parser):
+        @classmethod
+        def register_file_types(cls, registry):
+            registry.register(FileType("custom.rdl", parents=["file", "systemrdlfile"]), extensions=[".custom"])
+
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class ExecutionOnlyPeakRdl(PeakRdlGenerator):
+        def accepts_inspection_input(self, file, flow):
+            raise AssertionError("inspection hints must not control generator execution")
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outputs = project.files(generated=True)
+            assert [ref.path.name for ref in outputs] == ["registers_pkg.sv", "registers.sv"]
+            assert all(ref.path.is_file() for ref in outputs)
+            assert [ref.path for ref in project.files(view="source")] == [source]
+            seen.append(True)
+
+    classes = {"parser": Inputs, "peakrdl_generator": ExecutionOnlyPeakRdl, "test": Inspect}
     entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):

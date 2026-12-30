@@ -16,8 +16,8 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, Template
 
 from simplhdl import Project, FilesetOrder
-from simplhdl.cli.info import Info
-from simplhdl.plugin import FlowTools, SimulationFlow
+from simplhdl.api.v1.inspection import Inspector
+from simplhdl.plugin import FlowError, FlowTools, SimulationFlow
 from simplhdl.project.files import ModelsimIniFile
 from simplhdl.utils import escape, generate_from_template, sh
 
@@ -130,6 +130,9 @@ class QuestaSimFlow(SimulationFlow):
         self.templates = questasimtemplates
         self.tools.add(FlowTools.QUESTASIM)
 
+    def _attach_v1_project_view(self, project_view):
+        self._inspection_project = project_view
+
     def get_globals(self) -> dict[str, Any]:
         globals = super().get_globals()
         globals["qrunfile"] = qrunfile
@@ -222,9 +225,10 @@ class QuestaSimFlow(SimulationFlow):
             return
 
         if self.args.info:
-            args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
-            info = Info(self.name, args, self.project, self.builddir)
-            info.run()
+            project = getattr(self, "_inspection_project", None)
+            if project is None:
+                raise FlowError("Project inspection requires the shared model")
+            Inspector(project).print_info(self.builddir)
             return
 
         self.run_hooks("pre")
@@ -359,6 +363,10 @@ class QuestaSimFlow(SimulationFlow):
             env.get_template("modelsim.tcl.j2"),
             env.get_template("visualizer.tcl.j2"),
         ]
+        self._check_output_destinations(
+            [self.builddir / Path(template.filename).name.removesuffix(".j2") for template in templates],
+            "Simulation output",
+        )
         for template in templates:
             generate_from_template(template, self.builddir, self.get_globals())
         self.copy_memory_files()

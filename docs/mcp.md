@@ -88,7 +88,7 @@ simpl-mcp --version
 | `get_project_info` | Returns project metadata (`name`, `part`, `toplevels`, `defines`, `parameters`, `generics`, `plusargs`, `hooks`, `libraries`, and `targets`). |
 | `list_files`       | Lists files in compile or hierarchy order, with filters and optional `flow` and `generate` arguments.                                         |
 | `get_fileset_tree` | Validates the project DAG and returns fileset memberships, optionally for a flow or after generation.                                         |
-| `list_targets`     | Lists all targets defined in the project specification and identifies the default target.                                                     |
+| `list_targets`     | Lists named targets and any established legacy default. A v1 default-target policy remains undecided.                                         |
 | `list_flows`       | Introspects all registered flows, categories, steps, and CLI options.                                                                         |
 | `list_plugins`     | Lists all registered parsers (ordered by priority), generators, flows, and file extensions.                                                   |
 | `get_skill`        | Returns the project specification guide for the highest-priority registered parser.                                                           |

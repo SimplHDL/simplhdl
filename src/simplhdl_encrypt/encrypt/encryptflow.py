@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import List
 
 from simplhdl import Project
-from simplhdl.cli.info import Info
+from simplhdl.api.v1.inspection import Inspector
 from simplhdl.plugin import FlowError, FlowTools, ImplementationFlow
 from simplhdl.project.files import (
     SystemVerilogFile,
@@ -53,6 +53,9 @@ class EncryptFlow(ImplementationFlow):
         if self.args.inplace and self.args.no_encrypt:
             raise FlowError("Both --inplace and --no-encrypt options are enabled.")
 
+    def _attach_v1_project_view(self, project_view):
+        self._inspection_project = project_view
+
     def run(self) -> None:
         self.configure()
         self.execute()
@@ -62,9 +65,10 @@ class EncryptFlow(ImplementationFlow):
 
     def execute(self):
         if self.args.info:
-            args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
-            info = Info(self.name, args, self.project, self.builddir)
-            info.run()
+            project = getattr(self, "_inspection_project", None)
+            if project is None:
+                raise FlowError("Project inspection requires the shared model")
+            Inspector(project).print_info(self.builddir)
             return
 
         outputdir = self.args.outdir or self.builddir
