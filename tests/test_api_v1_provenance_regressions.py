@@ -335,3 +335,58 @@ def test_mapping_declarations_survive_generated_replacement_and_provenance(tmp_p
         (None, None),
         True,
     ]
+
+
+def test_relocation_after_external_symlink_retarget_keeps_distinct_declarations(tmp_path, monkeypatch):
+    original = tmp_path / "original.sv"
+    other = tmp_path / "other.sv"
+    alias = tmp_path / "alias.sv"
+    staged = tmp_path / "staged.sv"
+    original.write_text("original")
+    other.write_text("other")
+    alias.symlink_to(original)
+    observed = []
+
+    class SymlinkParser(ExampleParser):
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(alias)
+                fileset.add_file(other)
+
+    class Relocate(Generator):
+        priority = 60
+
+        def run(self, context, config, project, flow, generator_dir):
+            source = next(ref for ref in project.files() if ref.path == alias)
+            with project.edit():
+                project.relocate_file(source, path=staged)
+
+    class Declare(GeneratorBase):
+        def run(self, flow):
+            staged_file, other_file = self.get_files(flow)
+            original_file = FileFactory.create(original)
+            observed.append((original_file.path, original_file is staged_file, FileFactory.create(other) is other_file))
+            staged_file.parent.add_file(original_file)
+
+    class Check(ExampleFlow):
+        def describe(self, context, config, project, build_dir):
+            # Simulate an external filesystem change after the Parser's declaration.
+            alias.unlink()
+            alias.symlink_to(other)
+            return super().describe(context, config, project, build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append([ref.path for ref in project.files()])
+            observed.append([ref.path for ref in project.files(view="source")])
+
+    outcome = run_plugins(
+        tmp_path, monkeypatch, {"parser": SymlinkParser, "relocate": Relocate, "declare": Declare, "test": Check}
+    )
+    assert outcome is None
+    assert observed == [
+        (original, False, True),
+        [staged, other, original],
+        [alias, other, original],
+    ]
+    assert alias.resolve() == other

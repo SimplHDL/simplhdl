@@ -594,9 +594,11 @@ class ProjectView(Project):
         self._require_edit()
         file = self._active_reference(reference)
         path = self._new_path(path)
-        old_key = file._path.resolve()
-        if File._cache.get(old_key) is file:
-            del File._cache[old_key]
+        # A symlink may have changed since registration, so resolving the old
+        # path now cannot identify the keys that actually belong to this file.
+        for key, cached_file in list(File._cache.items()):
+            if cached_file is file:
+                del File._cache[key]
         file._path = path
         File._cache[path.resolve()] = file
 
