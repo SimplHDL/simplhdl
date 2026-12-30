@@ -15,7 +15,7 @@ from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
 from ...project.files import File, UnknownFile
-from ...project.fileset import Fileset as CoreFileset
+from ...project.fileset import FileOrder, Fileset as CoreFileset
 from ...project.project import ProjectCycleError, ProjectError
 
 
@@ -103,6 +103,25 @@ class _Reference(FileReference):
         return self._file.generated
 
     @property
+    def inputs(self):
+        inputs = getattr(self._file, "_v1_inputs", None)
+        return (
+            None
+            if inputs is None
+            else tuple(
+                item if isinstance(item, _SourceReference) else _Reference(self._project, item) for item in inputs
+            )
+        )
+
+    @property
+    def inputs_complete(self):
+        return getattr(self._file, "_v1_inputs_complete", False)
+
+    @property
+    def is_active(self):
+        return self._file in self._project._core.defaultDesign._files
+
+    @property
     def fileset(self):
         return _Fileset(self._project, self._file.parent)
 
@@ -138,6 +157,32 @@ class _Reference(FileReference):
                 if name in values and hasattr(self._file, name):
                     values[name] = getattr(self._file, name)
         return MappingProxyType(detached(values))
+
+
+class _SourceReference(FileReference):
+    """Immutable declaration view, distinct from its live active reference."""
+
+    def __init__(self, reference):
+        self._reference = reference
+        self._path = reference.path
+        self._fileset = reference.fileset
+        self._library = reference.library
+        self._usage = reference.usage
+        self._file_type = reference.file_type
+        self._declared_file_type = reference.declared_file_type
+        self._properties = detached(dict(reference.properties))
+
+    path = property(lambda self: self._path)
+    fileset = property(lambda self: self._fileset)
+    library = property(lambda self: self._library)
+    usage = property(lambda self: self._usage)
+    file_type = property(lambda self: self._file_type)
+    declared_file_type = property(lambda self: self._declared_file_type)
+    properties = property(lambda self: MappingProxyType(detached(self._properties)))
+    generated = property(lambda self: False)
+    inputs = property(lambda self: None)
+    inputs_complete = property(lambda self: False)
+    is_active = property(lambda self: self._reference.is_active)
 
 
 class _DistinctCoreFileset(CoreFileset):
@@ -191,8 +236,7 @@ class _Fileset(Fileset):
         before=(),
     ):
         self._project._require_edit()
-        if any(not isinstance(item, _Reference) or item._project is not self._project for item in before):
-            raise ProjectError("File reference does not belong to this project")
+        before = tuple(self._project._active_reference(item) for item in before)
         registry = self._project._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -230,8 +274,11 @@ class _Fileset(Fileset):
         file._source_location = source_location
         self._fileset.add_file(file)
         for item in before:
-            self._fileset._files.add_edge(item._file, file)
-        return _Reference(self._project, file)
+            self._fileset._files.add_edge(item, file)
+            item._v1_required_after = (*getattr(item, "_v1_required_after", ()), file)
+        reference = _Reference(self._project, file)
+        self._project._remember_source(reference)
+        return reference
 
 
 class ProjectView(Project):
@@ -299,6 +346,61 @@ class ProjectView(Project):
         if path.resolve() in File._cache:
             raise ProjectError(f"Cannot faithfully represent another file reference to '{path}' yet")
         return path
+
+    def _remember_source(self, reference):
+        if not hasattr(self._core, "_v1_source_references"):
+            self._core._v1_source_references = []
+        if not hasattr(reference._file, "_v1_source_reference"):
+            source = _SourceReference(reference)
+            reference._file._v1_source_reference = source
+            self._core._v1_source_references.append(source)
+
+    def _active_reference(self, reference):
+        if isinstance(reference, _SourceReference):
+            reference = reference._reference
+        if not isinstance(reference, _Reference) or reference._project is not self:
+            raise ProjectError("File reference does not belong to this project")
+        if not reference.is_active:
+            self._failed = True
+            raise ProjectError("File reference is inactive")
+        return reference._file
+
+    def _sources_for_generated(self, file):
+        # Legacy replacement records its predecessor in parent_file; unlike an
+        # inserted output, that predecessor is no longer active.
+        seen = set()
+        graph = self._core.defaultDesign._files
+        while file not in seen:
+            seen.add(file)
+            if hasattr(file, "_v1_replaced_sources"):
+                return file._v1_replaced_sources
+            if not file.generated:
+                reference = _Reference(self, file)
+                self._remember_source(reference)
+                return (file._v1_source_reference,)
+            file = file.parent_file
+            if file is None or file in graph:
+                break
+        return ()
+
+    def _replace_in_other_fileset(self, old, new, destination):
+        """Transfer ordering edges while changing the reference's Fileset."""
+        origin = old.parent
+        graph = self._core.defaultDesign._files
+        graph.add_node(new, **dict(graph.nodes[old]))
+        for parent, _, data in list(graph.in_edges(old, data=True)):
+            graph.add_edge(parent, new, **dict(data))
+        for _, child, data in list(graph.out_edges(old, data=True)):
+            graph.add_edge(new, child, **dict(data))
+        graph.remove_node(old)
+        new.parent = destination
+        new.order = old.order
+        new.parent_file = old
+        for fileset in (origin, destination):
+            members = [file for file in graph if file.parent is fileset]
+            local = graph.subgraph(members)
+            fileset._roots = [file for file in members if local.in_degree(file) == 0]
+            fileset._leafs = [file for file in members if local.out_degree(file) == 0]
 
     @contextmanager
     def edit(self):
@@ -438,26 +540,39 @@ class ProjectView(Project):
         return result, False
 
     def files(self, *, view="active", usage=None, file_type=None, library=None, generated=None, order="compile"):
-        if view != "active" or order != "compile":
+        if view not in {"active", "source"} or order not in {"compile", "hierarchy"}:
             raise NotImplementedError("This v1 file query is not implemented")
+        traversal = FileOrder.COMPILE if order == "compile" else FileOrder.HIERARCHY
+        active = [_Reference(self, file) for file in self._core.defaultDesign.files(order=traversal)]
+        for reference in active:
+            if not reference.generated:
+                self._remember_source(reference)
+        if view == "active":
+            references = active
+        else:
+            references = []
+            for reference in active:
+                if reference.generated:
+                    for source in self._sources_for_generated(reference._file):
+                        if source not in references:
+                            references.append(source)
+                else:
+                    references.append(reference._file._v1_source_reference)
         usages = {usage} if isinstance(usage, str) else set(usage) if usage is not None else None
         return [
-            _Reference(self, file)
-            for file in self._core.defaultDesign.files()
-            if generated is None or file.generated == generated
-            if usages is None or usages.intersection(_Reference(self, file).usage)
-            if library is None or _Reference(self, file).library == library
+            reference
+            for reference in references
+            if generated is None or reference.generated == generated
+            if usages is None or usages.intersection(reference.usage)
+            if library is None or reference.library == library
             if file_type is None
-            or (
-                _Reference(self, file).file_type is not None
-                and self._context.file_types.is_kind_of(_Reference(self, file).file_type, file_type)
-            )
+            or (reference.file_type is not None and self._context.file_types.is_kind_of(reference.file_type, file_type))
         ]
 
     def update_file(self, reference, *, properties=None, **fields):
         self._require_edit()
-        if not isinstance(reference, _Reference) or reference._project is not self:
-            raise ProjectError("File reference does not belong to this project")
+        file = self._active_reference(reference)
+        reference = _Reference(self, file)
         if fields.keys() - {"library", "usage"}:
             raise ProjectError("Unsupported file field")
         updates = {}
@@ -487,6 +602,40 @@ class ProjectView(Project):
             if hasattr(reference._file, "_library"):
                 reference._file._library = core_library
 
+    def relocate_file(self, reference, *, path):
+        self._require_edit()
+        file = self._active_reference(reference)
+        path = self._new_path(path)
+        # A symlink may have changed since registration, so resolving the old
+        # path now cannot identify the keys that actually belong to this file.
+        for key, cached_file in list(File._cache.items()):
+            if cached_file is file:
+                del File._cache[key]
+        file._path = path
+        File._cache[path.resolve()] = file
+
+    def validate_compile_plan(self, files):
+        files = tuple(files)
+        positions = {self._active_reference(reference): index for index, reference in enumerate(files)}
+        start = len(self._context.diagnostics.diagnostics)
+        for file in positions:
+            for predecessor in getattr(file, "_v1_required_after", ()):
+                if predecessor not in positions:
+                    message = f"Compile plan for '{file}' is missing required predecessor '{predecessor}'"
+                elif positions[predecessor] > positions[file]:
+                    message = f"Compile plan places '{file}' before required predecessor '{predecessor}'"
+                else:
+                    continue
+                self._context.diagnostics.emit(
+                    "simplhdl.model_validation",
+                    message=message,
+                    locations=[
+                        DiagnosticLocation(model_object=_Reference(self, file)),
+                        DiagnosticLocation(model_object=_Reference(self, predecessor)),
+                    ],
+                )
+        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+
     def add_generated_file(
         self,
         path,
@@ -498,12 +647,15 @@ class ProjectView(Project):
         replaces=None,
         after=(),
         source_location=None,
+        library=None,
+        usage=None,
+        properties=None,
+        order=None,
     ):
         self._require_edit()
-        if inputs is not None or inputs_complete or replaces is not None or after or source_location:
-            raise NotImplementedError("v1 generated file provenance, replacement and ordering are not implemented")
         if not isinstance(fileset, _Fileset) or fileset._project is not self:
             raise ProjectError("Fileset does not belong to this project")
+        after = tuple(self._active_reference(item) for item in after)
         registry = self._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -511,15 +663,83 @@ class ProjectView(Project):
                 error = ProjectError(f"Unregistered output file type: {file_type}")
                 self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
                 raise error
-        core_class = registry._core_class(file_type) if file_type is not None else None
-        file = (core_class or UnknownFile)(self._new_path(path), generated=True)
+        output_usage = registry.default_usage(file_type) if usage is None else _usage(usage)
+        output_properties = registry.defaults(file_type)
+        if properties is not None:
+            for name, value in property_entries(properties).items():
+                if name not in output_properties:
+                    raise ProjectError(f"Unknown file property: {name}")
+                output_properties[name] = detached(value)
+        if library is not None:
+            library = str.__str__(library)
+        if inputs is not None:
+            inputs = tuple(inputs)
+            if any(
+                not isinstance(item, (_Reference, _SourceReference))
+                or (item._reference if isinstance(item, _SourceReference) else item)._project is not self
+                for item in inputs
+            ):
+                raise ProjectError("File reference does not belong to this project")
+        elif inputs_complete:
+            raise ProjectError("Unknown provenance cannot be complete")
+        if replaces is not None:
+            replaced_file = self._active_reference(replaces)
+            if replaced_file in after:
+                raise ProjectError("A replacement cannot require the reference it replaces")
+            if not replaced_file.generated:
+                self._remember_source(_Reference(self, replaced_file))
+        file_class = registry._core_class(file_type) if file_type is not None else None
+        file = (file_class or UnknownFile)(self._new_path(path), generated=True)
         file._v1_file_type = file_type
         file._v1_declared_file_type = file_type
-        file.usedin = list(registry.default_usage(file_type))
-        file._v1_properties = registry.defaults(file_type)
+        file._v1_properties = output_properties
+        file._v1_library = library
+        file.usedin = list(output_usage)
+        file._v1_inputs = (
+            None
+            if inputs is None
+            else tuple(item if isinstance(item, _SourceReference) else item._file for item in inputs)
+        )
+        file._v1_inputs_complete = inputs_complete
+        file._source_location = source_location
+        if replaces is None:
+            fileset._fileset.add_file(file)
+        else:
+            if replaced_file.generated:
+                file._v1_replaced_sources = self._sources_for_generated(replaced_file)
+            else:
+                file._v1_replaced_sources = (replaced_file._v1_source_reference,)
+            usage = list(file.usedin)
+            encrypt = file.encrypt
+            default_core_library = getattr(file, "_library", None)
+            scope = getattr(file, "scope", None)
+            if replaced_file.parent is fileset._fileset:
+                fileset._fileset.replace_file(replaced_file, file)
+            else:
+                self._replace_in_other_fileset(replaced_file, file, fileset._fileset)
+            file.usedin = usage
+            file.encrypt = encrypt
+            if hasattr(file, "_library"):
+                file._library = default_core_library
+            if hasattr(file, "scope"):
+                file.scope = scope
+            file._v1_required_after = getattr(replaced_file, "_v1_required_after", ())
+            for dependent in self._core.defaultDesign._files:
+                if hasattr(dependent, "_v1_required_after"):
+                    dependent._v1_required_after = tuple(
+                        file if item is replaced_file else item for item in dependent._v1_required_after
+                    )
+        if order is not None:
+            file.order = order
+        if hasattr(file, "_library"):
+            file._library = self._resolve_library(library)
+        elif library is not None:
+            self._resolve_library(library)
         if file_type is not None and registry.is_kind_of(file_type, "file"):
             for name in ("encrypt", "scope"):
-                if name in file._v1_properties and hasattr(file, name):
-                    setattr(file, name, file._v1_properties[name])
-        fileset._fileset.add_file(file)
+                if name in output_properties and hasattr(file, name):
+                    setattr(file, name, detached(output_properties[name]))
+        file._v1_required_after = (*getattr(file, "_v1_required_after", ()), *after)
+        for predecessor in after:
+            fileset._fileset._files.add_edge(file, predecessor)
         return _Reference(self, file)
