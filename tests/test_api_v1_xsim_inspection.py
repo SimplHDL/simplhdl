@@ -25,7 +25,7 @@ def test_xsim_generated_inspection_uses_selected_context_and_declared_paths(
 ):
     actual = tmp_path / "actual.sv"
     actual.write_text("module actual; endmodule\n")
-    declared = tmp_path / "declared.sv"
+    declared = tmp_path / "rtl[bold].sv"
     declared.symlink_to(actual)
     template = tmp_path / "top.sv.j2"
     template.write_text("module {{ 'top' }}; endmodule\n")
@@ -33,7 +33,7 @@ def test_xsim_generated_inspection_uses_selected_context_and_declared_paths(
     constraint.write_text("# implementation only\n")
     spec = tmp_path / "project.yml"
     spec.write_text(
-        "#%SimplAPI=1.0\ntop: top\nfiles: [declared.sv, top.sv.j2, timing.xdc]\n"
+        "#%SimplAPI=1.0\ntop: top\nfiles: ['rtl[bold].sv', top.sv.j2, timing.xdc]\n"
         f"targets: {{show: 'info --flow xsim {view} --generate'}}\n"
     )
     output = tmp_path / "build"
@@ -45,7 +45,7 @@ def test_xsim_generated_inspection_uses_selected_context_and_declared_paths(
         tool.write_text(f'#!/bin/sh\ntouch "{calls}"\n')
         tool.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
-    monkeypatch.setenv("COLUMNS", "300")
+    monkeypatch.setenv("COLUMNS", "32")
     monkeypatch.chdir(tmp_path)
     observed = []
 
@@ -81,7 +81,7 @@ def test_xsim_generated_inspection_uses_selected_context_and_declared_paths(
 
     assert main() is None
     assert observed == [("xsim", "simulate", "1", UNSET, UNSET, output, {"simulation"}, {"xsim"}, tmp_path)]
-    printed = capsys.readouterr().out.replace("\n", "")
+    printed = capsys.readouterr().out
     source_view, active_view = printed.split("ACTIVE FILES:")
     assert str(declared) in source_view and str(template) in source_view
     assert str(declared) in active_view and str(actual) not in printed
@@ -133,4 +133,46 @@ def test_xsim_inspection_graph_cannot_overwrite_project_source(tmp_path, monkeyp
     assert "overwrite" in capsys.readouterr().err.lower()
     assert source.read_text() == graph.read_text() == "protected\n"
     assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("alias", ["dangling-symlink", "symlink", "hardlink"])
+def test_xsim_inspection_graph_cannot_alias_flow_log(tmp_path, monkeypatch, capsys, alias):
+    output = tmp_path / "build"
+    directory = output / "info"
+    directory.mkdir(parents=True)
+    log, graph = directory / "simplhdl.log", directory / "files.png"
+    if alias != "dangling-symlink":
+        log.write_text("old log\n")
+    if alias == "hardlink":
+        os.link(log, graph)
+    else:
+        graph.symlink_to(log.name)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    calls = tmp_path / "vendor-called"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("xvhdl", "xvlog", "xsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\ntouch "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "info", "--flow", "xsim", "--filesets"]
+    )
+
+    assert main() == 1
+    error = capsys.readouterr().err.lower()
+    assert "graph" in error and "simplhdl.log" in error
+    assert not log.read_bytes().startswith(b"\x89PNG")
+    assert not (directory / "filesets.png").exists()
     assert not calls.exists()
