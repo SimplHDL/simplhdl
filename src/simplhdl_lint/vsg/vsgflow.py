@@ -1,109 +1,66 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
 try:
     from importlib.resources import files as resources_files
 except ImportError:
     from importlib_resources import files as resources_files
-import logging
-import os
-from argparse import Namespace
-from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from simplhdl import Project
-from simplhdl.plugin import FlowBase, FlowError
-from simplhdl.project.files import VhdlFile
+from simplhdl.api.v1 import Flow, FlowInfo
+from simplhdl.plugin import FlowError
 from simplhdl.utils import CalledShError, generate_from_template, sh
 
 from ..resources.templates import vsg as templates
 
-logger = logging.getLogger(__name__)
 
-
-class VsgFlow(FlowBase):
+class VsgFlow(Flow):
     @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("vhdl-style-guide", help="VHDL Style Guide Flow")
-        parser.add_argument(
-            "--output-format",
-            choices=["vsg", "syntastic", "summary"],
-            default=None,
-            help="Display output format",
-        )
-        parser.add_argument(
-            "--fix",
-            action="store_true",
-            help="Fix style formatting (Note: this modifies the source)",
-        )
+    def add_arguments(cls, parser):
+        parser.add_argument("--output-format", choices=["vsg", "syntastic", "summary"], default=None)
+        parser.add_argument("--fix", action="store_true", help="Fix style formatting (Note: this modifies the source)")
         parser.add_argument("-r", "--rules", action="store", help="Rule configuration file")
-        parser.add_argument(
-            "-f",
-            "--files",
-            type=lambda p: Path(p).absolute(),
-            nargs="+",
-            default=[],
-            help="Manually specify file list",
-        )
+        parser.add_argument("-f", "--files", type=lambda p: Path(p).absolute(), nargs="+", default=[])
 
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
-        super().__init__(name, args, project, builddir)
-        self.templates = templates
-        # file limit to change output for to summary
-        self.file_limit: int = 5
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"default"}, build_dir=build_dir)
 
-    def setup(self):
-        os.makedirs(self.builddir, exist_ok=True)
+    def run(self, context, config, project, info):
+        run_vsg(context.cli.args, project, info.build_dir)
 
-    def generate(self):
-        templatedir = resources_files(self.templates)
-        environment = Environment(loader=FileSystemLoader(templatedir), trim_blocks=True)
-        template = environment.get_template("files.json.j2")
-        generate_from_template(template, self.builddir, VHDLSourceFile=VhdlFile, project=self.project)
-        if self.args.rules:
-            self.rules = self.args.rules
-        elif os.getenv("SIMPLHDL_VSG_CONFIG"):
-            rules = os.getenv("SIMPLHDL_VSG_CONFIG")
-            if not Path(rules).exists():
-                raise FlowError(f"Rules file {rules} does not exist")
-            self.rules = rules
-        else:
-            template = environment.get_template("rules.yml.j2")
-            generate_from_template(template, self.builddir)
-            self.rules = "rules.yml"
 
-    def execute(self):
-        command = ["vsg"]
-        user_files = len(self.args.files)
-        project_files = len(list(self.project.defaultDesign.files(VhdlFile)))
-
-        if self.args.fix:
-            command.append("--fix")
-        elif self.args.output_format is None:
-            if user_files > self.file_limit:
-                format = "summary"
-            elif project_files > self.file_limit and not user_files:
-                format = "summary"
-            else:
-                format = "vsg"
-            command += f"-ap -of {format}".split()
-        else:
-            command += f"-ap -of {self.args.output_format}".split()
-
-        if user_files:
-            if self.rules:
-                command += f"-c {self.rules}".split()
-            command += ["-f"] + [str(f.absolute()) for f in self.args.files]
-        elif project_files:
-            command += f"-c {self.rules} files.json".split()
-        else:
-            raise FlowError("No VHDL files")
-
-        try:
-            sh(command, cwd=self.builddir, output=True)
-        except CalledShError as e:
-            print(e)
-            raise SystemError
-
-    def run(self) -> None:
-        self.setup()
-        self.generate()
-        self.execute()
+def run_vsg(args, project, builddir):
+    builddir.mkdir(parents=True, exist_ok=True)
+    files = [f.path for f in project.files(file_type="vhdlfile")]
+    (builddir / "files.json").write_text(json.dumps({"file_list": [str(f) for f in files]}))
+    if args.rules:
+        rules = args.rules
+    elif os.getenv("SIMPLHDL_VSG_CONFIG"):
+        rules = os.environ["SIMPLHDL_VSG_CONFIG"]
+        if not Path(rules).exists():
+            raise FlowError(f"Rules file {rules} does not exist")
+    else:
+        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+        generate_from_template(environment.get_template("rules.yml.j2"), builddir)
+        rules = "rules.yml"
+    command = ["vsg"]
+    if args.fix:
+        command.append("--fix")
+    else:
+        output_format = args.output_format or ("summary" if len(args.files or files) > 5 else "vsg")
+        command += ["-ap", "-of", output_format]
+    if args.files:
+        command += ["-c", rules, "-f", *[str(f.absolute()) for f in args.files]]
+    elif files:
+        command += ["-c", rules, "files.json"]
+    else:
+        raise FlowError("No VHDL files")
+    try:
+        sh(command, cwd=builddir, output=True)
+    except CalledShError as exc:
+        print(exc)
+        raise SystemError from exc
