@@ -94,6 +94,7 @@ class Simplhdl:
         else:
             with self.project_view.legacy_execution():
                 fileset = parser.parse(spec_path, project, self.args)
+                self.project_view.check_healthy()
                 project.defaultDesign.add_fileset(fileset)
         self.project_view.validate()
         self.context.check_diagnostics()
@@ -146,6 +147,7 @@ class Simplhdl:
             self.run_generators(flow)
             with self.project_view.legacy_execution():
                 flow.run()
+            self.project_view.check_healthy()
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()

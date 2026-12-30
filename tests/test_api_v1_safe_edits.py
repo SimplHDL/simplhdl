@@ -87,6 +87,135 @@ def test_legacy_parser_and_flow_can_join_model_workers(tmp_path, monkeypatch):
     assert observed == [{"parser": "done", "flow": "done"}]
 
 
+def test_legacy_flow_joined_worker_edit_failure_fails_run(tmp_path, monkeypatch, capsys):
+    state = {}
+    caught = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            state["context"] = context
+            state["project"] = project
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("test")
+
+        def run(self):
+            def worker():
+                try:
+                    with state["project"].edit():
+                        raise ValueError("worker edit failed")
+                except ValueError as exc:
+                    caught.append(exc)
+                with pytest.raises(ProjectError):
+                    with state["project"].edit():
+                        state["project"].defines["late"] = True
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(worker).result(timeout=5)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": LegacyFlow})
+    assert main() == 1
+    assert len(caught) == 1
+    (diagnostic,) = state["context"].diagnostics.diagnostics
+    assert (diagnostic.identifier, diagnostic.severity, diagnostic.cause) == (
+        "simplhdl.plugin_error",
+        "fatal",
+        caught[0],
+    )
+    assert diagnostic.cause.__traceback__ is not None
+    output = capsys.readouterr().err
+    assert output.count("worker edit failed") == 1
+    assert "Unexpected run failure" not in output
+
+
+def test_legacy_parser_worker_fatal_is_not_masked_by_fileset_attachment(tmp_path, monkeypatch, capsys, caplog):
+    state = {}
+
+    class ProbeParser(Parser):
+        priority = 100
+
+        def recognize(self, context, config, requested):
+            state["context"] = context
+            return None
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            fileset = Fileset("inputs")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(
+                    state["context"].diagnostics.emit, "simplhdl.plugin_error", message="parser worker failed"
+                ).result(timeout=5)
+            return fileset
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            pytest.fail("fatal diagnostic must stop the flow")
+
+    install_plugins(monkeypatch, tmp_path, {"probe": ProbeParser, "parser": LegacyParser, "test": TestFlow})
+    assert main() == 1
+    (diagnostic,) = state["context"].diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.message == "parser worker failed"
+    assert capsys.readouterr().err.count("parser worker failed") == 1
+    assert "A failed project cannot be modified" not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["parser", "describe", "generator", "flow"])
+def test_v1_hook_joined_worker_edit_failure_stops_at_boundary(tmp_path, monkeypatch, stage):
+    events = []
+    contexts = []
+    caught = []
+
+    def run_stage(name, project):
+        events.append(name)
+        if name != stage:
+            return
+
+        def worker():
+            try:
+                with project.edit():
+                    raise ValueError(f"{name} worker failed")
+            except ValueError as exc:
+                caught.append(exc)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(worker).result(timeout=5)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            contexts.append(context)
+            run_stage("parser", project)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            run_stage("generator", project)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            run_stage("describe", project)
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            run_stage("flow", project)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    stages = ["parser", "describe", "generator", "flow"]
+    assert events == stages[: stages.index(stage) + 1]
+    (diagnostic,) = contexts[0].diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is caught[0]
+
+
 def test_validation_results_do_not_allow_continuation_after_fatal_diagnostic(tmp_path, monkeypatch):
     observed = []
 
