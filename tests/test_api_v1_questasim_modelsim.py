@@ -12,7 +12,7 @@ from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.attributes import Library
-from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.files import CocotbPythonFile, SystemVerilogFile, VhdlFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
 from simplhdl_jinja2.jinja2 import Jinja2Generator
@@ -371,13 +371,18 @@ def test_missing_external_library_is_reported_before_simulator_runs(tmp_path, mo
 
 
 @pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
-@pytest.mark.parametrize("language", ["verilog", "vhdl"])
+@pytest.mark.parametrize("language", ["verilog", "vhdl", "header"])
 def test_cocotb_environment_reaches_fake_simulator(tmp_path, monkeypatch, flow, flow_class, language):
-    hdl = "top.sv" if language == "verilog" else "top.vhd"
+    hdl = "top.vhd" if language == "vhdl" else "top.sv"
     (tmp_path / hdl).write_text("module top; endmodule\n" if language == "verilog" else "entity top is end;\n")
+    if language == "header":
+        (tmp_path / hdl).write_text('`include "top.svh"\n')
+        (tmp_path / "top.svh").write_text("module top; endmodule\n")
     (tmp_path / "test_top.py").write_text("# cocotb test\n")
     spec = tmp_path / "project.yml"
-    spec.write_text(f"#%SimplAPI=1.0\ntop: top test_top\nfiles: [{hdl}, test_top.py]\n")
+    spec.write_text(
+        f"#%SimplAPI=1.0\ntop: top test_top\nfiles: [{hdl}, {'top.svh, ' if language == 'header' else ''}test_top.py]\n"
+    )
     bindir = tmp_path / "bin"
     bindir.mkdir()
     lib = tmp_path / "libcocotb.so"
@@ -410,8 +415,80 @@ def test_cocotb_environment_reaches_fake_simulator(tmp_path, monkeypatch, flow, 
     build = tmp_path / "build" / flow
     assert (build / "cocotb.env").read_text().splitlines() == ["test_top", "top", "42"]
     simulator_options = (build / ("project.qrun" if flow == "questasim" else "simulator.args")).read_text()
-    assert ("-pli" if language == "verilog" else "-foreign") in simulator_options
+    assert ("-foreign" if language == "vhdl" else "-pli") in simulator_options
     assert str(lib) in simulator_options
+    if language == "header":
+        if flow == "questasim":
+            assert str(tmp_path / "top.svh") not in simulator_options
+        else:
+            recipes = [line for line in (build / "Makefile").read_text().splitlines() if line.startswith("\t$(VLOG)")]
+            assert all("top.svh" not in line for line in recipes)
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+@pytest.mark.parametrize("default_library", ["work", "custom"])
+@pytest.mark.parametrize("mode", ["default", "qualified", "sole", "ambiguous"])
+def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow_class, default_library, mode):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    (tmp_path / "top.vhd").write_text("entity top is end;\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "third.sv").write_text("module top; endmodule\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    lib = tmp_path / "libcocotb.so"
+    lib.touch()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "cocotb-config"):
+        tool = bindir / name
+        if name == "cocotb-config":
+            script = f'case "$1" in --lib-name-path|--libpython) echo "{lib}";; --python-bin) echo "{sys.executable}";; --pygpi-entry-point) echo entry;; esac'
+        elif name == "qrun":
+            script = 'if [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi'
+        elif name == "vsim":
+            script = 'printf "%s\\n" "$@" > simulator.args'
+        else:
+            script = ":"
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            default = Library(default_library)
+            project.defaultDesign.defaultLibrary = default
+            project.defaultDesign.toplevels = ["other.top" if mode == "qualified" else "top", "test_top"]
+            root = Fileset("root", library=default)
+            if mode in ("default", "qualified"):
+                root.add_file(VhdlFile(tmp_path / "top.vhd"))
+            root.add_file(CocotbPythonFile(tmp_path / "test_top.py"))
+            other = Fileset("other", library=Library("other"))
+            other.add_file(SystemVerilogFile(tmp_path / "top.sv"))
+            root.add_fileset(other)
+            if mode == "ambiguous":
+                third = Fileset("third", library=Library("third"))
+                third.add_file(SystemVerilogFile(tmp_path / "third.sv"))
+                root.add_fileset(third)
+            return root
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() == (1 if mode == "ambiguous" else None)
+    if mode == "ambiguous":
+        assert "ambiguous" in capsys.readouterr().err.lower()
+        return
+    artifact = tmp_path / "build" / flow / ("project.qrun" if flow == "questasim" else "simulator.args")
+    assert ("-foreign" if mode == "default" else "-pli") in artifact.read_text()
 
 
 @pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
@@ -445,6 +522,88 @@ def test_memory_staging_does_not_overwrite_declared_inputs(tmp_path, monkeypatch
 
     assert main() == 1
     assert protected.read_text() == "protected\n"
+
+
+@pytest.mark.parametrize(
+    "flow,flow_class,output", [("questasim", QuestaSimFlow, "project.qrun"), ("modelsim", ModelSimFlow, "Makefile")]
+)
+@pytest.mark.parametrize("alias", ["dangling", "symlink", "hardlink"])
+def test_generated_output_cannot_alias_future_memory_destination(
+    tmp_path, monkeypatch, flow, flow_class, output, alias
+):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    memory = tmp_path / "image.hex"
+    memory.write_text("01\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, image.hex]\n")
+    build = tmp_path / "build" / flow
+    build.mkdir(parents=True)
+    staged = build / "image.hex"
+    if alias != "dangling":
+        staged.write_text("previous output\n")
+    if alias == "hardlink":
+        os.link(staged, build / output)
+    else:
+        (build / output).symlink_to("image.hex")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "generate"]
+    )
+
+    assert main() == 1
+    assert memory.read_text() == "01\n"
+    if alias == "dangling":
+        assert not staged.exists()
+    else:
+        assert staged.read_text() == "previous output\n"
+    assert (build / output).is_symlink() == (alias != "hardlink")
+
+
+@pytest.mark.parametrize(
+    "flow,flow_class,output,other",
+    [("questasim", QuestaSimFlow, "project.qrun", "vsim-run.do"), ("modelsim", ModelSimFlow, "Makefile", "run.do")],
+)
+def test_generated_scripts_cannot_alias_one_another(tmp_path, monkeypatch, flow, flow_class, output, other):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    build = tmp_path / "build" / flow
+    build.mkdir(parents=True)
+    (build / output).symlink_to(other)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "generate"]
+    )
+
+    assert main() == 1
+    assert (build / output).is_symlink()
+    assert not (build / other).exists()
 
 
 @pytest.mark.parametrize(

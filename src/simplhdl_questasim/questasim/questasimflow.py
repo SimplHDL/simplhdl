@@ -20,6 +20,7 @@ from simplhdl.cli.info import Info
 from simplhdl.plugin import FlowTools, SimulationFlow
 from simplhdl.plugin.flow import FlowError
 from simplhdl.plugin.siemens_cocotb import SiemensCocotb
+from simplhdl.plugin.siemens_simulation import preflight_outputs
 from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import ModelsimIniFile
 from simplhdl.utils import escape, generate_from_template, same_path, sh
@@ -422,7 +423,7 @@ class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
         outputs = [self.builddir / name for name in (qrunfile, "vsim-run.do", "modelsim.tcl", "visualizer.tcl")]
         if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
             outputs.append(self.builddir / ini[-1].path.name)
-        self.check_output_destinations(outputs)
+        preflight_outputs(self, outputs)
         self.copy_memory_files()
         external_libraries = [library for library in project.libraries if library.external]
         libraries = list(

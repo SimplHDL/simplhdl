@@ -20,7 +20,16 @@ class SiemensCocotb:
         library, _, name = dut.rpartition(".")
         name = name or dut
         matches = []
-        for file in files:
+        candidates = [
+            file
+            for file in flow.files
+            if any(
+                flow.is_type(file, kind)
+                for kind in ("verilogfile", "systemverilogfile", "vhdlfile", "verilogincludefile")
+            )
+            and not flow.is_type(file, "hdlsearchpath")
+        ]
+        for file in candidates:
             if library and file.library != library:
                 continue
             if flow.is_type(file, "vhdlfile"):
