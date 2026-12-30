@@ -57,11 +57,6 @@ class IcarusFlow(SimulationFlowV1):
         parser.add_argument("--do", metavar="COMMAND", help="Do command to start simulation")
         parser.add_argument("--timescale", default="1ns/1ps", help="Set the simulator timescale")
 
-    @staticmethod
-    def inspection_files(context, config, project, info):
-        """Select the simulation inputs checked and prepared by this Flow."""
-        return project.files(usage="simulation")
-
     def run(self, context, config, project, info):
         self.prepare(context, project, info)
         files = self.compile_plan("verilogfile", "systemverilogfile")

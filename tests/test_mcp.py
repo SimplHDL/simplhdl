@@ -190,6 +190,23 @@ def test_implementation_mcp_inspection_excludes_other_vendor_ip(tmp_path, monkey
     assert files[0]["selection_declared"] is True
 
 
+@pytest.mark.parametrize("flow", ["vcs", "rivierapro"])
+def test_v1_vendor_simulator_mcp_inspection_excludes_implementation_only_files(tmp_path, monkeypatch, flow):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "timing.xdc").write_text("")
+
+    files = list_files(project_dir=str(tmp_path), flow=flow)
+    tree = get_fileset_tree(project_dir=str(tmp_path), flow=flow)
+
+    assert [Path(file["path"]).name for file in files] == ["top.sv"]
+    assert files[0]["selection_declared"] is True
+    assert tree["selection_declared"] is True
+    assert [Path(path).name for fs in tree["filesets"] for path in fs["files"]] == ["top.sv"]
+
+
 @pytest.mark.parametrize("hint", ["instance", "raises", "invalid", "nonstatic", "descriptor"])
 def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incomplete(tmp_path, monkeypatch, hint):
     from simplhdl.api.v1 import Generator

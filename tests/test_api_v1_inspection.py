@@ -740,6 +740,7 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch, c
         def run(self, context, config, project, info):
             from simplhdl.api.v1.inspection import Inspector
 
+            assert project.default_library == "work"
             seen.append((dict(project.hooks), [(lib.name, lib.external, lib.path) for lib in project.libraries]))
             vendor = next(library for library in project.libraries if library.name == "vendor")
             assert vendor.external and Path(vendor.path).is_dir()
