@@ -428,7 +428,10 @@ def stage_ip(source: Path, directory: Path, *, forbidden=()) -> tuple[Path, bool
     return destination.absolute(), changed
 
 
-def stage_qsys(source: Path, directory: Path, *, selected_roots=(), related=(), forbidden=()) -> tuple[Path, bool]:
+def stage_qsys(
+    source: Path, directory: Path, *, selected_roots=(), related=(), forbidden=(), transient_outputs=()
+) -> tuple[Path, bool]:
+    transient_outputs = tuple(Path(path).resolve() for path in transient_outputs)
     target_dir = directory / source.stem
     if target_dir.is_symlink() or (target_dir.exists() and not (target_dir / f".{source.name}.owner.json").exists()):
         raise GeneratorError(f"Unknown ownership of {target_dir}")
@@ -437,7 +440,14 @@ def stage_qsys(source: Path, directory: Path, *, selected_roots=(), related=(), 
     source_dir = source.parent.resolve()
     # The whole Generator directory is owned output, including qsys-work and other staged IP.
     generator_dir = directory.parent.resolve()
-    candidates = (generator_dir, directory.resolve(), generator_dir / "ips", generator_dir / "qsys-work", target_dir)
+    candidates = (
+        generator_dir,
+        directory.resolve(),
+        generator_dir / "ips",
+        generator_dir / "qsys-work",
+        target_dir,
+        *transient_outputs,
+    )
     excluded = tuple(path.resolve() for path in candidates if not source_dir.is_relative_to(path.resolve()))
     aliases = _selected_root_aliases(selected_roots)
     contents = _source_files(source_dir, excluded=excluded, selected_aliases=aliases)
@@ -470,7 +480,7 @@ def stage_qsys(source: Path, directory: Path, *, selected_roots=(), related=(), 
         for anchor, prefix in sorted(anchors):
             # Materialize a selected root reached through an ancestor link at
             # the path used by the Qsys declaration, without copying our outputs.
-            for name, data in _source_files(anchor, excluded=(generator_dir,)).items():
+            for name, data in _source_files(anchor, excluded=(generator_dir, *transient_outputs)).items():
                 destination = str(prefix / name)
                 if destination in contents and contents[destination] != data:
                     raise GeneratorError(f"Conflicting Qsys related input: {destination}")

@@ -20,6 +20,11 @@ class SimulationFlowV1(Flow):
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"simulation"}, tools=self.tools, build_dir=build_dir)
 
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        """Select the simulation inputs checked and prepared by this Flow."""
+        return project.files(usage="simulation")
+
     def prepare(self, context, project, info):
         self.context = context
         self.project = project

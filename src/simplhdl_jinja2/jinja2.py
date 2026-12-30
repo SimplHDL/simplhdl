@@ -24,6 +24,11 @@ class Jinja2Generator(Generator):
     # Temporary inspection bridge; the core checks specializations in its registry.
     inspection_input_type = "jinja2file"
 
+    @staticmethod
+    def inspection_applies(flow):
+        """The registered template type and Flow usage cover all possible inputs."""
+        return True
+
     def accepts_inspection_input(self, file, flow):
         """Provide a legacy inspection hint; execution uses the v1 model query."""
         category = getattr(flow, "category", FlowCategory.DEFAULT)

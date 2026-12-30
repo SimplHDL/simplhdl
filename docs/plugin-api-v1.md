@@ -821,3 +821,54 @@ dependencies = ["simplhdl>=1.0,<3.0"]
 
 The API becomes a supported compatibility contract when it is implemented, tested, and released. Until then, this
 reference and its examples are proposals for review.
+
+## Reusable project inspection
+
+The provisional `Inspector` works with the public shared Project Model and an optional selection of active references.
+A Flow can call it from its normal `run` hook, including an `--info` path, without accessing core objects or graphs:
+
+```python
+from simplhdl.api.v1.inspection import Inspector
+
+
+def inspect_simulation(context, config, project, info):
+    inspector = Inspector(project, files=project.files(usage="simulation"))
+    inspector.print_info(info.build_dir)  # Print project metadata, views, and graphs.
+```
+
+`Inspector.ordering()` returns selected dependent/predecessor pairs with equivalent declarations accounted for; it is an
+exploratory view, not a substitute for validating a final compile plan. Selections have snapshot membership, while active
+references remain live. Rendering shared Filesets visits each once, and plotting builds local graphs without mutating the
+Project Model. `print_info()` may also be called without an output directory to omit graph files. It does not execute a
+Flow or Generator; a Flow's normal lifecycle decides when to call it. The `info` command shows all source declarations
+alongside selected active files when generation runs, the views differ, or their detached properties cannot be compared
+safely; an inspected v1 Flow supplies its normal description but is not executed. Without `--generate`, inspection does
+not construct or run Generators. For legacy Flow-specific selection, static Generator input-type hints can retain
+relevant source inputs; missing hints produce a warning and a conservative view. These hints never determine whether a
+Generator executes.
+
+Before writing graph images, the inspector checks the source and active views for matching paths, symlink targets, and
+existing hard-link aliases. It rejects a collision without modifying the referenced input. A safe symlinked output root
+or an output nested beneath a directory reference remains usable. This check is not a filesystem sandbox and does not
+protect unrelated outputs or concurrent filesystem changes.
+
+For the provisional legacy-Flow inspection bridge, a Generator may also provide a side-effect-free static or class
+method `inspection_applies(flow)` receiving a public `FlowInfo`. Returning `False` declares that the Generator
+has no inputs for that Flow. Returning `True` declares that its static `supported_file_types` or registered
+`inspection_input_type`, together with the Flow purposes and the Generator's usage restrictions, cover all possible
+inputs. The registered input hint may be one type name or a tuple of names, including their specializations. A type hint
+alone does not establish a safe v1 Generator selection. An unavailable, invalid, or instance-only hint cannot safely
+narrow the selection: the inspector includes possible inputs conservatively, warns that the selection may be incomplete,
+and the legacy MCP view reports `selection_declared: false`. Hint syntax remains provisional and hints are never
+execution filters.
+
+A v1 Flow description reports purposes and tools, not its complete file selection. A Flow may provisionally provide a
+side-effect-free static or class method `inspection_files(context, config, project, info)` returning all active File
+References it may consume. The core unions this selection with Generator input hints without using either to decide
+whether Generators execute. Without a usable Flow selector, CLI and MCP retain all active files and report the selection
+as incomplete rather than inferring a restriction from Flow purposes. MCP captures this selection in the project working
+context; its membership is a snapshot, and current paths are read from the shared model.
+
+`project.libraries` provides read-only `LibraryInfo` values with each library's `name`, `path`, and `external` flag.
+Flows can inspect external-library paths without accessing core objects. This query does not define whether precompiled
+dependencies satisfy compile-plan constraints; that remains a separate open design question.

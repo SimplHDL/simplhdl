@@ -259,9 +259,12 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         self._archive_before_generators = _destination_state(output)
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
+    @staticmethod
+    def _flow_log_guard(project, builddir):
+        return auxiliary_flow_log(project, builddir, "quartus-export")
+
     def run(self, context, config, project, info):
-        with auxiliary_flow_log(project, info.build_dir, "quartus-export"):
-            self._run(context, project, info)
+        self._run(context, project, info)
 
     def _run(self, context, project, info):
         args = context.cli.args

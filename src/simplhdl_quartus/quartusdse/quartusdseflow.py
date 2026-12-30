@@ -112,9 +112,12 @@ class QuartusDseFlow(LegacyQuartusDseFlow, Flow):
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
+    @staticmethod
+    def _flow_log_guard(project, builddir):
+        return auxiliary_flow_log(project, builddir, "quartus-dse")
+
     def run(self, context, config, project, info):
-        with auxiliary_flow_log(project, info.build_dir, "quartus-dse"):
-            self._run(context, project, info)
+        self._run(context, project, info)
 
     def _run(self, context, project, info):
         builddir = info.build_dir.resolve()

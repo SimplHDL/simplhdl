@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 @contextmanager
 def auxiliary_flow_log(project, builddir, flow_name):
-    """Keep the auxiliary flows' log scoped to one run and protect inputs."""
+    """Guard the core-owned log with the auxiliary Flow's ownership record."""
     builddir = builddir.resolve()
     log = builddir / "simplhdl.log"
     marker = builddir / f".simplhdl-{flow_name}-log.json"
@@ -73,15 +73,9 @@ def auxiliary_flow_log(project, builddir, flow_name):
 
     if log.exists() and (not log.is_file() or log.stat().st_nlink != 1 or record.get("log") != stamp(log)):
         raise FlowError(f"Unknown ownership of {log}")
-    handler = logging.FileHandler(log, mode="w")
-    handler.setLevel(logging.NOTSET)
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
-    logging.getLogger().addHandler(handler)
     try:
         yield
     finally:
-        logging.getLogger().removeHandler(handler)
-        handler.close()
         if not log.is_symlink() and log.is_file() and log.stat().st_nlink == 1:
             marker.write_text(json.dumps({"plugin": f"simplhdl.{flow_name}", "log": stamp(log)}))
 
@@ -114,7 +108,7 @@ def _invoke_quartus(command, *, project_view=None, legacy_files=(), builddir=Non
     return result
 
 
-def prepare_quartus_project(context, project, builddir, *, path_for=None):
+def prepare_quartus_project(context, project, builddir, *, path_for=None, files=None):
     """Generate a Quartus project from the shared model before invoking a workflow."""
     if not project.top_levels:
         raise ValueError("No top level specified")
@@ -125,11 +119,12 @@ def prepare_quartus_project(context, project, builddir, *, path_for=None):
     def kind(reference, name):
         return reference.file_type is not None and registry.is_kind_of(reference.file_type, name)
 
-    files = [
-        file
-        for file in project.files(usage="implementation")
-        if file.file_type is None or any(kind(file, name) for name in supported)
-    ]
+    if files is None:
+        files = [
+            file
+            for file in project.files(usage="implementation")
+            if file.file_type is None or any(kind(file, name) for name in supported)
+        ]
     if not project.validate_compile_plan(files).can_continue:
         return False
     if path_for is not None:
@@ -321,6 +316,18 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        """Select implementation inputs used by the Quartus Flow."""
+        supported = tuple(
+            cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile
+        )
+        return [
+            file
+            for file in project.files(usage="implementation")
+            if file.file_type is None or any(context.file_types.is_kind_of(file.file_type, name) for name in supported)
+        ]
+
     def run(self, context, config, project, info):
         args = context.cli.args
         builddir = info.build_dir
@@ -347,7 +354,8 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
                 cwd=builddir,
             )
             return
-        if not prepare_quartus_project(context, project, builddir):
+        files = self.inspection_files(context, config, project, info)
+        if not prepare_quartus_project(context, project, builddir, files=files):
             return
         if args.gui:
             invoke(["quartus", project.name], cwd=builddir)
