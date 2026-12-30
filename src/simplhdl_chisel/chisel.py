@@ -59,7 +59,13 @@ class ChiselGenerator(Generator):
             )
 
             def ignore_build(directory, names):
-                return [name for name in names if (Path(directory) / name).resolve().is_relative_to(excluded)]
+                ignored = []
+                for name in names:
+                    path = Path(directory) / name
+                    target = path.resolve()
+                    if target.is_relative_to(excluded) or (path.is_symlink() and excluded.is_relative_to(target)):
+                        ignored.append(name)
+                return ignored
 
             shutil.copytree(source.path.parent, output_dir, dirs_exist_ok=True, ignore=ignore_build)
             copied_verilog = {path: _digest(path) for path in output_dir.rglob("*.v") if path.is_file()}

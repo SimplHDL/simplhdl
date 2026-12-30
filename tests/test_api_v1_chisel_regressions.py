@@ -97,6 +97,19 @@ def test_source_symlink_to_nested_build_output_is_not_copied(tmp_path, monkeypat
     assert (directory / "build_alias").is_symlink()
 
 
+def test_source_symlink_to_external_build_root_is_not_copied(tmp_path, monkeypatch):
+    directory, source, spec = prepare_project(
+        tmp_path, monkeypatch, "test ! -e build_alias\necho generated > Output.v\n"
+    )
+    build = tmp_path / "build"
+    (directory / "build_alias").symlink_to(build, target_is_directory=True)
+
+    result = run_project(monkeypatch, spec, source, build)
+
+    assert [entry[0] for entry in result] == ["Output.v"]
+    assert (directory / "build_alias").is_symlink()
+
+
 def test_repeat_runs_exclude_stale_outputs_and_deleted_sources_without_deleting_workspace_data(tmp_path, monkeypatch):
     directory, source, spec = prepare_project(
         tmp_path,
