@@ -1528,6 +1528,7 @@ class Project:
         replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
         insert_after: FileReference | None = None,
+        insert_before: FileReference | None = None,
         source_location: SourceLocation | None = None,
         library: str | None = None,
         usage: Sequence[str] | str | None = None,
@@ -1550,10 +1551,11 @@ class Project:
         whether to use those of an input. How the generator specifies these choices remains under review.
         Multiple inputs can contribute to one output, and one input can contribute to multiple outputs. The after
         argument specifies compile-order constraints separately from provenance: each listed file must be compiled
-        first, but need not be immediately adjacent. The provisional insert_after argument places an output immediately
-        after an active reference in the same Fileset's declared sequence, without adding a final-plan requirement on
-        the input. Unless an order is specified, the output inherits the anchor's numeric order. It cannot be combined
-        with replacement. Provenance supports inspection by clients such as MCP; it does
+        first, but need not be immediately adjacent. The provisional insert_after and insert_before arguments place an
+        output after or before an active reference in the same Fileset's declared sequence, without adding a final-plan
+        requirement on the input. For insert_after, the output inherits the anchor's numeric order unless an order is
+        specified. These placement arguments cannot be combined with each other or with replacement. Provenance supports
+        inspection by clients such as MCP; it does
         not by itself provide line-level source mapping or define rebuild rules. A generator may include source-line
         directives where supported. The generator decides what input information it can report; the core does not
         discover every format-specific dependency or independently verify completeness. Inputs set to None mean
@@ -1580,6 +1582,8 @@ class Project:
             replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
             insert_after: Active reference in the destination Fileset after which to insert the output, if any.
+            insert_before: Place the output immediately before this reference in the same Fileset's declared order.
+                This placement does not add a final-plan predecessor requirement. Provisional.
             source_location: Location of the output declaration, if available.
             library: Optional library override; None uses the Fileset default.
             usage: Output usages; None selects the type default.

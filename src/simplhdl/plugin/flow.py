@@ -105,9 +105,12 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
     if include_generator_inputs:
         for generator in generators:
             if isinstance(generator, V1Generator):
-                # Optional migration hint for legacy inspection only; execution is never skipped by this hint.
+                # Optional migration hints for legacy inspection only; execution is never skipped by these hints.
+                accepts = getattr(generator, "accepts_inspection_input", None)
                 types = getattr(generator, "supported_file_types", None)
-                if types is None:
+                if accepts is not None:
+                    selected.update(file for file in ordered if accepts(file, flow))
+                elif types is None:
                     selected.update(ordered)
                 else:
                     usage = flow.usedin
