@@ -1,160 +1,119 @@
 from __future__ import annotations
 
-import logging
 import os
+import shlex
 import shutil
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
-from jinja2 import Environment, FileSystemLoader, Template
+from jinja2 import Environment, FileSystemLoader
 
-from simplhdl import FileOrder
 from simplhdl._compat import resources_files
-from simplhdl.plugin import FlowError, FlowTools, SimulationFlow
+from simplhdl.plugin.flow import FlowError, FlowTools
+from simplhdl.plugin.simulationflow import SimulationFlow
+from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import CocotbPythonFile, HdlSearchPath, SystemVerilogFile, VerilogFile, VerilogIncludeFile
-from simplhdl.utils import escape, generate_from_template, sh
+from simplhdl.utils import generate_from_template, sh
 
 from .resources.templates import icarus as icarustemplates
 
-if TYPE_CHECKING:
-    from argparse import Namespace
 
-    from simplhdl import Project
-
-logger = logging.getLogger(__name__)
-
-
-class IcarusFlow(SimulationFlow):
-    """Icarus Verilog simulation flow."""
+class _LegacyInspection(SimulationFlow):
+    """Temporary adapter for inspection clients that still construct legacy flows."""
 
     supported_file_types = (VerilogFile, SystemVerilogFile, VerilogIncludeFile, HdlSearchPath, CocotbPythonFile)
 
-    @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("icarus", help="Icarus HDL Simulation Flow")
-        parser.add_argument(
-            "--step",
-            action="store",
-            choices=["generate", "compile", "elaborate", "simulate"],
-            default="simulate",
-            help="flow step to run",
-        )
-        parser.add_argument(
-            "-w",
-            "--wavedump",
-            nargs="?",
-            const="fst",
-            choices=["vcd", "fst"],
-            help="Dump waveforms using vcd or fst format",
-        )
-        parser.add_argument("--debug", action="store_true", help="Enable full debug capabilities")
-        parser.add_argument("--gui", action="store_true", help="Open project in GtkWave GUI")
-        parser.add_argument(
-            "--seed",
-            type=int,
-            default=1,
-            action="store",
-            help="Seed to initialize random generator",
-        )
-        parser.add_argument(
-            "--random-seed",
-            action="store_true",
-            help="Generate a random seed to initialize random generator",
-        )
-        parser.add_argument(
-            "--do",
-            metavar="COMMAND",
-            action="store",
-            help="Do command to start simulation",
-        )
-        parser.add_argument(
-            "--timescale",
-            default="1ns/1ps",
-            action="store",
-            help="Set the simulator timescale",
-        )
-
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
+    def __init__(self, name, args, project, builddir):
         super().__init__(name, args, project, builddir)
-        self.templates = icarustemplates
         self.tools.add(FlowTools.ICARUS)
 
-    def get_project_templates(self, environment) -> list[Template]:
-        return [
-            environment.get_template("Makefile.j2"),
-            environment.get_template("simplhdl_iverilog_dump.v.j2"),
-            environment.get_template("cmds.f.j2"),
-            environment.get_template("sources.mk.j2"),
+    @classmethod
+    def parse_args(cls, subparsers):
+        IcarusFlow.parse_args(subparsers)
+
+
+class IcarusFlow(SimulationFlowV1):
+    """Icarus Verilog simulation flow."""
+
+    tools = frozenset({"icarus"})
+
+    def __new__(cls, *args):
+        if args:
+            return _LegacyInspection(*args)
+        return super().__new__(cls)
+
+    @classmethod
+    def parse_args(cls, subparsers):
+        """Support the legacy inspection argument builder during migration."""
+        cls.add_arguments(subparsers.add_parser("icarus", help="Icarus HDL Simulation Flow"))
+
+    @classmethod
+    def add_arguments(cls, parser):
+        parser.add_argument("--step", choices=["generate", "compile", "elaborate", "simulate"], default="simulate")
+        parser.add_argument("-w", "--wavedump", nargs="?", const="fst", choices=["vcd", "fst"])
+        parser.add_argument("--debug", action="store_true", help="Enable full debug capabilities")
+        parser.add_argument("--gui", action="store_true", help="Open project in GtkWave GUI")
+        parser.add_argument("--seed", type=int, default=1, help="Seed to initialize random generator")
+        parser.add_argument("--random-seed", action="store_true", help="Generate a random seed")
+        parser.add_argument("--do", metavar="COMMAND", help="Do command to start simulation")
+        parser.add_argument("--timescale", default="1ns/1ps", help="Set the simulator timescale")
+
+    def run(self, context, config, project, info):
+        self.prepare(context, project, info)
+        files = self.compile_plan("verilogfile", "systemverilogfile")
+        contexts = {}
+        for file in files:
+            path = file.path.resolve()
+            if path in contexts and contexts[path] != file.library:
+                raise FlowError(f"Icarus cannot compile {file.path} in multiple HDL libraries")
+            contexts[path] = file.library
+        if self.args.gui and self.args.wavedump is None:
+            self.args.wavedump = "fst"
+        libraries = {file.library for file in files if file.library}
+        self.toplevels = [
+            top.partition(".")[2] if "." in top and top.partition(".")[0] in libraries else top
+            for top in self.toplevels
         ]
-
-    def get_cocotb_templates(self, environment):
-        if self.cocotb.enabled:
-            return [
-                environment.get_template("cocotb.mk.j2"),
-            ]
-        else:
-            return []
-
-    def get_globals(self) -> dict[str, Any]:
-        globals = super().get_globals()
-        globals["timescale"] = self.args.timescale
-        globals["wavedump"] = self.args.wavedump
-        globals["files"] = [
-            f for f in self.get_files(order=FileOrder.COMPILE) if isinstance(f, (VerilogFile, SystemVerilogFile))
-        ]
-        globals["iverilog_args"] = self.iverilog_args()
-        globals["vvp_args"] = self.vvp_args()
-        globals["defines"] = [f"+define+{k}={escape(v)}" for k, v in self.project.defines.items()]
-        globals["parameters"] = [f"+parameter+{k}={escape(v)}" for k, v in self.project.parameters.items()]
-        globals["waves"] = f"-{self.args.wavedump}" if self.args.wavedump else "-none"
-        return globals
-
-    def iverilog_args(self) -> str:
-        args = ["-g2012"]
-        return " ".join(args)
-
-    def vvp_args(self) -> str:
-        return ""
-
-    def generate(self):
-        templatedir = resources_files(self.templates)
-        env = Environment(loader=FileSystemLoader(templatedir), trim_blocks=True)
-        for template in self.get_project_templates(env) + self.get_cocotb_templates(env):
-            generate_from_template(template, self.builddir, self.get_globals())
-
-    def execute(self, step: str) -> None:
-        self.run_hooks("pre")
-
-        if step == "generate":
-            return
-
-        if step == "compile":
-            sh(["make", "compile"], cwd=self.builddir, output=True)
-            return
-
-        if self.args.do:
-            if Path(self.args.do).exists():
-                os.environ["DO_CMD"] = f"-do {Path(self.args.do).resolve()}"
-            else:
-                os.environ["DO_CMD"] = f"-do '{self.args.do}'"
-
-        if self.args.gui:
-            command = ["make", "gui"]
-        else:
-            command = ["make", step]
-        sh(command, cwd=self.builddir, output=True)
-        if step == "simulate":
-            self.run_hooks("post")
-
-    def run_hooks(self, name):
-        try:
-            for command in self.project.hooks[name]:
-                logger.info(f"Running {name} hook: {command}")
-                sh(command.split(), cwd=self.builddir, output=True)
-        except KeyError:
-            # NOTE: Continue if no hook is registered
-            pass
-
-    def is_tool_setup(self) -> None:
         if shutil.which("iverilog") is None:
             raise FlowError("Icarus is not setup correctly")
+        self.copy_memory_files()
+        env = Environment(loader=FileSystemLoader(resources_files(icarustemplates)), trim_blocks=True)
+        tops = " ".join(shlex.quote(top) for top in self.toplevels)
+        params = " ".join(
+            shlex.quote(f"-P{top}.{key}={value}") for top in self.toplevels for key, value in project.parameters.items()
+        )
+        globals_ = {
+            "timescale": self.args.timescale,
+            "wavedump": self.args.wavedump,
+            "files": files,
+            "incdirs": self.include_dirs(),
+            "defines": [f"+define+{key}={value}" for key, value in project.defines.items()],
+            "toplevels": tops,
+            "dump_toplevels": ", ".join(self.toplevels),
+            "iverilog_args": f"-g2012 {params}",
+            "vvp_args": "",
+            "plusargs": " ".join(shlex.quote(f"+{key}={value}") for key, value in project.plusargs.items()),
+            "waves": f"-{self.args.wavedump}" if self.args.wavedump else "-none",
+            "pythonpath": os.pathsep.join(dict.fromkeys(str(file.path.parent) for file in self.python_files)),
+            "cocotbtop": self.cocotb_top,
+            "cocotbdut": self.toplevels[0],
+        }
+        templates = ["Makefile.j2", "simplhdl_iverilog_dump.v.j2", "cmds.f.j2", "sources.mk.j2"]
+        if self.cocotb_top is not None:
+            templates.append("cocotb.mk.j2")
+        for name in templates:
+            generate_from_template(env.get_template(name), self.builddir, globals_)
+        execution_env = self.environment()
+        self.run_hooks("pre", execution_env)
+        if self.args.step == "generate":
+            return
+        if self.args.do:
+            command = Path(self.args.do)
+            execution_env["DO_CMD"] = f"-do {command.resolve()}" if command.exists() else f"-do '{self.args.do}'"
+        step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
+        sh(["make", step], cwd=self.builddir, output=True, env=execution_env)
+        if self.args.step == "simulate":
+            self.run_hooks("post", execution_env)
+
+    def run_hooks(self, name, env):
+        for command in self.project.hooks.get(name, ()):
+            sh(command.split(), cwd=self.builddir, output=True, env=env)
