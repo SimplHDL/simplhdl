@@ -9,10 +9,12 @@ import os
 import shutil
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 
 from jinja2 import Environment, FileSystemLoader
 
 from simplhdl import Project
+from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.plugin import FlowTools, ImplementationFlow
 from simplhdl.project.files import (
     EdifFile,
@@ -40,7 +42,7 @@ from .resources.templates import vivado as templates
 logger = logging.getLogger(__name__)
 
 
-class VivadoFlow(ImplementationFlow):
+class LegacyVivadoFlow(ImplementationFlow):
     supported_file_types = (
         VerilogFile,
         SystemVerilogFile,
@@ -170,3 +172,124 @@ class VivadoFlow(ImplementationFlow):
         if self.args.step == "project":
             return
         self.execute(self.args.step)
+
+
+class VivadoFlow(Flow):
+    """API v1 Vivado workflow, with a temporary legacy-construction bridge."""
+
+    def __new__(cls, *args, **kwargs):
+        # Legacy inspection and export still construct the old flow directly.
+        if args or kwargs:
+            return LegacyVivadoFlow(*args, **kwargs)
+        return super().__new__(cls)
+
+    @classmethod
+    def add_arguments(cls, parser):
+        LegacyVivadoFlow.parse_args(SimpleNamespace(add_parser=lambda *args, **kwargs: parser))
+
+    @classmethod
+    def parse_args(cls, subparsers):
+        # Temporary legacy inspection/MCP bridge.
+        LegacyVivadoFlow.parse_args(subparsers)
+
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
+
+    def run(self, context, config, project, info):
+        args = context.cli.args
+        builddir = info.build_dir
+        if args.archive:
+            steps = {
+                "project": "archive",
+                "project-exclude-results": "archive_exclude_results",
+                "project-include-settings": "archive_include_settings",
+            }
+            sh(
+                [
+                    "vivado",
+                    f"{project.name}.xpr",
+                    "-mode",
+                    "batch",
+                    "-notrace",
+                    "-source",
+                    "run.tcl",
+                    "-tclargs",
+                    steps[args.archive],
+                ],
+                cwd=builddir,
+                output=True,
+            )
+            return
+        projectfile = builddir / f"{project.name}.xpr"
+        if args.gui and projectfile.exists():
+            sh(["vivado", projectfile.name], cwd=builddir)
+            return
+        if shutil.which("vivado") is None:
+            raise FileNotFoundError("vivado: not found in PATH")
+        references = project.files(usage="implementation")
+        kinds = tuple(cls.__name__.lower() for cls in LegacyVivadoFlow.supported_file_types if cls is not UnknownFile)
+        references = [
+            ref
+            for ref in references
+            if ref.file_type is None or any(context.file_types.is_kind_of(ref.file_type, kind) for kind in kinds)
+        ]
+        if not project.validate_compile_plan(references).can_continue:
+            return
+        model = SimpleNamespace(
+            name=project.name,
+            part=project.part,
+            parameters=project.parameters,
+            generics=project.generics,
+            defines=project.defines,
+            defaultDesign=SimpleNamespace(
+                defaultLibrary=SimpleNamespace(name=project.default_library), toplevels=project.top_levels
+            ),
+        )
+        files = [
+            SimpleNamespace(
+                path=ref.path,
+                file_type=ref.file_type,
+                library=SimpleNamespace(name=ref.library),
+                scope=ref.properties.get("scope"),
+            )
+            for ref in references
+        ]
+
+        def is_kind(file, cls):
+            if file.file_type is None:
+                return cls is UnknownFile
+            return context.file_types.is_kind_of(file.file_type, cls.__name__.lower())
+
+        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+        template = environment.get_template("project.tcl.j2")
+        generate_from_template(
+            template,
+            builddir,
+            isinstance=is_kind,
+            files=files,
+            dict2str=dict2str,
+            VerilogIncludeFile=VerilogIncludeFile,
+            VerilogFile=VerilogFile,
+            SystemVerilogFile=SystemVerilogFile,
+            VhdlFile=VhdlFile,
+            VivadoXdcFile=VivadoXdcFile,
+            VivadoXciFile=VivadoXciFile,
+            VivadoXcixFile=VivadoXcixFile,
+            VivadoStepFile=VivadoStepFile,
+            VivadoBdTclFile=VivadoBdTclFile,
+            VivadoBdFile=VivadoBdFile,
+            EdifFile=EdifFile,
+            VivadoDcpFile=VivadoDcpFile,
+            project=model,
+            UsedIn=UsedIn,
+        )
+        generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=model)
+        sh(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], cwd=builddir, output=True)
+        if args.gui:
+            sh(["vivado", projectfile.name], cwd=builddir)
+        elif args.step != "project":
+            sh(
+                ["vivado", projectfile.name, "-mode", "batch", "-notrace", "-source", "run.tcl", "-tclargs", args.step],
+                cwd=builddir,
+                output=True,
+            )

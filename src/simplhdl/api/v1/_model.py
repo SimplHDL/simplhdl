@@ -325,6 +325,11 @@ class ProjectView(Project):
         return self._core.name
 
     @property
+    def default_library(self):
+        library = self._core.defaultDesign.defaultLibrary
+        return library.name if library is not None else None
+
+    @property
     def part(self):
         return _part_text(self._core.part)
 

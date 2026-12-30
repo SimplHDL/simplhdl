@@ -8,7 +8,8 @@ from xml.etree.ElementTree import Element, parse
 from zipfile import ZipFile
 
 from simplhdl import Fileset
-from simplhdl.plugin import FlowBase, FlowCategory, GeneratorBase
+from simplhdl.api.v1 import Generator
+from simplhdl.plugin import FlowBase, FlowCategory, FlowTools, GeneratorBase
 from simplhdl.project.attributes import Library
 from simplhdl.project.files import (
     CHeaderFile,
@@ -25,6 +26,8 @@ from simplhdl.project.files import (
     UnknownFile,
 )
 from simplhdl.utils import md5check, md5write
+
+from .staging import stage_ip, unpack_sim_archive
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +165,7 @@ class Component:
             return fileclass(path)
 
 
-class VivadoGenerator(GeneratorBase):
+class LegacyVivadoGenerator(GeneratorBase):
     supported_file_types = (VivadoXciFile, VivadoXcixFile)
 
     def accepts_file(self, file, flow=None):
@@ -238,3 +241,103 @@ class VivadoGenerator(GeneratorBase):
                         logger.warning(f"Failed to add {file.path}")
                 for fileset in filesets:
                     ipfile.parent.add_fileset(fileset)
+
+
+class VivadoGenerator(Generator, LegacyVivadoGenerator):
+    """Prepare Vivado inputs using the shared v1 model."""
+
+    def __new__(cls, *args, **kwargs):
+        # Temporary support for direct legacy construction during migration.
+        if args or kwargs:
+            return LegacyVivadoGenerator(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self):
+        pass
+
+    def inspection_accepts_file(self, file, flow):
+        if not isinstance(file, (VivadoXciFile, VivadoXcixFile)):
+            return False
+        if flow.category == FlowCategory.SIMULATION:
+            return "simulation" in file.usedin
+        return (
+            flow.category == FlowCategory.IMPLEMENTATION
+            and "implementation" in file.usedin
+            and FlowTools.VIVADO in flow.tools
+        )
+
+    def component_outputs(self, filename, seen=None):
+        seen = set() if seen is None else seen
+        filename = filename.resolve()
+        if filename in seen:
+            return []
+        seen.add(filename)
+        component = Component()
+        component.load(filename)
+        outputs = []
+        for view in component.views(".*elaboratesubcores.*"):
+            for fileset in component.filesets(view):
+                for element in fileset.findall("ipxact:file", component.namespaces):
+                    subcore = component.filepath(element).with_suffix(".xml")
+                    if subcore.exists():
+                        outputs.extend(self.component_outputs(subcore, seen))
+        for view in component.views(".*(verilog|vhdl)simulation.*"):
+            for fileset in component.filesets(view):
+                for element in fileset.findall("ipxact:file", component.namespaces):
+                    path = component.filepath(element).resolve()
+                    if not path.is_file():
+                        raise FileNotFoundError(f"{path}: file not found")
+                    kind = element.findtext("ipxact:fileType", default="unknown", namespaces=component.namespaces)
+                    if element.findtext("ipxact:isIncludeFile", namespaces=component.namespaces) == "true":
+                        kind += "Include"
+                    fileclass = FILETYPE_2014_MAP.get(kind, FILETYPE_2014_MAP.get(path.suffix))
+                    if fileclass is None:
+                        raise ValueError(f"{kind}: Unknown file type")
+                    if fileclass is VerilogFile and path.suffix == ".sv":
+                        fileclass = SystemVerilogFile
+                    library = element.findtext(
+                        "ipxact:logicalName", default=DEFAULT_LIB, namespaces=component.namespaces
+                    )
+                    outputs.append((path, None if fileclass is UnknownFile else fileclass.__name__.lower(), library))
+        return outputs
+
+    def run(self, context, config, project, flow, generator_dir):
+        if "simulation" in flow.categories:
+            refs = [
+                ref
+                for ref in project.files(usage="simulation")
+                if ref.file_type is not None
+                and any(
+                    context.file_types.is_kind_of(ref.file_type, kind) for kind in ("vivadoxcifile", "vivadoxcixfile")
+                )
+            ]
+            outputs = []
+            protected = {ref.path.resolve() for ref in (*project.files(), *project.files(view="source"))}
+            for ref in refs:
+                if ref.path.suffix.lower() == ".xcix":
+                    component = unpack_sim_archive(ref.path, generator_dir / "ips", protected)
+                else:
+                    component = ref.path.with_suffix(".xml")
+                outputs.extend((ref, *output) for output in self.component_outputs(component))
+            if outputs:
+                with project.edit():
+                    for ref, path, kind, library in outputs:
+                        project.add_generated_file(
+                            path, fileset=ref.fileset, file_type=kind, library=library, usage="simulation", inputs=[ref]
+                        )
+        if "vivado" not in flow.tools or "implementation" not in flow.categories:
+            return
+        references = [
+            ref
+            for ref in project.files(usage="implementation")
+            if ref.file_type is not None
+            and any(context.file_types.is_kind_of(ref.file_type, kind) for kind in ("vivadoxcifile", "vivadoxcixfile"))
+        ]
+        if not references:
+            return
+        project.files(view="source")
+        protected = {ref.path.resolve() for ref in (*project.files(), *project.files(view="source"))}
+        plans = stage_ip(references, generator_dir / "ips", protected)
+        with project.edit():
+            for ref, destination in plans:
+                project.relocate_file(ref, path=destination)

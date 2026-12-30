@@ -1244,6 +1244,7 @@ class Project:
         name: Project name.
         part: Target device part, if specified.
         top_levels: Design top levels.
+        default_library: Default HDL library name, if specified.
         defines: Verilog-style preprocessor defines by name.
         parameters: Verilog and SystemVerilog parameters by name.
         generics: VHDL generics by name.
@@ -1253,6 +1254,7 @@ class Project:
     name: str
     part: str | None
     top_levels: Sequence[str]
+    default_library: str | None
 
     def __init__(self) -> None:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
