@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from collections.abc import MutableMapping
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
+from threading import RLock, get_ident, local
 from types import MappingProxyType
 
 from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
@@ -23,6 +25,16 @@ def _usage(values):
     if not result:
         raise ProjectError("File usage must not be empty")
     return result
+
+
+def _stable_read(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        project = getattr(self, "_project", self)
+        with project._lock:
+            return method(self, *args, **kwargs)
+
+    return read
 
 
 class _EditSession(EditSession):
@@ -59,6 +71,7 @@ class _Settings(MutableMapping[str, object]):
             self._settings.clear()
             self._settings.update(entries)
 
+    @_stable_read
     def __getitem__(self, key):
         return self._detached(self._entries()[str.__str__(key)])
 
@@ -79,9 +92,11 @@ class _Settings(MutableMapping[str, object]):
         self._canonicalize_names(entries)
         del self._settings[name]
 
+    @_stable_read
     def __iter__(self):
         return iter(self._entries())
 
+    @_stable_read
     def __len__(self):
         return len(self._entries())
 
@@ -92,16 +107,19 @@ class _Reference(FileReference):
         self._file = file
 
     @property
+    @_stable_read
     def path(self):
         # Core File.path resolves symlinks for legacy consumers. The stored path
         # is shared by both interfaces and preserves the original declaration.
         return self._file._path.absolute()
 
     @property
+    @_stable_read
     def generated(self):
         return self._file.generated
 
     @property
+    @_stable_read
     def inputs(self):
         inputs = getattr(self._file, "_v1_inputs", None)
         return (
@@ -113,18 +131,22 @@ class _Reference(FileReference):
         )
 
     @property
+    @_stable_read
     def inputs_complete(self):
         return getattr(self._file, "_v1_inputs_complete", False)
 
     @property
+    @_stable_read
     def is_active(self):
         return self._file in self._project._core.defaultDesign._files
 
     @property
+    @_stable_read
     def fileset(self):
         return _Fileset(self._project, self._file.parent)
 
     @property
+    @_stable_read
     def file_type(self):
         if hasattr(self._file, "_v1_file_type"):
             return self._file._v1_file_type
@@ -134,20 +156,24 @@ class _Reference(FileReference):
         return None
 
     @property
+    @_stable_read
     def declared_file_type(self):
         return getattr(self._file, "_v1_declared_file_type", None)
 
     @property
+    @_stable_read
     def usage(self):
         return frozenset(str.__str__(value) for value in self._file.usedin)
 
     @property
+    @_stable_read
     def library(self):
         override = getattr(self._file, "_v1_library", None)
         library = override if override is not None else getattr(self._file, "library", self._file.parent.library)
         return library.name if isinstance(library, Library) else library
 
     @property
+    @_stable_read
     def properties(self):
         values = dict(getattr(self._file, "_v1_properties", self._project._context.file_types.defaults(self.file_type)))
         registry = self._project._context.file_types
@@ -209,6 +235,7 @@ class _Fileset(Fileset):
         return hash((id(self._project), id(self._fileset)))
 
     @property
+    @_stable_read
     def library(self):
         library = self._fileset._library
         return library.name if library is not None else None
@@ -287,12 +314,16 @@ class ProjectView(Project):
         self._core = core
         self._context = context
         self._editing = False
+        self._edit_owner = None
+        self._lock = RLock()
+        self._execution = local()
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
         self.validated_edits = 0
 
     @property
+    @_stable_read
     def name(self):
         return self._core.name
 
@@ -313,7 +344,7 @@ class ProjectView(Project):
         return _Settings(self, self._core.plusargs)
 
     def _require_edit(self):
-        if self._failed or not self._editing:
+        if self._failed or self._context.diagnostics.failed or not self._editing or self._edit_owner != get_ident():
             raise ProjectError("v1 model mutations require a healthy project edit")
 
     def _resolve_library(self, name):
@@ -350,7 +381,9 @@ class ProjectView(Project):
             raise ProjectError("File reference does not belong to this project")
         if not reference.is_active:
             self._failed = True
-            raise ProjectError("File reference is inactive")
+            error = ProjectError("File reference is inactive")
+            self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
+            raise error
         return reference._file
 
     def _sources_for_generated(self, file):
@@ -391,22 +424,63 @@ class ProjectView(Project):
             fileset._leafs = [file for file in members if local.out_degree(file) == 0]
 
     @contextmanager
-    def edit(self):
-        if self._failed or self._editing:
-            raise ProjectError("Nested or failed v1 project edits are not supported yet")
-        self._editing = True
-        try:
-            session = _EditSession()
-            yield session
-            session._result = self.validate()
-            self.validated_edits += 1
-            if not session.result.can_continue:
+    def legacy_execution(self):
+        """Temporarily serialize an unversioned hook against v1 model access."""
+        with self._lock:
+            self.check_healthy()
+            try:
+                yield
+            except BaseException:
                 self._failed = True
-        except BaseException:
-            self._failed = True
-            raise
+                raise
+
+    @contextmanager
+    def generator_execution(self, *, deferred=False):
+        state = {"edits": 0, "deferred": deferred}
+        self._execution.generator = state
+        try:
+            yield state
         finally:
-            self._editing = False
+            del self._execution.generator
+
+    @contextmanager
+    def edit(self):
+        with self._lock:
+            if self._failed or self._context.diagnostics.failed:
+                raise ProjectError("A failed project cannot be edited")
+            outermost = not self._editing
+            if outermost:
+                state = getattr(self._execution, "generator", None)
+                if state is not None:
+                    if state["edits"]:
+                        self._failed = True
+                        raise ProjectError("A Generator may use only one outermost project edit")
+                    state["edits"] += 1
+                self._editing = True
+                self._edit_owner = get_ident()
+            try:
+                session = _EditSession()
+                yield session
+                if outermost and not self._failed and not self._context.diagnostics.failed:
+                    state = getattr(self._execution, "generator", None)
+                    if state is not None and state["deferred"]:
+                        self.prepare()
+                    else:
+                        session._result = self.validate()
+                        self.validated_edits += 1
+                        if not session.result.can_continue:
+                            self._failed = True
+            except BaseException as exc:
+                self._failed = True
+                if not any(item.cause is exc for item in self._context.diagnostics.diagnostics):
+                    self._context.diagnostics.emit(
+                        "simplhdl.plugin_error", message=f"Exception escaping project edit: {exc}", cause=exc
+                    )
+                raise
+            finally:
+                if outermost:
+                    self._editing = False
+                    self._edit_owner = None
 
     def _fileset_dependency_locations(self, edges):
         design = self._core.defaultDesign
@@ -432,6 +506,17 @@ class ProjectView(Project):
                         locations.append(DiagnosticLocation(source_location=location))
         return locations
 
+    @_stable_read
+    def prepare(self):
+        try:
+            for design in self._core._designs:
+                design.validate_filesets()
+            self._core.elaborate()
+        except ProjectError as exc:
+            self._failed = True
+            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), cause=exc)
+
+    @_stable_read
     def validate(self):
         self._context.file_types._check_mapping_conflicts()
         start = len(self._context.diagnostics.diagnostics)
@@ -493,8 +578,8 @@ class ProjectView(Project):
         return ValidationResult(self._context.diagnostics.diagnostics[start:])
 
     def check_healthy(self):
+        self._context.check_diagnostics()
         if self._failed:
-            self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
 
     def add_fileset(self, name, *, library=None, source_location=None):
@@ -527,6 +612,7 @@ class ProjectView(Project):
             )
         return result, False
 
+    @_stable_read
     def files(self, *, view="active", usage=None, file_type=None, library=None, generated=None, order="compile"):
         if view not in {"active", "source"} or order not in {"compile", "hierarchy"}:
             raise NotImplementedError("This v1 file query is not implemented")
@@ -602,6 +688,7 @@ class ProjectView(Project):
         file._path = path
         File._cache[path.resolve()] = file
 
+    @_stable_read
     def validate_compile_plan(self, files):
         files = tuple(files)
         positions = {self._active_reference(reference): index for index, reference in enumerate(files)}

@@ -45,15 +45,17 @@ class Simplhdl:
             self.context.check_diagnostics()
             self.project_view.check_healthy()
         else:
-            fileset = parser.parse(spec_path, project, self.args)
-            project.defaultDesign.add_fileset(fileset)
+            with self.project_view.legacy_execution():
+                fileset = parser.parse(spec_path, project, self.args)
+                project.defaultDesign.add_fileset(fileset)
         if isinstance(parser, V1Parser):
             if not self.project_view.validated_edits:
                 self.project_view.validate()
                 self.context.check_diagnostics()
         else:
-            project.elaborate()
-            project.validate()
+            with self.project_view.legacy_execution():
+                project.elaborate()
+                project.validate()
         return project
 
     def run(self):
@@ -95,7 +97,8 @@ class Simplhdl:
                     self.run_generators(target_flow, flow.generators)
             else:
                 self.run_generators(flow)
-            flow.run()
+            with self.project_view.legacy_execution():
+                flow.run()
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
@@ -112,26 +115,30 @@ class Simplhdl:
                 )
                 self.run_v1_generator(generator, info)
                 continue
-            if generator.supported_file_types is not None and not generator.get_files(flow):
-                continue
-            generator.run(flow)
-            try:
-                flow.project.elaborate()
-                flow.project.validate()
-            except ProjectError as exc:
-                raise GeneratorError(exc) from exc
+            with self.project_view.legacy_execution():
+                if generator.supported_file_types is not None and not generator.get_files(flow):
+                    continue
+                generator.run(flow)
+                try:
+                    flow.project.elaborate()
+                    flow.project.validate()
+                except ProjectError as exc:
+                    raise GeneratorError(exc) from exc
+        if getattr(self.args, "defer_model_validation", False):
+            self.project_view.validate()
+            self.context.check_diagnostics()
         flow.project.elaborate()
 
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
-        previous_edits = self.project_view.validated_edits
+        deferred = getattr(self.args, "defer_model_validation", False)
         config = plugin_config(self.context, "generator", generator.name)
-        with plugin_errors(self.context):
+        with plugin_errors(self.context), self.project_view.generator_execution(deferred=deferred) as execution:
             generator.run(self.context, config, self.project_view, info, generator_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
-        if previous_edits == self.project_view.validated_edits:
+        if not execution["edits"] and not deferred:
             self.project_view.validate()
             self.context.check_diagnostics()
 
@@ -171,10 +178,14 @@ class Simplhdl:
                     tools=tools,
                     usedin=None,
                 )
-                if generator.supported_file_types is None or generator.get_files(legacy_flow):
-                    generator.run(legacy_flow)
-                project.elaborate()
-                project.validate()
+                with self.project_view.legacy_execution():
+                    if generator.supported_file_types is None or generator.get_files(legacy_flow):
+                        generator.run(legacy_flow)
+                    project.elaborate()
+                    project.validate()
+        if getattr(self.args, "defer_model_validation", False):
+            self.project_view.validate()
+            self.context.check_diagnostics()
         config = plugin_config(self.context, "flow", self.args.flow)
         with plugin_errors(self.context):
             flow.run(self.context, config, self.project_view, info)

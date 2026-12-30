@@ -1200,7 +1200,8 @@ class Project:
     the parser rather than requiring it to discover the specification again. A parser populates the core-created
     project directly and returns no root fileset. The core prepares and validates the model after parsing. By default,
     validation at edit exit counts as that generator's validation; a generator without an edit block is validated at
-    completion. A faster mode defers generator validation until all generators finish. Generators at the same priority
+    completion. The provisional CLI option --defer-model-validation defers full generator validation until all
+    generators finish, while still preparing after edits. Generators at the same priority
     may run in parallel. The core serializes plugin mutations of the shared model, prevents other plugins' reads from
     observing half-finished edits, and validates against one stable model state. The core provides a reusable check for
     a flow's final compile plan and returns structured diagnostics. Flows remain responsible for tool-specific checks.
