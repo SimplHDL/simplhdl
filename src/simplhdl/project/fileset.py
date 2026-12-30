@@ -229,15 +229,21 @@ class Fileset:
                 files.extend(parent.get_parents_root_files())
         return files
 
-    def connect_files_to_parents(self, fileset: Fileset | None = None) -> None:
+    def connect_files_to_parents(self, fileset: Fileset | None = None, dependency_path=()) -> None:
         if fileset is None:
             fileset = self
         for parent in self.parents:
-            if not parent.files():
-                parent.connect_files_to_parents(fileset)
+            path = ((parent, self), *dependency_path)
+            if not parent._leafs:
+                parent.connect_files_to_parents(fileset, path)
             for leaf in parent._leafs:
                 for root in fileset._roots:
                     self._files.add_edge(leaf, root)
+                    # Several hierarchy paths can imply the same file edge.
+                    # Retain their constituent declarations without storing all paths.
+                    dependencies = self._files[leaf][root].setdefault("fileset_dependencies", {})
+                    for upstream, downstream in path:
+                        dependencies.setdefault((id(upstream), id(downstream)), (upstream, downstream))
 
     def __str__(self) -> str:
         return str(self._name)

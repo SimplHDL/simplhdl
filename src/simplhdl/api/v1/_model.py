@@ -106,7 +106,9 @@ class _Reference(FileReference):
 
     @property
     def path(self):
-        return self._file.path
+        # Core File.path resolves symlinks for legacy consumers. The stored path
+        # is shared by both interfaces and preserves the original declaration.
+        return self._file._path.absolute()
 
     @property
     def generated(self):
@@ -238,14 +240,41 @@ class ProjectView(Project):
         finally:
             self._editing = False
 
+    def _fileset_dependency_locations(self, edges):
+        design = self._core.defaultDesign
+        locations = []
+        seen_filesets = set()
+        seen_dependencies = set()
+        for first, second in edges:
+            dependencies = design._files[first][second].get("fileset_dependencies", {})
+            for parent, child in dependencies.values():
+                for fileset in (parent, child):
+                    if id(fileset) not in seen_filesets:
+                        seen_filesets.add(id(fileset))
+                        locations.append(
+                            DiagnosticLocation(
+                                model_object=_Fileset(self, fileset),
+                                source_location=getattr(fileset, "_source_location", None),
+                            )
+                        )
+                key = (id(parent), id(child))
+                if key not in seen_dependencies:
+                    seen_dependencies.add(key)
+                    for location in design._filesets[parent][child].get("source_locations", ()):
+                        locations.append(DiagnosticLocation(source_location=location))
+        return locations
+
     def validate(self):
         start = len(self._context.diagnostics.diagnostics)
         for message, locations in self._pending_diagnostics:
             self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
         self._pending_diagnostics.clear()
         try:
-            # Detect cycles before preparation performs a topological traversal.
-            self._core.validate()
+            # Hierarchies must be acyclic before preparation can traverse them.
+            # File cycles can be diagnosed after preparation has recorded all
+            # Fileset declarations contributing to their ordering edges.
+            for design in self._core._designs:
+                design.validate_filesets()
             self._core.elaborate()
             self._core.validate()
             for dependent, predecessor in self._core.defaultDesign._files.edges:
@@ -261,7 +290,8 @@ class ProjectView(Project):
                                 source_location=getattr(file, "_source_location", None),
                             )
                             for file in (dependent, predecessor)
-                        ],
+                        ]
+                        + self._fileset_dependency_locations(((dependent, predecessor),)),
                     )
         except ProjectError as exc:
             locations = []
@@ -287,6 +317,9 @@ class ProjectView(Project):
                     for first, second in zip(cycle, cycle[1:]):
                         for location in graph[first][second].get("source_locations", ()):
                             locations.append(DiagnosticLocation(source_location=location))
+                elif exc.objects and isinstance(exc.objects[0], File):
+                    cycle = (*exc.objects, exc.objects[0])
+                    locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
             self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
         return ValidationResult(self._context.diagnostics.diagnostics[start:])
 
