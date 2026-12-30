@@ -55,7 +55,7 @@ First definition wins if the same key is declared in multiple `.yml` files acros
 | `parameters` | `dict[str, str]` | Top-level Verilog/SystemVerilog parameters.                                                                                                                                           |
 | `generics`   | `dict[str, str]` | Top-level VHDL generics.                                                                                                                                                              |
 | `plusargs`   | `dict[str, str]` | Runtime simulator plusargs (`+NAME="VALUE"`). Any plusarg starting with `UVM_` (such as `UVM_TESTNAME`) automatically enables UVM mode in simulation flows.                           |
-| `targets`    | `dict[str, str]` | Named flow commands runnable via `simpl run -t <name>`. Each target runs from the directory of the `.yml` file that defined it. The first target becomes the default for `simpl run`. |
+| `targets`    | `dict[str, str]` | Named flow commands runnable via `simpl run -t <name>`. Each target runs from the directory of the `.yml` file that defined it. Default-target selection remains provisional. |
 
 ## Automatic File Classification
 

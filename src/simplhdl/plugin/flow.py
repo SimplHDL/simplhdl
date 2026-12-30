@@ -88,7 +88,7 @@ class FlowError(Exception):
     pass
 
 
-def inspection_files(project, flow=None, generators=(), fileset=None, include_generator_inputs=False):
+def inspection_files(project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None):
     """Select an inspection view using the same selectors as flow and generator plugins."""
     target = fileset if fileset is not None else project.defaultDesign
     if target is None:
@@ -105,22 +105,39 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
     if include_generator_inputs:
         for generator in generators:
             if isinstance(generator, V1Generator):
-                # Optional migration hints for legacy inspection only; execution is never skipped by these hints.
-                accepts = getattr(generator, "accepts_inspection_input", None)
-                types = getattr(generator, "supported_file_types", None)
-                if accepts is not None:
-                    selected.update(file for file in ordered if accepts(file, flow))
-                elif types is None:
+                # Optional inspection hint only; it never controls whether a generator runs.
+                try:
+                    accepts = getattr(generator, "accepts_inspection_input", None)
+                    input_type = getattr(generator, "inspection_input_type", None)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Generator inspection is incomplete; ignoring hint: %s", exc)
+                    selected.update(ordered)
+                    continue
+                if not callable(accepts) or (input_type is not None and file_types is None):
+                    logging.getLogger(__name__).warning("Generator inspection is incomplete; showing all files")
                     selected.update(ordered)
                 else:
-                    usage = flow.usedin
-                    if usage is None and flow.category == FlowCategory.SIMULATION:
-                        usage = UsedIn.SIMULATION
-                    elif usage is None and flow.category == FlowCategory.IMPLEMENTATION:
-                        usage = UsedIn.IMPLEMENTATION
-                    selected.update(
-                        file for file in ordered if isinstance(file, types) and (usage is None or usage in file.usedin)
-                    )
+                    try:
+                        if input_type is not None:
+                            file_types.get(input_type)
+                        matches = []
+                        for file in ordered:
+                            name = getattr(file, "_v1_file_type", type(file).__name__.lower())
+                            if input_type is not None and name is not None:
+                                file_types.get(name)
+                            if input_type is not None and (name is None or not file_types.is_kind_of(name, input_type)):
+                                matches.append((file, False))
+                            else:
+                                matches.append((file, accepts(file, flow)))
+                        if any(not isinstance(accepted, bool) for _, accepted in matches):
+                            raise ValueError("Inspection hint must return a boolean")
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning(
+                            "Generator inspection is incomplete; ignoring hint: %s", exc
+                        )
+                        selected.update(ordered)
+                    else:
+                        selected.update(file for file, accepted in matches if accepted)
             elif generator.supported_file_types is not None:
                 selected.update(generator.get_files(flow, fileset))
     return [file for file in ordered if file in selected]

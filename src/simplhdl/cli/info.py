@@ -55,6 +55,7 @@ class Info(FlowBase):
             generators=getattr(self, "generators", []),
             fileset=fileset,
             include_generator_inputs=not getattr(self.args, "generate", False),
+            file_types=getattr(self, "inspection_file_types", None),
         )
 
     def run(self) -> None:
