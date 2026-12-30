@@ -159,10 +159,20 @@ class File:
 
     @parent.setter
     def parent(self, parent: Fileset) -> None:
-        with self._settings_coordinator.write():
-            if parent is not None:
-                self._attach_model(parent.project._settings_coordinator)
-            self._parent = parent
+        if parent is not None:
+            self._check_model_compatibility(parent.project._settings_coordinator)
+        guard = parent.project._settings_coordinator.write() if parent is not None else nullcontext()
+        with guard:
+            with self._settings_coordinator.write():
+                if parent is not None:
+                    self._attach_model(parent.project._settings_coordinator)
+                self._parent = parent
+
+    def _check_model_compatibility(self, coordinator):
+        current = self._settings_coordinator._target
+        if current is not self._settings_coordinator and current is not coordinator._target:
+            with self._settings_coordinator.write():
+                raise _UnsafeLegacyValue("File reference belongs to another Project Model")
 
     def _attach_model(self, coordinator):
         seen = set()
@@ -221,13 +231,18 @@ class File:
 
     @parent_file.setter
     def parent_file(self, file: File | None) -> None:
-        with self._settings_coordinator.write():
-            if file is not None:
-                if self._settings_coordinator._target is not self._settings_coordinator:
-                    file._attach_model(self._settings_coordinator)
-                elif file._settings_coordinator._target is not file._settings_coordinator:
-                    self._attach_model(file._settings_coordinator)
-            self._parent_file = file
+        coordinator = self._settings_coordinator
+        if file is not None and file._settings_coordinator._target is not file._settings_coordinator:
+            self._check_model_compatibility(file._settings_coordinator)
+            coordinator = file._settings_coordinator
+        with coordinator.write():
+            with self._settings_coordinator.write():
+                if file is not None:
+                    if self._settings_coordinator._target is not self._settings_coordinator:
+                        file._attach_model(self._settings_coordinator)
+                    elif file._settings_coordinator._target is not file._settings_coordinator:
+                        self._attach_model(file._settings_coordinator)
+                self._parent_file = file
 
     def __str__(self) -> str:
         with self._settings_coordinator.read():
@@ -376,6 +391,8 @@ class HdlFile(File):
                 Defaults to `True`.
             library: The HDL library this file belongs to. Defaults to `None`.
         """
+        if hasattr(self, "_initialized"):
+            return
         super().__init__(file, **attributes)
         self._library: Library = attributes.get("library", None)
 
@@ -434,6 +451,8 @@ class ConstraintFile(ImplementationFile):
     _default_scope: str | None = None
 
     def __init__(self, file: Path, **attributes) -> None:
+        if hasattr(self, "_initialized"):
+            return
         super().__init__(file, **attributes)
         self._scope = GuardedCell(self._settings_coordinator, attributes.get("scope", self._default_scope))
 

@@ -1312,6 +1312,49 @@ def test_legacy_file_public_mutations_are_rejected_after_failure(tmp_path, monke
     assert len(observed) == 1 and observed[0][0] == observed[0][1]
 
 
+@pytest.mark.parametrize("filename", ["source.sdc", "source.sv"])
+def test_reconstructing_cached_legacy_file_does_not_change_failed_model(tmp_path, monkeypatch, filename):
+    state = {}
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            state["project"] = project
+            with project.edit():
+                project.add_fileset("inputs").add_file(tmp_path / filename)
+
+    class LegacyGenerator(GeneratorBase):
+        def run(self, flow):
+            file = self.project.defaultDesign.files()[0]
+            before = file.scope if filename.endswith(".sdc") else file.library.name
+            intrusion = Library("intrusion")
+            try:
+                with state["project"].edit():
+                    raise ValueError("abandon run")
+            except ValueError:
+                try:
+                    reconstructed = type(file)(tmp_path / filename, scope="intrusion", library=intrusion)
+                    assert reconstructed is file
+                except ProjectError:
+                    pass
+                after = file.scope if filename.endswith(".sdc") else file.library.name
+                observed.append((before, after))
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pytest.fail("a failed edit must stop the flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "legacy": LegacyGenerator, "test": TestFlow})
+    assert main() == 1
+    assert observed == ([(None, None)] if filename.endswith(".sdc") else [("work", "work")])
+
+
 def test_legacy_file_usage_can_be_copied_between_references(tmp_path, monkeypatch):
     observed = []
 
@@ -1421,6 +1464,57 @@ def test_legacy_file_provenance_alias_cannot_change_during_edit(tmp_path, monkey
         state["pool"] = pool
         assert main() == 1
     assert state["rejected"] and observed == [False]
+
+
+@pytest.mark.parametrize("attachment", ["fileset", "provenance"])
+def test_detached_file_cannot_attach_during_edit(tmp_path, monkeypatch, attachment):
+    state = {}
+    attempted = Event()
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            state["project"] = project
+            with project.edit():
+                project.add_fileset("inputs").add_file(tmp_path / "source.txt")
+
+    class LegacyGenerator(GeneratorBase):
+        def run(self, flow):
+            source = self.project.defaultDesign.files()[0]
+            parent = source.parent
+            detached = UnknownFile(tmp_path / "detached.txt")
+
+            def worker():
+                try:
+                    if attachment == "fileset":
+                        detached.parent = parent
+                    else:
+                        detached.parent_file = source
+                except ProjectError:
+                    state["rejected"] = True
+                finally:
+                    attempted.set()
+
+            with state["project"].edit():
+                result = state["pool"].submit(worker)
+                assert attempted.wait(5)
+                state["parent"] = detached.parent if attachment == "fileset" else detached.parent_file
+            result.result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pytest.fail("a conflicting legacy write must stop the flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "legacy": LegacyGenerator, "test": TestFlow})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        state["pool"] = pool
+        assert main() == 1
+    assert state["rejected"] and state["parent"] is None
 
 
 def test_legacy_custom_file_attributes_can_be_deleted(tmp_path):
