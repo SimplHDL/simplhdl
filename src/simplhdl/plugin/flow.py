@@ -132,7 +132,9 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
                         if any(not isinstance(accepted, bool) for _, accepted in matches):
                             raise ValueError("Inspection hint must return a boolean")
                     except Exception as exc:
-                        logging.getLogger(__name__).warning("Generator inspection is incomplete; ignoring hint: %s", exc)
+                        logging.getLogger(__name__).warning(
+                            "Generator inspection is incomplete; ignoring hint: %s", exc
+                        )
                         selected.update(ordered)
                     else:
                         selected.update(file for file, accepted in matches if accepted)
