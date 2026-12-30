@@ -106,13 +106,15 @@ class Simplhdl:
                             "Flow '%s' has not declared file selection; the inspection may be incomplete", target
                         )
                 flow.view_flow = target_flow if target else None
-                flow.generators = list(
-                    GeneratorFactory.get_generators(
-                        target_flow.args, project, target_flow.builddir, context=self.context
-                    )
+                generators = GeneratorFactory.get_generators(
+                    target_flow.args, project, target_flow.builddir, context=self.context
                 )
                 if getattr(self.args, "generate", False):
-                    self.run_generators(target_flow, flow.generators)
+                    with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+                        flow.generators = list(generators)
+                        self._run_generators(target_flow, flow.generators)
+                else:
+                    flow.generators = list(generators)
             else:
                 self.run_generators(flow)
             with self.project_view.legacy_execution():
@@ -145,6 +147,10 @@ class Simplhdl:
             self.run_prepared_flow(project, builddir)
 
     def run_generators(self, flow, generators=None):
+        with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+            self._run_generators(flow, generators)
+
+    def _run_generators(self, flow, generators=None):
         if generators is None:
             generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
         for generator in generators:
@@ -165,17 +171,15 @@ class Simplhdl:
                     flow.project.validate()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
-        if getattr(self.args, "defer_model_validation", False):
-            self.project_view.validate()
-            self.context.check_diagnostics()
-        flow.project.elaborate()
+        with self.project_view.legacy_execution():
+            flow.project.elaborate()
 
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
         deferred = getattr(self.args, "defer_model_validation", False)
         config = plugin_config(self.context, "generator", generator.name)
-        with plugin_errors(self.context), self.project_view.generator_execution(deferred=deferred) as execution:
+        with plugin_errors(self.context), self.project_view.generator_execution() as execution:
             generator.run(self.context, config, self.project_view, info, generator_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
@@ -194,6 +198,15 @@ class Simplhdl:
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
+        with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+            self._run_v1_generators(project, info, builddir)
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            flow.run(self.context, config, self.project_view, info)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+
+    def _run_v1_generators(self, project, info, builddir):
         for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
@@ -224,11 +237,3 @@ class Simplhdl:
                         generator.run(legacy_flow)
                     project.elaborate()
                     project.validate()
-        if getattr(self.args, "defer_model_validation", False):
-            self.project_view.validate()
-            self.context.check_diagnostics()
-        config = plugin_config(self.context, "flow", self.args.flow)
-        with plugin_errors(self.context):
-            flow.run(self.context, config, self.project_view, info)
-        self.context.check_diagnostics()
-        self.project_view.check_healthy()

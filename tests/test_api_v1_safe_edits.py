@@ -8,6 +8,7 @@ import pytest
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import Flow, FlowInfo, Generator, Parser
+from simplhdl.plugin.flow import FlowBase
 from simplhdl.plugin.generator import GeneratorBase
 from simplhdl.project.project import ProjectError
 
@@ -322,7 +323,9 @@ def test_deferred_generator_validation_still_checks_before_flow(tmp_path, monkey
             pytest.fail("deferred errors must stop the flow")
 
     install_plugins(
-        monkeypatch, tmp_path, {"parser": TestParser, "first": InvalidGenerator, "later": LaterGenerator, "test": TestFlow}
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "first": InvalidGenerator, "later": LaterGenerator, "test": TestFlow},
     )
     monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
     assert main() == 1
@@ -590,6 +593,230 @@ def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypat
     monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
     assert main() is None
     assert results == [None, None]
+
+
+def test_deferred_mode_covers_edits_between_generator_hooks(tmp_path, monkeypatch):
+    allow_worker = Event()
+    captured = {}
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            def worker():
+                assert allow_worker.wait(5)
+                with project.edit() as edit:
+                    project.defines["between"] = True
+                return edit.result
+
+            captured["worker"] = captured["pool"].submit(worker)
+
+    class FirstGenerator(Generator):
+        priority = 100
+
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit() as edit:
+                project.defines["first"] = True
+            results.append(edit.result)
+
+    class SecondGenerator(Generator):
+        priority = 50
+
+        def __init__(self):
+            allow_worker.set()
+            results.append(captured["worker"].result(timeout=5))
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert project.defines["between"] is True
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert project.defines["first"] is True
+            assert project.defines["between"] is True
+
+    install_plugins(
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "first": FirstGenerator, "second": SecondGenerator, "test": TestFlow},
+    )
+    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        captured["pool"] = pool
+        try:
+            assert main() is None
+        finally:
+            allow_worker.set()
+    assert results == [None, None]
+
+
+def test_deferred_generation_includes_inspection_generator_construction(tmp_path, monkeypatch):
+    allow_worker = Event()
+    captured = {}
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            def worker():
+                assert allow_worker.wait(5)
+                with project.edit() as edit:
+                    project.defines["constructed"] = True
+                return edit.result
+
+            captured["worker"] = captured["pool"].submit(worker)
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            allow_worker.set()
+            results.append(captured["worker"].result(timeout=5))
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert project.defines["constructed"] is True
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            pytest.fail("inspection must not run the inspected flow")
+
+    spec = install_plugins(
+        monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "--defer-model-validation",
+            "info",
+            "--flow",
+            "legacy",
+            "--files",
+            "--generate",
+        ],
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        captured["pool"] = pool
+        try:
+            assert main() is None
+        finally:
+            allow_worker.set()
+    assert results == [None]
+
+
+def test_deferred_final_validation_waits_for_an_admitted_edit(tmp_path, monkeypatch):
+    opened, returning, release = Event(), Event(), Event()
+    captured = {}
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.get_or_create_fileset(source_id="shared", name="inputs", library="work")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            def worker():
+                with project.edit() as edit:
+                    opened.set()
+                    assert release.wait(5)
+                    project.get_or_create_fileset(source_id="shared", name="inputs", library="other")
+                results.append(edit.result)
+
+            captured["worker"] = captured["pool"].submit(worker)
+            assert opened.wait(5)
+            returning.set()
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pytest.fail("the deferred validation error must stop the flow")
+
+    def release_worker():
+        assert returning.wait(5)
+        release.set()
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        captured["pool"] = pool
+        controller = pool.submit(release_worker)
+        try:
+            assert main() == 1
+        finally:
+            returning.set()
+            release.set()
+        captured["worker"].result(timeout=5)
+        controller.result(timeout=5)
+    assert results == [None]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_edits_prepare_dependencies_before_the_next_generator(tmp_path, monkeypatch, deferred):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class FirstGenerator(Generator):
+        priority = 100
+
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit() as edit:
+                parent = project.add_fileset("parent")
+                parent.add_file(tmp_path / "parent.sv")
+                dependency = project.add_fileset("dependency")
+                dependency.add_file(tmp_path / "dependency.sv")
+                parent.depends_on(dependency)
+            results.append(edit.result)
+
+    class SecondGenerator(Generator):
+        priority = 50
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert [reference.path.name for reference in project.files()] == ["dependency.sv", "parent.sv"]
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert [reference.path.name for reference in project.files()] == ["dependency.sv", "parent.sv"]
+
+    install_plugins(
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "first": FirstGenerator, "second": SecondGenerator, "test": TestFlow},
+    )
+    if deferred:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    assert main() is None
+    if deferred:
+        assert results == [None]
+    else:
+        assert results[0].can_continue and not results[0].diagnostics
 
 
 @pytest.mark.parametrize(

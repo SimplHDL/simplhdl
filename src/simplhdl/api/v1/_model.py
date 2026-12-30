@@ -652,18 +652,33 @@ class ProjectView(Project):
                 raise
 
     @contextmanager
-    def generator_execution(self, *, deferred=False):
-        state = {"edits": 0}
-        self._execution.generator = state
+    def generation(self, *, deferred=False):
+        """Apply the run's validation mode throughout Generator dispatch."""
         if deferred:
             with self._lock:
                 self._deferred_generators += 1
+        completed = False
         try:
-            yield state
+            yield
+            completed = True
         finally:
             if deferred:
                 with self._lock:
-                    self._deferred_generators -= 1
+                    try:
+                        if completed:
+                            self.check_healthy()
+                            self.validate()
+                            self.check_healthy()
+                    finally:
+                        self._deferred_generators -= 1
+
+    @contextmanager
+    def generator_execution(self):
+        state = {"edits": 0}
+        self._execution.generator = state
+        try:
+            yield state
+        finally:
             del self._execution.generator
 
     @contextmanager
