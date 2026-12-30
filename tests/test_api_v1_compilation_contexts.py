@@ -194,16 +194,18 @@ def test_ordered_union_contains_the_individually_selected_live_references(tmp_pa
             union = project.files(usage=["simulation", "implementation"])
             selected = next(ref for ref in simulation if ref.library == "work" and ref.properties["flags"] == [])
             before = [set(ref.fileset.name for ref in items) for items in (simulation, implementation, union)]
+            membership = (set(simulation) | set(implementation) == set(union), len(union) == len(set(union)))
             with project.edit():
                 project.update_file(selected, properties={"description": "changed live reference"})
-            observed.append((before, [ref.fileset.name for ref in union if ref.properties["description"]]))
+            observed.append((before, membership, [ref.fileset.name for ref in union if ref.properties["description"]]))
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
     assert main() is None
-    selections, changed = observed[0]
+    selections, membership, changed = observed[0]
     simulation, implementation, union = selections
     expected_changed = [next(name for name in simulation if name in {"sim", "both"})]
     assert (union, changed) == (simulation | implementation, expected_changed)
+    assert membership == (True, True)
 
 
 def test_ordered_union_retains_distinct_selected_references_with_shared_declarations(tmp_path, monkeypatch):

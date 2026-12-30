@@ -727,6 +727,9 @@ class FileReference:
     use explicit model operations inside project.edit(). Instances are provided by the project model; direct
     construction is not implemented.
 
+    Provisionally, active-view wrappers for the same model reference compare equal and have the same hash across
+    queries; distinct declarations remain distinct. Source-view snapshots are separate from active-view references.
+
     Attributes:
         path: Absolute path for this reference in its selected view, used for diagnostics and tool invocation.
         fileset: Fileset containing this reference.

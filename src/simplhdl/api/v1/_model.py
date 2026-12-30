@@ -94,6 +94,12 @@ class _Reference(FileReference):
         self._project = project
         self._file = file
 
+    def __eq__(self, other):
+        return isinstance(other, _Reference) and self._project is other._project and self._file is other._file
+
+    def __hash__(self):
+        return hash((id(self._project), id(self._file)))
+
     @property
     def path(self):
         # Core File.path resolves symlinks for legacy consumers. The stored path
