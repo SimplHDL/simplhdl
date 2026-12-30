@@ -738,33 +738,31 @@ def test_export_archive_does_not_replace_external_vendor_output(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "quartus").write_text("#!/bin/sh\nexit 0\n")
-    (bindir / "quartus_sh").write_text(f'#!/bin/sh\nprintf "vendor report" > "{output}"\n')
+    (bindir / "quartus_sh").write_text(
+        f'#!/bin/sh\nif [ "$2" = project.tcl ]; then printf "vendor report" > "{output}"; fi\n'
+    )
     for tool in bindir.iterdir():
         tool.chmod(0o755)
     env = os.environ.copy()
     env["PATH"] = str(bindir)
     env.pop("SIMPLHDL_CONFIG", None)
     env.pop("SIMPLHDL_GENERATORS", None)
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "simplhdl",
-            "--projectspec",
-            str(spec),
-            "-o",
-            str(tmp_path / "build"),
-            "quartus-export",
-            "--output",
-            str(output),
-        ],
-        cwd=tmp_path,
-        env=env,
-        text=True,
-        capture_output=True,
-    )
-    assert result.returncode != 0
-    assert output.read_text() == "vendor report"
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(tmp_path / "build"),
+        "quartus-export",
+        "--output",
+        str(output),
+    ]
+    for _ in range(2):
+        result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+        assert result.returncode != 0
+        assert output.read_text() == "vendor report"
 
 
 def test_export_uses_generator_updated_project_name_for_default_archive(tmp_path, monkeypatch):
@@ -801,3 +799,153 @@ def test_export_uses_generator_updated_project_name_for_default_archive(tmp_path
     assert (build / "before.zip").read_text() == "unrelated existing file"
     with ZipFile(build / "after.zip") as archive:
         assert archive.read("after/src/top.sv") == b"module top; endmodule\n"
+
+
+@pytest.mark.parametrize("preexisting", [True, False])
+@pytest.mark.parametrize("linked_root", [False, True])
+@pytest.mark.parametrize("with_ip", [False, True])
+def test_export_explicit_archive_in_generator_directory_is_repeatable(tmp_path, preexisting, linked_root, with_ip):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    if with_ip:
+        (tmp_path / "core.ip").write_text("original IP")
+        (tmp_path / "core").mkdir()
+        (tmp_path / "core/input.hex").write_text("related input")
+    files = "[top.sv, core.ip]" if with_ip else "[top.sv]"
+    spec.write_text(f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: {files}\n")
+    output_root = tmp_path / "build"
+    if linked_root:
+        (tmp_path / "actual-build").mkdir()
+        output_root.symlink_to(tmp_path / "actual-build", target_is_directory=True)
+    generator_dir = output_root / "quartus-export/quartus_generator"
+    generator_dir.mkdir(parents=True)
+    archive_path = generator_dir / "previous.zip"
+    sibling = generator_dir / "unrelated.txt"
+    sibling.write_text("keep this")
+    if preexisting:
+        archive_path.write_text("previous unrelated data")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        if with_ip and name == "quartus_sh":
+            generated = generator_dir / "ips/core/vendor.generated"
+            tool.write_text(f'#!/bin/sh\nprintf "vendor output" > "{generated}"\n')
+        else:
+            tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(output_root),
+        "quartus-export",
+        "--output",
+        str(archive_path),
+    ]
+    for _ in range(2):
+        result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        with ZipFile(archive_path) as archive:
+            assert archive.read("previous/src/top.sv") == b"module top; endmodule\n"
+        assert sibling.read_text() == "keep this"
+        if with_ip:
+            assert (tmp_path / "core.ip").read_text() == "original IP"
+            assert (tmp_path / "core/input.hex").read_text() == "related input"
+            assert (generator_dir / "ips/core/vendor.generated").read_text() == "vendor output"
+    if linked_root:
+        assert output_root.is_symlink()
+
+
+@pytest.mark.parametrize("collision", ["vendor-project", "staged-input"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_export_preserves_recorded_quartus_outputs_and_aliases(tmp_path, collision, alias, linked_root):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "core.ip").write_text("original IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("related input")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, core.ip]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "quartus").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "quartus_sh").write_text(
+        '#!/bin/sh\nif [ "$2" = project.tcl ]; then printf "quartus project" > demo.qsf; fi\n'
+    )
+    for tool in bindir.iterdir():
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    output_root = tmp_path / "build"
+    if linked_root:
+        (tmp_path / "actual-build").mkdir()
+        output_root.symlink_to(tmp_path / "actual-build", target_is_directory=True)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(output_root), "quartus-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    build = output_root / "quartus-export"
+    original = build / ("demo.qsf" if collision == "vendor-project" else "quartus_generator/ips/core/input.hex")
+    expected = "quartus project" if collision == "vendor-project" else "related input"
+    assert original.read_text() == expected
+    target = original if alias == "direct" else tmp_path / "archive-alias"
+    if alias == "symlink":
+        target.symlink_to(original)
+    elif alias == "hardlink":
+        os.link(original, target)
+    second = subprocess.run([*command, "--output", str(target)], cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert second.returncode != 0
+    assert target.read_text() == original.read_text() == expected
+    assert (tmp_path / "core/input.hex").read_text() == "related input"
+    if linked_root:
+        assert output_root.is_symlink()
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_export_retry_keeps_generator_output_protected_after_rejection(tmp_path, monkeypatch, external):
+    from simplhdl.project.files import File
+    from simplhdl.project.fileset import Fileset
+
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    output = tmp_path / ("external-report.txt" if external else "build/quartus-export/side_generator/report.txt")
+
+    class SideGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            if not output.exists():
+                output.write_text("generated report")
+
+    classes = {"parser": SimplHdlParser, "side_generator": SideGenerator, "quartus-export": QuartusExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export", "--output", str(output)],
+    )
+    for _ in range(2):
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        File._cache.clear()
+        Fileset._cache.clear()
+        assert main() == 1
+        assert output.read_text() == "generated report"

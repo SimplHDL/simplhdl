@@ -13,7 +13,6 @@ from simplhdl import Project
 from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.plugin import FlowTools, ImplementationFlow
 from simplhdl.plugin import FlowError
-from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.project.files import (
     ConstraintFile,
     File,
@@ -282,14 +281,6 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             return {path.resolve() for path in owned_input_and_tool_paths(ip_files, declared_sources)}
 
         protected.update(staging_paths())
-        # A Generator owns its dedicated output directory even for side products
-        # that are intentionally not registered in the Project Model.
-        generator_dirs = [(builddir / name).resolve() for name, _, _ in GeneratorFactory.get_ordered_generators()]
-
-        def is_generator_output(path):
-            resolved = path.resolve()
-            return path.exists() and any(resolved.is_relative_to(directory) for directory in generator_dirs)
-
         marker = builddir / ".simplhdl-quartus-export.json"
         if marker.is_symlink() or marker.resolve() in protected:
             raise FlowError(f"Unsafe export ownership record: {marker}")
@@ -310,6 +301,14 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
                         for name in names
                     ):
                         raise ValueError("invalid recorded outputs")
+                identities = record.get("observed_output_ids", [])
+                if not isinstance(identities, list) or any(
+                    not isinstance(identity, list)
+                    or len(identity) != 2
+                    or any(type(value) is not int for value in identity)
+                    for identity in identities
+                ):
+                    raise ValueError("invalid output identities")
             except (OSError, ValueError, AttributeError) as exc:
                 raise FlowError(f"Unknown ownership of {marker}") from exc
         else:
@@ -334,10 +333,39 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         def save():
             marker.write_text(json.dumps(record))
 
+        output = args.archivefile if args.archivefile else builddir / f"{project.name}.zip"
+        if output.resolve() == marker.resolve():
+            raise FlowError(f"Export archive collides with another output: {output}")
+        before_generators = (
+            self._archive_before_generators
+            if args.archivefile
+            else self._before_generators.get(str(output.relative_to(builddir)))
+        )
+
+        def remember_selected_output(before):
+            if _destination_state(output) == before or output.is_symlink() or not output.is_file():
+                return False
+            stat = output.stat()
+            identity = [stat.st_dev, stat.st_ino]
+            identities = record.setdefault("observed_output_ids", [])
+            if identity not in identities:
+                identities.append(identity)
+                return True
+            return False
+
+        def is_observed_output():
+            if output.is_symlink() or not output.is_file():
+                return False
+            stat = output.stat()
+            return [stat.st_dev, stat.st_ino] in record.get("observed_output_ids", [])
+
         current = _snapshot_flow_files(builddir)
         changed = {name for name, state in current.items() if self._before_generators.get(name) != state}
         changed -= {"simplhdl.log", ".simplhdl-quartus-export-log.json"}
         record["generator_outputs"] = sorted(set(record.get("generator_outputs", ())) | changed)
+        selected_changed = remember_selected_output(before_generators)
+        if changed or selected_changed:
+            save()
 
         def produced_paths():
             names = (*record.get("vendor_outputs", ()), *record.get("generator_outputs", ()))
@@ -379,20 +407,14 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         for destination, source in destinations.items():
             check_destination(destination)
         outputs = [builddir / "project.tcl", builddir / "run.tcl", builddir / "quartus.log"]
-        output = args.archivefile if args.archivefile else builddir / f"{project.name}.zip"
-        before_generators = (
-            self._archive_before_generators
-            if args.archivefile
-            else self._before_generators.get(str(output.relative_to(builddir)))
-        )
         if not output.parent.exists():
             raise FileNotFoundError(f"Output directory {output.parent.resolve()} does not exist")
         if (
             output.resolve() in protected
             or output.resolve() in produced_paths()
+            or is_observed_output()
             or _destination_state(output) != before_generators
             or output.is_symlink()
-            or is_generator_output(output)
             or (output.exists() and output.stat().st_nlink != 1)
         ):
             raise FlowError(f"Unsafe export archive: {output}")
@@ -439,10 +461,11 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             )
         finally:
             remember_vendor_outputs(before)
+            remember_selected_output(initial_output)
             for path in outputs[:2]:
                 if path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1:
                     record["files"][str(path)] = stamp(path)
-            if record["files"]:
+            if record["files"] or record.get("vendor_outputs") or record.get("observed_output_ids"):
                 save()
         if not prepared:
             return
@@ -460,6 +483,7 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             )
         finally:
             remember_vendor_outputs(before)
+            remember_selected_output(initial_output)
             save()
         if outputs[2].exists():
             record["files"][str(outputs[2])] = stamp(outputs[2])
@@ -470,8 +494,8 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             current_protected = protected | staging_paths() | produced_paths() | vendor_project_files
             if (
                 output.resolve() in current_protected
+                or is_observed_output()
                 or output.is_symlink()
-                or is_generator_output(output)
                 or (output.exists() and (not output.is_file() or output.stat().st_nlink != 1))
                 or _destination_state(output) != initial_output
             ):
