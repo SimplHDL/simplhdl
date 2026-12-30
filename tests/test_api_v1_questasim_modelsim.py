@@ -116,6 +116,39 @@ def test_questasim_info_prints_the_prepared_project(tmp_path, monkeypatch, capsy
     assert "FEATURE" in output
 
 
+def test_questasim_info_keeps_literal_symlink_path_in_narrow_output(tmp_path, monkeypatch, capsys):
+    actual = tmp_path / "actual.sv"
+    actual.write_text("module top; endmodule\n")
+    selected = tmp_path / ("[bold]" + "long_" * 12 + "top.sv")
+    selected.symlink_to(actual.name)
+    spec = tmp_path / "project.yml"
+    spec.write_text(f'#%SimplAPI=1.0\ntop: top\nfiles: ["{selected.name}"]\n')
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.setenv("COLUMNS", "32")
+    classes = {"simplhdl_parser": SimplHdlParser, "questasim": QuestaSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--info"]
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out
+    assert str(selected) in output
+    assert str(actual) not in output
+    assert selected.is_symlink()
+    assert actual.read_text() == "module top; endmodule\n"
+
+
 def test_questasim_info_inspects_generated_views_without_repeating_generators(tmp_path, monkeypatch, capsys):
     source = tmp_path / "top.sv"
     source.write_text("module top; endmodule\n")

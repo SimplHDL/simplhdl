@@ -419,7 +419,7 @@ class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
         files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile", "cfile", "cppfile")
         self.cocotb = SiemensCocotb(self, files)
         if self.args.info and not self.args.clean:
-            Inspector(project).print_info(self.builddir)
+            Inspector(project, protected_outputs=[self.builddir / "simplhdl.log"]).print_info(self.builddir)
             return
         ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
         outputs = [self.builddir / name for name in (qrunfile, "vsim-run.do", "modelsim.tcl", "visualizer.tcl")]
