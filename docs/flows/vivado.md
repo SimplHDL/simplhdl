@@ -34,3 +34,22 @@ simpl vivado [options]
 | `VivadoDcpFile`      | `.dcp`          | Design Checkpoint file                                                          |
 | `EdifFile`           | `.edn`, `.edif` | EDIF netlist                                                                    |
 | `VivadoStepFile`     | `.steps.tcl`    | Vivado Tcl step hook script                                                     |
+
+## IP staging
+
+For implementation, the Vivado Generator copies `.xci`, `.xcix`, and `.bd` inputs into its build workspace before the
+Flow starts Vivado. The Project Model retains the declared source paths while the Flow uses the staged references.
+Recognized local paths in XML or JSON IP descriptions are copied with their relative layout; a same-input staged copy is
+refreshed if either the source or copy changes. Internal source symlinks and hard links are copied as independent files.
+The Generator reports destination conflicts, unowned workspace contents, unsafe links, and inputs that would overlap a
+staging workspace instead of overwriting them.
+
+Staging currently rejects absolute and environment-dependent paths embedded in IP descriptions. Archive entries must
+remain inside the archive; archive metadata with parent traversal that would escape its immediate location is also
+rejected. These are conservative plugin-specific limits, not a filesystem sandbox or a guarantee about arbitrary Tcl
+scripts. A successful Vivado invocation records newly created files under each owned IP directory; unrecognized or
+externally modified files are not treated as tool-owned on a later run. Removed, verified-owned simulation archive
+members are discarded during archive refresh, while unrelated files are never removed.
+
+For `--gui` and `--archive`, the existing `.xpr` must have been produced by this Flow and match the current input
+selection. Unowned or externally changed project and generated script files are reported rather than overwritten.

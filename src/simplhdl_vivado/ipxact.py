@@ -246,6 +246,10 @@ class LegacyVivadoGenerator(GeneratorBase):
 class VivadoGenerator(Generator, LegacyVivadoGenerator):
     """Prepare Vivado inputs using the shared v1 model."""
 
+    # Legacy inspection cannot express a union of the three Vivado IP types.
+    # Use their shared parent as a conservative hint; execution selects exactly.
+    inspection_input_type = "ipspecificationfile"
+
     def __new__(cls, *args, **kwargs):
         # Temporary support for direct legacy construction during migration.
         if args or kwargs:
@@ -256,8 +260,6 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
         pass
 
     def accepts_inspection_input(self, file, flow):
-        if not isinstance(file, (VivadoXciFile, VivadoXcixFile)):
-            return False
         if flow.category == FlowCategory.SIMULATION:
             return "simulation" in file.usedin
         return (
@@ -302,6 +304,7 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
         return outputs
 
     def run(self, context, config, project, flow, generator_dir):
+        generator_dir = generator_dir.absolute()
         if "simulation" in flow.categories:
             refs = [
                 ref
@@ -321,9 +324,19 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
                 outputs.extend((ref, *output) for output in self.component_outputs(component))
             if outputs:
                 with project.edit():
+                    generated_filesets = {}
                     for ref, path, kind, library in outputs:
+                        parent = ref.fileset
+                        if parent not in generated_filesets:
+                            generated_filesets[parent] = project.add_fileset(f"{parent.name}.vivado-ip")
+                            parent.depends_on(generated_filesets[parent])
                         project.add_generated_file(
-                            path, fileset=ref.fileset, file_type=kind, library=library, usage="simulation", inputs=[ref]
+                            path,
+                            fileset=generated_filesets[parent],
+                            file_type=kind,
+                            library=library,
+                            usage="simulation",
+                            inputs=[ref],
                         )
         if "vivado" not in flow.tools or "implementation" not in flow.categories:
             return
@@ -331,13 +344,30 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
             ref
             for ref in project.files(usage="implementation")
             if ref.file_type is not None
-            and any(context.file_types.is_kind_of(ref.file_type, kind) for kind in ("vivadoxcifile", "vivadoxcixfile"))
+            and any(
+                context.file_types.is_kind_of(ref.file_type, kind)
+                for kind in ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
+            )
         ]
         if not references:
             return
-        project.files(view="source")
-        protected = {ref.path.resolve() for ref in (*project.files(), *project.files(view="source"))}
-        plans = stage_ip(references, generator_dir / "ips", protected)
+        sources = project.files(view="source")
+        processed = set()
         with project.edit():
-            for ref, destination in plans:
-                project.relocate_file(ref, path=destination)
+            while references:
+                protected = {ref.path.resolve() for ref in sources}
+                protected.update(ref.path.resolve() for ref in project.files() if ref not in processed)
+                plans = stage_ip(references, generator_dir / "ips", protected)
+                for ref, destination in plans:
+                    project.relocate_file(ref, path=destination)
+                    processed.add(ref)
+                references = [
+                    ref
+                    for ref in project.files(usage="implementation")
+                    if ref not in processed
+                    and ref.file_type is not None
+                    and any(
+                        context.file_types.is_kind_of(ref.file_type, kind)
+                        for kind in ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
+                    )
+                ]

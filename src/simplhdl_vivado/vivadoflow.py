@@ -6,6 +6,7 @@ except ImportError:
     from importlib_resources import files as resources_files
 import logging
 import os
+import re
 import shutil
 from argparse import Namespace
 from pathlib import Path
@@ -38,8 +39,39 @@ from simplhdl.project.files import (
 from simplhdl.utils import dict2str, generate_from_template, sh
 
 from .resources.templates import vivado as templates
+from .staging import (
+    check_flow_scripts,
+    check_project_ownership,
+    check_staging_root,
+    record_flow_scripts,
+    record_project_ownership,
+    record_vendor_outputs,
+    require_staged,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def tcl_text(value):
+    """Escape text inside a Tcl double-quoted word."""
+    text = str(value)
+    return text.translate(
+        str.maketrans({"\\": "\\\\", '"': '\\"', "$": "\\$", "[": "\\[", "]": "\\]", "\n": "\\n", "\r": "\\r"})
+    )
+
+
+def tcl_path(value):
+    text = str(value)
+    return tcl_text(text.replace("\\", "/") if os.name == "nt" else text)
+
+
+def tcl_word(value):
+    text = str(value)
+    return text if re.fullmatch(r"[A-Za-z0-9_.:+-]+", text) else f'"{tcl_text(text)}"'
+
+
+def configure_template_filters(environment):
+    environment.filters.update(tcl_path=tcl_path, tcl_text=tcl_text, tcl_word=tcl_word)
 
 
 class LegacyVivadoFlow(ImplementationFlow):
@@ -124,6 +156,7 @@ class LegacyVivadoFlow(ImplementationFlow):
     def generate(self):
         templatedir = resources_files(self.templates)
         environment = Environment(loader=FileSystemLoader(templatedir), trim_blocks=True)
+        configure_template_filters(environment)
         template = environment.get_template("project.tcl.j2")
         generate_from_template(
             template,
@@ -198,13 +231,61 @@ class VivadoFlow(Flow):
     def run(self, context, config, project, info):
         args = context.cli.args
         builddir = info.build_dir
+        if (
+            not isinstance(project.name, str)
+            or not project.name
+            or project.name in (".", "..")
+            or "/" in project.name
+            or "\\" in project.name
+        ):
+            raise ValueError(f"Unsafe Vivado project name: {project.name!r}")
+        projectfile = builddir / f"{project.name}.xpr"
+        references = project.files(usage="implementation")
+        source_paths = {ref.path.resolve() for ref in project.files(view="source")}
+        protected = set(source_paths)
+        ip_references = [
+            ref
+            for ref in references
+            if ref.file_type is not None
+            and any(
+                context.file_types.is_kind_of(ref.file_type, kind)
+                for kind in ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
+            )
+        ]
+        for ref in project.files():
+            if ref not in ip_references:
+                protected.add(ref.path.resolve())
+        workspaces = set()
+        for ref in ip_references:
+            workspaces.add(require_staged(ref.path, builddir, protected))
+        for root in {workspace.parent for workspace in workspaces}:
+            workspaces.update(check_staging_root(root, protected))
+        identity = {
+            "part": project.part,
+            "top_levels": list(project.top_levels),
+            "files": [[str(ref.path), ref.file_type, ref.library, sorted(ref.usage)] for ref in references],
+        }
+        check_project_ownership(
+            projectfile,
+            protected,
+            required=bool(args.archive),
+            identity=identity if args.archive or (args.gui and projectfile.exists()) else None,
+        )
+        check_flow_scripts(builddir, protected, required=bool(args.archive))
+
+        def invoke(command, *, output=False):
+            sh(command, cwd=builddir, output=output)
+            for workspace in workspaces:
+                record_vendor_outputs(workspace, protected)
+            record_project_ownership(projectfile, identity)
+
         if args.archive:
             steps = {
                 "project": "archive",
                 "project-exclude-results": "archive_exclude_results",
                 "project-include-settings": "archive_include_settings",
             }
-            sh(
+            invoke(
                 [
                     "vivado",
                     f"{project.name}.xpr",
@@ -216,17 +297,14 @@ class VivadoFlow(Flow):
                     "-tclargs",
                     steps[args.archive],
                 ],
-                cwd=builddir,
                 output=True,
             )
             return
-        projectfile = builddir / f"{project.name}.xpr"
         if args.gui and projectfile.exists():
-            sh(["vivado", projectfile.name], cwd=builddir)
+            invoke(["vivado", projectfile.name])
             return
         if shutil.which("vivado") is None:
             raise FileNotFoundError("vivado: not found in PATH")
-        references = project.files(usage="implementation")
         kinds = tuple(cls.__name__.lower() for cls in LegacyVivadoFlow.supported_file_types if cls is not UnknownFile)
         references = [
             ref
@@ -261,6 +339,7 @@ class VivadoFlow(Flow):
             return context.file_types.is_kind_of(file.file_type, cls.__name__.lower())
 
         environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+        configure_template_filters(environment)
         template = environment.get_template("project.tcl.j2")
         generate_from_template(
             template,
@@ -284,12 +363,12 @@ class VivadoFlow(Flow):
             UsedIn=UsedIn,
         )
         generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=model)
-        sh(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], cwd=builddir, output=True)
+        record_flow_scripts(builddir)
+        invoke(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], output=True)
         if args.gui:
-            sh(["vivado", projectfile.name], cwd=builddir)
+            invoke(["vivado", projectfile.name])
         elif args.step != "project":
-            sh(
+            invoke(
                 ["vivado", projectfile.name, "-mode", "batch", "-notrace", "-source", "run.tcl", "-tclargs", args.step],
-                cwd=builddir,
                 output=True,
             )
