@@ -5,7 +5,7 @@ import os
 import shutil
 from argparse import Namespace
 from pathlib import Path
-from typing import Any, Callable, Generator, Tuple
+from typing import Any, Generator
 
 from jinja2 import Environment, FileSystemLoader
 
@@ -41,6 +41,7 @@ from ..utils import (
     md5check,
     md5sum,
     md5write,
+    same_path,
 )
 from .flow import FlowBase, FlowCategory, FlowError
 
@@ -136,7 +137,17 @@ class SimulationFlow(FlowBase):
         self.check_libraries()
         templatedir = resources_files(self.templates)
         env = Environment(loader=FileSystemLoader(templatedir), trim_blocks=True)
-        for template in self.get_project_templates(env) + self.get_cocotb_templates(env):
+        templates = self.get_project_templates(env) + self.get_cocotb_templates(env)
+        outputs = [self.builddir / Path(template.filename).name.removesuffix(".j2") for template in templates]
+        outputs.extend([self.builddir / "dependencies.mk", self.hashfile])
+        for fileset in self.project.defaultDesign.filesets(order=FilesetOrder.COMPILE):
+            for language in ("verilog", "systemverilog", "vhdl"):
+                files = self._fileset_language_files(language, fileset)
+                if any(not isinstance(file, VerilogIncludeFile) for file in files):
+                    base = self.builddir / f"{md5sum(fileset.name)}-{language}"
+                    outputs.extend([base.with_suffix(".files"), base.with_suffix(".fileset")])
+        self._check_output_destinations(outputs, "Simulation output")
+        for template in templates:
             generate_from_template(template, self.builddir, self.get_globals())
         self.generate_make_rules(env)
         self.copy_memory_files()
@@ -173,20 +184,21 @@ class SimulationFlow(FlowBase):
                         rules[append_suffix(language_fileset, ".com").name] = dependencies
         return rules
 
+    def _fileset_language_files(self, language: str, fileset: Fileset) -> list[File]:
+        filetypes = {
+            "verilog": (VerilogFile, VerilogIncludeFile),
+            "systemverilog": (SystemVerilogFile, VerilogIncludeFile),
+            "vhdl": (VhdlFile,),
+        }[language]
+        return [file for file in self.get_files(fileset) if isinstance(file, filetypes)]
+
     def generate_fileset_makefiles(self, environment: Environment, language: str, fileset: Fileset) -> list[Path]:
-        table: dict[str, Tuple[list[File], Callable]] = {
-            "verilog": (
-                (VerilogFile, VerilogIncludeFile),
-                self.fileset_verilog_args(fileset),
-            ),
-            "systemverilog": (
-                (SystemVerilogFile, VerilogIncludeFile),
-                self.fileset_systemverilog_args(fileset),
-            ),
-            "vhdl": ((VhdlFile), self.fileset_vhdl_args(fileset)),
-        }
-        filetypes, args = table[language]
-        files = [file for file in self.get_files(fileset) if isinstance(file, filetypes)]
+        args = {
+            "verilog": self.fileset_verilog_args(fileset),
+            "systemverilog": self.fileset_systemverilog_args(fileset),
+            "vhdl": self.fileset_vhdl_args(fileset),
+        }[language]
+        files = self._fileset_language_files(language, fileset)
         name = md5sum(fileset.name)
         base = self.builddir.joinpath(f"{name}-{language}")
         generated: list[str] = list()
@@ -212,10 +224,21 @@ class SimulationFlow(FlowBase):
         return generated
 
     def copy_memory_files(self):
-        for file in self.get_files():
-            if not isinstance(file, MemoryFile):
+        copies = [
+            (file.path, self.builddir / file.path.name) for file in self.get_files() if isinstance(file, MemoryFile)
+        ]
+        sources = self._protected_input_paths()
+        for index, (source, destination) in enumerate(copies):
+            for other_source, other_destination in copies[:index]:
+                if same_path(destination, other_destination) and not same_path(source, other_source):
+                    raise FlowError(f"Memory inputs {other_source} and {source} have the same output {destination}")
+            if same_path(source, destination):
                 continue
-            shutil.copy(file.path.absolute(), self.builddir.absolute())
+            if any(same_path(destination, protected) for protected in sources):
+                raise FlowError(f"Memory output {destination} would overwrite a declared project source")
+        for source, destination in copies:
+            if not same_path(source, destination):
+                shutil.copy(source, destination)
 
     def is_uvm(self):
         for plusarg in self.project.plusargs.keys():

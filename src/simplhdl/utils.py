@@ -20,6 +20,16 @@ class CalledShError(Exception):
     pass
 
 
+def same_path(first: Path, second: Path) -> bool:
+    """Compare path identity, including existing hard links and symlinks."""
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+
+
 def sh(
     command: list[str],
     cwd: Path | None = None,
