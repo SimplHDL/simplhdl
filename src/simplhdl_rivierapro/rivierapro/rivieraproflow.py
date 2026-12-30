@@ -322,7 +322,7 @@ class RivieraProFlow(SimulationFlowV1):
             args.append("-quiet")
         if self.args.wave:
             args += ["+access", "+r"]
-        elaborate_args = [*args, "-c", "-do", "quit", *self.toplevels]
+        elaborate_args = [*args, "-c", "-do", "quit"]
         sim_args = [*args, "-c"]
         gui_args = [*args, "-dbg", "+access", "+r", "-gui"]
         if self.args.do:
@@ -339,6 +339,7 @@ class RivieraProFlow(SimulationFlowV1):
             sim_args += ["-do", "run -all"]
         cocotb_include = ""
         cocotb_flags = ""
+        simulator_toplevels = list(self.toplevels)
         if self.cocotb_top is not None:
             write_cocotb_environment(self)
             cocotb_include = "include cocotb.mk\n"
@@ -373,7 +374,12 @@ class RivieraProFlow(SimulationFlowV1):
             if len(matches) > 1:
                 locations = ", ".join(f"{name}: {path}" for name, path, _ in matches)
                 raise FlowError(f"Ambiguous Cocotb HDL top {top}: {locations}")
-            dut_vhdl = matches[0][2]
+            matched_library, _, dut_vhdl = matches[0]
+            if not separator:
+                if not matched_library:
+                    raise FlowError(f"Could not determine library for Cocotb HDL top {top}")
+                # Qualify only the simulator argument, not the Project Model or Cocotb environment.
+                simulator_toplevels[0] = f"{matched_library}.{top}"
             if dut_vhdl:
                 cocotb_flags = (
                     " -loadvhpi $(shell cocotb-config --lib-name-path vhpi riviera):vhpi_startup_routines_bootstrap"
@@ -392,9 +398,9 @@ class RivieraProFlow(SimulationFlowV1):
                     )
         makefile = cocotb_include + ".PHONY: compile elaborate simulate gui\ncompile:\n"
         makefile += "".join(f"\t{command}\n" for command in commands) or "\t@:\n"
-        makefile += f"elaborate: compile\n\t{make_command(elaborate_args)}\n"
-        makefile += f"simulate: compile\n\t{make_command(sim_args)}{cocotb_flags} {make_command(self.toplevels)}\n"
-        makefile += f"gui: compile\n\t{make_command(gui_args)}{cocotb_flags} {make_command(self.toplevels)}\n"
+        makefile += f"elaborate: compile\n\t{make_command([*elaborate_args, *simulator_toplevels])}\n"
+        makefile += f"simulate: compile\n\t{make_command(sim_args)}{cocotb_flags} {make_command(simulator_toplevels)}\n"
+        makefile += f"gui: compile\n\t{make_command(gui_args)}{cocotb_flags} {make_command(simulator_toplevels)}\n"
         (self.builddir / "Makefile").write_text(makefile)
         env = self.environment()
         for command in project.hooks.get("pre", ()):

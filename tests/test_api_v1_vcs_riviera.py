@@ -625,6 +625,7 @@ def test_riviera_cocotb_selects_the_qualified_top_library(tmp_path, monkeypatch)
     assert main() is None
     args = (tmp_path / "build/rivierapro/vsim.args").read_text()
     assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in args
+    assert args.splitlines().count("libv.top") == 1
 
 
 def test_riviera_unqualified_cocotb_top_prefers_default_library(tmp_path, monkeypatch):
@@ -656,9 +657,11 @@ def test_riviera_unqualified_cocotb_top_prefers_default_library(tmp_path, monkey
     assert main() is None
     args = (tmp_path / "build/rivierapro/vsim.args").read_text()
     assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in args
+    assert args.splitlines().count("work.top") == 1
 
 
-def test_riviera_prefers_nonwork_default_without_changing_library_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flow_args", [[], ["--gui"], ["--step", "elaborate"]], ids=["simulate", "gui", "elaborate"])
+def test_riviera_prefers_nonwork_default_without_changing_library_metadata(tmp_path, monkeypatch, flow_args):
     (tmp_path / "top.vhd").write_text("entity top is end;\n")
     (tmp_path / "other.sv").write_text("module top; endmodule\n")
     (tmp_path / "test_top.py").write_text("# cocotb test\n")
@@ -670,7 +673,10 @@ def test_riviera_prefers_nonwork_default_without_changing_library_metadata(tmp_p
     bindir.mkdir()
     for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
         tool = bindir / name
-        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {name}.args\n')
+        script = f'printf "%s\\n" "$@" >> {name}.args\n'
+        if name == "vsim":
+            script += 'printf "%s\\n" "$COCOTB_TOPLEVEL" > cocotb-top\n'
+        tool.write_text(f"#!/bin/sh\n{script}")
         tool.chmod(0o755)
     config = bindir / "cocotb-config"
     config.write_text('#!/bin/sh\nprintf "%s\\n" /dev/null\n')
@@ -697,6 +703,7 @@ def test_riviera_prefers_nonwork_default_without_changing_library_metadata(tmp_p
     class CheckMetadata(Generator):
         def run(self, context, config, project, info, generator_dir):
             assert project.default_library == "dut"
+            assert list(project.top_levels) == ["top", "test_top"]
             default = next(library for library in project.libraries if library.name == "dut")
             assert default.path == library_path
             assert default.external is True
@@ -708,11 +715,19 @@ def test_riviera_prefers_nonwork_default_without_changing_library_metadata(tmp_p
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
     monkeypatch.setattr(CoreProject, "_instance", None)
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro", *flow_args]
+    )
 
     assert main() is None
     build = tmp_path / "build/rivierapro"
-    assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in (build / "vsim.args").read_text()
+    args = (build / "vsim.args").read_text().splitlines()
+    if "elaborate" not in flow_args:
+        assert "-loadvhpi" in args
+        assert "/dev/null:vhpi_startup_routines_bootstrap" in args
+    assert "dut.top" in args
+    assert "top" not in args
+    assert (build / "cocotb-top").read_text().strip() == "top"
     assert f"dut\n{library_path}\n" in (build / "vmap.args").read_text()
 
 
@@ -741,7 +756,9 @@ def test_riviera_cocotb_finds_unqualified_top_in_named_library(tmp_path, monkeyp
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
 
     assert main() is None
-    assert "-pli\n/dev/null\n" in (tmp_path / "build/rivierapro/vsim.args").read_text()
+    args = (tmp_path / "build/rivierapro/vsim.args").read_text()
+    assert "-pli\n/dev/null\n" in args
+    assert args.splitlines().count("dut.top") == 1
 
 
 def test_riviera_cocotb_does_not_treat_source_aliases_as_ambiguous(tmp_path, monkeypatch):
