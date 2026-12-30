@@ -10,7 +10,9 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import FileType, Generator, Parser
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
-from simplhdl.plugin.parser import ParserFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
 from simplhdl_icarus.icarusflow import IcarusFlow
 from simplhdl_jinja2.jinja2 import Jinja2Generator
@@ -352,3 +354,46 @@ def test_icarus_rejects_a_missing_required_compile_predecessor(tmp_path, monkeyp
     assert main() == 1
     assert "missing required predecessor" in capsys.readouterr().err
     assert not (tmp_path / "build/icarus/compiled").exists()
+
+
+def test_icarus_runs_project_hooks_before_and_after_simulation(tmp_path, monkeypatch):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, script in {
+        "before": "echo pre >> events",
+        "iverilog": "echo compile >> events; touch sim.vvp",
+        "vvp": "echo simulate >> events",
+        "after": "echo post >> events",
+    }.items():
+        executable = bindir / name
+        executable.write_text(f"#!/bin/sh\n{script}\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.add_hook("pre", "before")
+            project.add_hook("post", "after")
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    classes = {"parser": Inputs, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus"])
+
+    assert main() is None
+    assert (tmp_path / "build/icarus/events").read_text().splitlines() == ["pre", "compile", "simulate", "post"]

@@ -102,11 +102,18 @@ class IcarusFlow(SimulationFlowV1):
             templates.append("cocotb.mk.j2")
         for name in templates:
             generate_from_template(env.get_template(name), self.builddir, globals_)
+        execution_env = self.environment()
+        self.run_hooks("pre", execution_env)
         if self.args.step == "generate":
             return
-        execution_env = self.environment()
         if self.args.do:
             command = Path(self.args.do)
             execution_env["DO_CMD"] = f"-do {command.resolve()}" if command.exists() else f"-do '{self.args.do}'"
         step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
         sh(["make", step], cwd=self.builddir, output=True, env=execution_env)
+        if self.args.step == "simulate":
+            self.run_hooks("post", execution_env)
+
+    def run_hooks(self, name, env):
+        for command in self.project.hooks.get(name, ()):
+            sh(command.split(), cwd=self.builddir, output=True, env=env)
