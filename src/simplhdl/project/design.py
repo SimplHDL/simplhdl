@@ -109,7 +109,8 @@ class Design:
             self._default_library = library
         self._libraries[library.name] = library
 
-    def validate(self) -> None:
+    def validate_filesets(self) -> None:
+        """Check hierarchy cycles before preparing file dependencies."""
         is_dag_fileset = nx.is_directed_acyclic_graph(self._filesets)
         logger.debug(f"Fileset DAG check: {is_dag_fileset}")
         if not is_dag_fileset:
@@ -117,6 +118,9 @@ class Design:
             # Format the cycle into a human-readable string like "A -> C -> A"
             path = " -> ".join(str(u) for u, v in cycle_edges) + f" -> {cycle_edges[0][0]}"
             raise ProjectCycleError(f"Cyclic dependency found: {path}", tuple(u for u, _ in cycle_edges))
+
+    def validate(self) -> None:
+        self.validate_filesets()
         is_dag_file = nx.is_directed_acyclic_graph(self._files)
         logger.debug(f"Files DAG check: {is_dag_file}")
         if not is_dag_file:

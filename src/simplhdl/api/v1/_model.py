@@ -93,7 +93,9 @@ class _Reference(FileReference):
 
     @property
     def path(self):
-        return self._file.path
+        # Core File.path resolves symlinks for legacy consumers. The stored path
+        # is shared by both interfaces and preserves the original declaration.
+        return self._file._path.absolute()
 
     @property
     def generated(self):
@@ -137,29 +139,48 @@ class _Reference(FileReference):
         return MappingProxyType(detached(values))
 
 
+class _DistinctCoreFileset(CoreFileset):
+    """A v1-created core Fileset, independent of the legacy name cache."""
+
+    def __new__(cls, name, **attributes):
+        return object.__new__(cls)
+
+    def __eq__(self, other):
+        return self is other
+
+    __hash__ = object.__hash__
+
+
 class _Fileset(Fileset):
     def __init__(self, project, fileset):
         self._project = project
         self._fileset = fileset
         self.name = fileset.name
 
+    def __eq__(self, other):
+        return isinstance(other, _Fileset) and self._project is other._project and self._fileset is other._fileset
+
+    def __hash__(self):
+        return hash((id(self._project), id(self._fileset)))
+
     @property
     def library(self):
-        library = self._fileset.library
-        return library.name if isinstance(library, Library) else library
+        library = self._fileset._library
+        return library.name if library is not None else None
 
     def depends_on(self, other, *, source_location=None):
         self._project._require_edit()
-        if source_location is not None:
-            raise NotImplementedError("v1 fileset dependency locations are not implemented")
         if not isinstance(other, _Fileset) or other._project is not self._project:
             raise ProjectError("Fileset does not belong to this project")
         self._fileset.add_fileset(other._fileset)
-
-    def add_file(self, path, *, library=None, file_type=None, usage=None, source_location=None):
-        self._project._require_edit()
         if source_location is not None:
-            raise NotImplementedError("v1 file properties are not implemented")
+            edge = self._fileset._filesets[self._fileset][other._fileset]
+            edge.setdefault("source_locations", []).append(source_location)
+
+    def add_file(self, path, *, library=None, file_type=None, usage=None, source_location=None, order=None, before=()):
+        self._project._require_edit()
+        if any(not isinstance(item, _Reference) or item._project is not self._project for item in before):
+            raise ProjectError("File reference does not belong to this project")
         registry = self._project._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -168,10 +189,11 @@ class _Fileset(Fileset):
         default_usage = usage is None
         usage = registry.default_usage(file_type) if default_usage else _usage(usage)
         path = self._project._new_path(path)
+        attributes = {"order": order} if order is not None else {}
         if file_type is None:
-            file = FileFactory.create(path)
+            file = FileFactory.create(path, **attributes)
         else:
-            file = (registry._core_class(file_type) or UnknownFile)(path)
+            file = (registry._core_class(file_type) or UnknownFile)(path, **attributes)
             file._v1_file_type = file_type
         effective_type = _Reference(self._project, file).file_type
         if effective_type is not None and file_type is None and default_usage:
@@ -186,7 +208,10 @@ class _Fileset(Fileset):
             for name in ("encrypt", "scope"):
                 if name in file._v1_properties and hasattr(file, name):
                     setattr(file, name, file._v1_properties[name])
+        file._source_location = source_location
         self._fileset.add_file(file)
+        for item in before:
+            self._fileset._files.add_edge(item._file, file)
         return _Reference(self._project, file)
 
 
@@ -198,6 +223,8 @@ class ProjectView(Project):
         self._context = context
         self._editing = False
         self._failed = False
+        self._pending_diagnostics = []
+        self._warned_order_overrides = set()
         self.validated_edits = 0
 
     @property
@@ -261,21 +288,86 @@ class ProjectView(Project):
         finally:
             self._editing = False
 
+    def _fileset_dependency_locations(self, edges):
+        design = self._core.defaultDesign
+        locations = []
+        seen_filesets = set()
+        seen_dependencies = set()
+        for first, second in edges:
+            dependencies = design._files[first][second].get("fileset_dependencies", {})
+            for parent, child in dependencies.values():
+                for fileset in (parent, child):
+                    if id(fileset) not in seen_filesets:
+                        seen_filesets.add(id(fileset))
+                        locations.append(
+                            DiagnosticLocation(
+                                model_object=_Fileset(self, fileset),
+                                source_location=getattr(fileset, "_source_location", None),
+                            )
+                        )
+                key = (id(parent), id(child))
+                if key not in seen_dependencies:
+                    seen_dependencies.add(key)
+                    for location in design._filesets[parent][child].get("source_locations", ()):
+                        locations.append(DiagnosticLocation(source_location=location))
+        return locations
+
     def validate(self):
         start = len(self._context.diagnostics.diagnostics)
+        for message, locations in self._pending_diagnostics:
+            self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
+        self._pending_diagnostics.clear()
         try:
-            # Detect cycles before preparation performs a topological traversal.
-            self._core.validate()
+            # Hierarchies must be acyclic before preparation can traverse them.
+            # File cycles can be diagnosed after preparation has recorded all
+            # Fileset declarations contributing to their ordering edges.
+            for design in self._core._designs:
+                design.validate_filesets()
             self._core.elaborate()
             self._core.validate()
+            for dependent, predecessor in self._core.defaultDesign._files.edges:
+                key = (dependent, predecessor, dependent.order, predecessor.order)
+                if dependent.order < predecessor.order and key not in self._warned_order_overrides:
+                    self._warned_order_overrides.add(key)
+                    self._context.diagnostics.emit(
+                        "simplhdl.order_override",
+                        message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                        locations=[
+                            DiagnosticLocation(
+                                model_object=_Reference(self, file),
+                                source_location=getattr(file, "_source_location", None),
+                            )
+                            for file in (dependent, predecessor)
+                        ]
+                        + self._fileset_dependency_locations(((dependent, predecessor),)),
+                    )
         except ProjectError as exc:
             locations = []
             if isinstance(exc, ProjectCycleError):
                 for obj in exc.objects:
                     if isinstance(obj, CoreFileset):
-                        locations.append(DiagnosticLocation(model_object=_Fileset(self, obj)))
+                        locations.append(
+                            DiagnosticLocation(
+                                model_object=_Fileset(self, obj),
+                                source_location=getattr(obj, "_source_location", None),
+                            )
+                        )
                     elif isinstance(obj, File):
-                        locations.append(DiagnosticLocation(model_object=_Reference(self, obj)))
+                        locations.append(
+                            DiagnosticLocation(
+                                model_object=_Reference(self, obj),
+                                source_location=getattr(obj, "_source_location", None),
+                            )
+                        )
+                if exc.objects and isinstance(exc.objects[0], CoreFileset):
+                    cycle = (*exc.objects, exc.objects[0])
+                    graph = self._core.defaultDesign._filesets
+                    for first, second in zip(cycle, cycle[1:]):
+                        for location in graph[first][second].get("source_locations", ()):
+                            locations.append(DiagnosticLocation(source_location=location))
+                elif exc.objects and isinstance(exc.objects[0], File):
+                    cycle = (*exc.objects, exc.objects[0])
+                    locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
             self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
         return ValidationResult(self._context.diagnostics.diagnostics[start:])
 
@@ -286,13 +378,33 @@ class ProjectView(Project):
 
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()
-        if source_location is not None:
-            raise NotImplementedError("v1 fileset properties are not implemented")
-        if name in CoreFileset._cache:
-            raise ProjectError(f"Cannot faithfully represent another fileset named '{name}' yet")
-        fileset = CoreFileset(name, library=self._resolve_library(library))
+        fileset = _DistinctCoreFileset(name, library=self._resolve_library(library))
+        fileset._source_location = source_location
         self._core.defaultDesign.add_fileset(fileset)
         return _Fileset(self, fileset)
+
+    def get_or_create_fileset(self, *, source_id, name, library=None, source_location=None):
+        self._require_edit()
+        if not hasattr(self._core, "_v1_fileset_sources"):
+            self._core._v1_fileset_sources = {}
+        sources = self._core._v1_fileset_sources
+        if source_id not in sources:
+            result = self.add_fileset(name, library=library, source_location=source_location)
+            sources[source_id] = result._fileset
+            return result, True
+        result = _Fileset(self, sources[source_id])
+        if result.library != library:
+            self._pending_diagnostics.append(
+                (
+                    f"Incompatible reuse of Fileset source identifier {source_id!r}: "
+                    f"libraries {result.library!r} and {library!r}",
+                    [
+                        DiagnosticLocation(model_object=result, source_location=result._fileset._source_location),
+                        DiagnosticLocation(source_location=source_location),
+                    ],
+                )
+            )
+        return result, False
 
     def files(self, *, view="active", usage=None, file_type=None, library=None, generated=None, order="compile"):
         if view != "active" or order != "compile":
