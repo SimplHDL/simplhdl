@@ -168,6 +168,45 @@ def test_root_project_identity_is_shared_with_legacy_flow(tmp_path, monkeypatch)
     assert seen == [("demo", "device", ["top", "glbl"])]
 
 
+def test_named_target_runs_legacy_flow_with_rendered_template(tmp_path, monkeypatch):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2]\n"
+        'targets: {smoke: "inspect --label ready"}\n'
+    )
+    seen = []
+
+    class Inspect(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            parser = subparsers.add_parser("inspect")
+            parser.add_argument("--label")
+
+        def run(self):
+            (output,) = self.get_files()
+            seen.append(
+                (self.args.label, Path.cwd(), self.project.part, self.project.defaultDesign.toplevels, output.path)
+            )
+            assert output.path.read_text() == "module top; endmodule"
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run", "-t", "smoke"]
+    )
+
+    assert main() is None
+    assert seen == [("ready", tmp_path, "device", ["top"], tmp_path / "build/inspect/jinja2/top.sv")]
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
 def test_generator_renders_only_templates_for_selected_flow_and_keeps_unknown_output(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_HDL_MODULE", "my_module")
     sim = tmp_path / "sim.unusual.j2"
