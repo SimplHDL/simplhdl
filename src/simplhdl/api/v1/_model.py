@@ -365,7 +365,10 @@ class ProjectView(Project):
 
     @property
     def libraries(self):
-        return tuple(LibraryInfo(item.name, item.path, item.external) for item in self._core.defaultDesign.libraries)
+        return tuple(
+            LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
+            for library in self._core.defaultDesign.libraries
+        )
 
     @property
     def hooks(self):

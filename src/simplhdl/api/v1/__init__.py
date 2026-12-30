@@ -1210,10 +1210,14 @@ class FlowInfo:
 
 @dataclass(frozen=True)
 class LibraryInfo:
-    """An HDL library and its optional externally compiled resource path."""
+    """Provisional immutable snapshot of an existing shared-model library.
+
+    A declared path is resolved as in the existing model; a library without one
+    uses its name as a relative path. This does not declare precompiled dependencies.
+    """
 
     name: str
-    path: Path | str
+    path: Path
     external: bool
 
 
@@ -1289,7 +1293,11 @@ class Project:
 
     @property
     def libraries(self) -> Sequence[LibraryInfo]:
-        """Return a snapshot of the project's libraries and external resources."""
+        """Snapshot of default-design libraries, including legacy declarations.
+
+        Returned records and membership are detached from subsequent model edits.
+        The representation and its name remain provisional.
+        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property

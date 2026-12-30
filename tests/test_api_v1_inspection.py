@@ -407,7 +407,7 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "utility"])
 
     assert main() is None
-    assert seen == [({"pre-build": ("run-check",)}, [("work", False, "work"), ("vendor", True, resource)])]
+    assert seen == [({"pre-build": ("run-check",)}, [("work", False, Path("work")), ("vendor", True, resource)])]
 
 
 def test_target_listing_is_json_and_does_not_run_generators(tmp_path, monkeypatch, capsys):

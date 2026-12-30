@@ -29,6 +29,9 @@ class SimulationFlowV1(Flow):
         self.toplevels = list(project.top_levels)
         if not self.toplevels:
             raise FlowError("Simulation top level is not defined")
+        for library in project.libraries:
+            if library.external and not library.path.exists():
+                raise FlowError(f"External library {library.name} doesn't exist at {library.path}")
         for file in self.files:
             if not file.path.exists():
                 raise FileNotFoundError(f"{file.path}: doesn't exist")
