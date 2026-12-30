@@ -138,6 +138,9 @@ class Simplhdl:
                 flow.selected = self.project_view._references_for_core_selection(selected)
         elif generate:
             self.run_v1_generators(project, builddir, info)
+        else:
+            # Preserve plugin-construction diagnostics even when no generation is requested.
+            list(GeneratorFactory.get_generators(self.args, project, builddir, context=self.context))
         config = plugin_config(self.context, "flow", "info")
         with plugin_errors(self.context):
             flow.run(self.context, config, self.project_view, info)

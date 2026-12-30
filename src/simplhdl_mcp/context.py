@@ -11,6 +11,7 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, Generator, cast
 
+from simplhdl.api.v1 import Flow as V1Flow
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
@@ -85,9 +86,11 @@ def _build_simpl_arg_parser() -> tuple[argparse.ArgumentParser, Any]:
         help="output directory for build files",
     )
     subparsers = parser.add_subparsers(title="Flows", dest="flow")
-    flows_map = cast(dict[str, type[FlowBase]], FlowFactory.get_flows())
-    for flow_class in flows_map.values():
-        flow_class.parse_args(subparsers)
+    for name, flow_class in FlowFactory.get_flows().items():
+        if issubclass(flow_class, V1Flow):
+            flow_class.add_arguments(subparsers.add_parser(name))
+        else:
+            flow_class.parse_args(subparsers)
     return parser, subparsers
 
 
@@ -194,14 +197,24 @@ def load_project(
         project = simpl.create_project(builddir)
 
         if flow or run_generators_for_flow:
-            flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
-            generators = list(GeneratorFactory.get_generators(args, project, builddir))
-            # The legacy option generated files without filtering the result.
-            project._inspection_flow = flow_instance if flow else None
-            project._inspection_generators = generators
-            project._inspection_generated = should_generate
-            if should_generate:
-                simpl.run_generators(flow_instance, generators)
+            flow_class = FlowFactory.get_flows()[flow_name]
+            if issubclass(flow_class, V1Flow):
+                # This legacy MCP adapter does not invent a v1 file selector.
+                project._inspection_flow = None
+                project._inspection_generators = []
+                project._inspection_generated = should_generate
+                if should_generate:
+                    _, info = simpl.describe_v1_flow(flow_class, builddir)
+                    simpl.run_v1_generators(project, builddir, info)
+            else:
+                flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
+                generators = list(GeneratorFactory.get_generators(args, project, builddir))
+                # The legacy option generated files without filtering the result.
+                project._inspection_flow = flow_instance if flow else None
+                project._inspection_generators = generators
+                project._inspection_generated = should_generate
+                if should_generate:
+                    simpl.run_generators(flow_instance, generators)
 
         return project
 

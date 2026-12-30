@@ -821,3 +821,26 @@ dependencies = ["simplhdl>=1.0,<3.0"]
 
 The API becomes a supported compatibility contract when it is implemented, tested, and released. Until then, this
 reference and its examples are proposals for review.
+
+## Reusable project inspection
+
+The provisional `Inspector` works with the public shared Project Model and an optional selection of active references.
+Utility Flows can use it without accessing core objects or model graphs:
+
+```python
+from simplhdl.api.v1.inspection import Inspector
+
+
+def inspect_simulation(project, output_dir):
+    inspector = Inspector(project, files=project.files(usage="simulation"))
+    inspector.print_source_files()  # All original declarations, not just the active selection.
+    inspector.print_filesets()
+    inspector.graph_files(output_dir)
+    inspector.graph_filesets(output_dir)
+```
+
+`Inspector.ordering()` returns selected dependent/predecessor pairs with equivalent declarations accounted for; it is an
+exploratory view, not a substitute for validating a final compile plan. Selections have snapshot membership, while active
+references remain live. Rendering shared Filesets visits each once, and plotting builds local graphs without mutating the
+Project Model. The `info` command shows all source declarations alongside selected active files when generation runs or
+the views differ; an inspected v1 Flow supplies its normal description but is not executed.
