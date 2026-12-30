@@ -42,6 +42,8 @@ build directory are not used as Vivado's working files. The Flow publishes links
 project output directories, and archive at the usual build-directory paths when those outputs exist; an existing
 unowned destination is reported instead of being replaced. A symlink selected as the output root is supported. This
 organization protects known normal tool outputs but does not sandbox Vivado or arbitrary Tcl scripts.
+Each invocation's SimplHDL log is kept in a fresh `.simplhdl-vivado-log-*/simplhdl.log` directory so an existing log in
+the build directory is not overwritten.
 
 For implementation, the Vivado Generator copies `.xci`, `.xcix`, and `.bd` inputs into its build workspace before the
 Flow starts Vivado. The Project Model retains the declared source paths while the Flow uses the staged references.

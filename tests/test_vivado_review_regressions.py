@@ -62,6 +62,24 @@ def test_vivado_tool_outputs_do_not_overwrite_existing_build_data(tmp_path, decl
 
 
 @pytest.mark.parametrize("declared", [False, True])
+def test_vivado_flow_log_preserves_existing_build_data(tmp_path, declared):
+    log = tmp_path / "build/vivado/simplhdl.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("keep this data")
+    write_project(tmp_path, "<component/>", extra_files=[log] if declared else [])
+
+    result = run_vivado(tmp_path, body='touch "$TOOL_CALLED"\n')
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "called").exists()
+    assert log.read_text() == "keep this data"
+    second = run_vivado(tmp_path, body='touch "$TOOL_CALLED"\n')
+    assert second.returncode == 0, second.stderr
+    assert log.read_text() == "keep this data"
+    assert len(list(log.parent.glob(".simplhdl-vivado-log-*/simplhdl.log"))) == 2
+
+
+@pytest.mark.parametrize("declared", [False, True])
 def test_vivado_refuses_unowned_or_declared_data_in_its_tool_workspace(tmp_path, declared):
     write_project(tmp_path, "<component/>")
     first = run_vivado(tmp_path)
@@ -365,6 +383,33 @@ def test_vivado_stages_file_parameters_but_not_ordinary_metadata(tmp_path, forma
     assert (tmp_path / "core.xci").read_text() == text
 
 
+@pytest.mark.parametrize("format", ["xml", "ipxact", "json"])
+@pytest.mark.parametrize("name", ["FILE_FORMAT", "FILE_TYPE", "FILE_MODE", "FILE_WIDTH", "MEMORY_FILE_FORMAT"])
+def test_vivado_treats_file_format_as_metadata_not_a_dependency(tmp_path, format, name):
+    (tmp_path / "hex").mkdir()
+    if format == "xml":
+        text = (
+            '<s:design xmlns:s="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009">'
+            f'<s:configurableElementValue s:referenceId="PARAM_VALUE.{name}">hex'
+            "</s:configurableElementValue></s:design>"
+        )
+    elif format == "ipxact":
+        text = (
+            '<s:component xmlns:s="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009">'
+            f"<s:parameters><s:parameter><s:name>{name}</s:name>"
+            f'<s:value s:id="PARAM_VALUE.{name}">hex</s:value>'
+            "</s:parameter></s:parameters></s:component>"
+        )
+    else:
+        text = json.dumps({"ip_inst": {"parameters": {"component_parameters": {name: [{"value": "hex"}]}}}})
+    write_project(tmp_path, text)
+
+    result = run_vivado(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "core.xci").read_text() == text
+
+
 def test_vivado_stages_explicit_input_inside_symlinked_output_root(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -504,6 +549,145 @@ def test_vivado_stages_files_listed_in_block_design_json(tmp_path, file_entry):
     assert data.read_text() == "source coefficients"
 
 
+@pytest.mark.parametrize("name", ["timing.xdc", "vendor.custom", "no_extension"])
+def test_vivado_stages_explicit_file_list_entries_regardless_of_suffix(tmp_path, name):
+    source = tmp_path / "data" / name
+    source.parent.mkdir()
+    source.write_text("source data")
+    bd = tmp_path / "design.bd"
+    bd.write_text(json.dumps({"files": [f"data/{name}"]}))
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - design.bd\n"
+    )
+    body = (
+        "python3 - <<'PY'\n"
+        "from pathlib import Path\n"
+        "import json, re\n"
+        "script = Path('project.tcl').read_text()\n"
+        'bd = Path(re.search(r\'import_bd_file "([^"]+)"\', script).group(1))\n'
+        "related = bd.parent / json.loads(bd.read_text())['files'][0]\n"
+        "assert related.read_text() == 'source data'\n"
+        "related.write_text('vendor updated')\n"
+        "PY\n"
+    )
+
+    result = run_vivado(tmp_path, body=body)
+
+    assert result.returncode == 0, result.stderr
+    assert source.read_text() == "source data"
+    staged = tmp_path / "build/vivado/vivado_generator/ips/design/data" / name
+    assert staged.read_text() == "vendor updated"
+
+
+@pytest.mark.parametrize(
+    "form", ["name", "name-with-format", "path", "mapping", "mapping-with-format", "mapped-id", "field"]
+)
+def test_vivado_stages_explicit_file_entries_with_custom_suffix(tmp_path, form):
+    source = tmp_path / "data/timing.xdc"
+    source.parent.mkdir()
+    source.write_text("source constraint")
+    documents = {
+        "name": {"files": [{"name": "data/timing.xdc"}]},
+        "name-with-format": {"files": [{"name": "data/timing.xdc", "FILE_FORMAT": "hex"}]},
+        "path": {"files": [{"path": "data/timing.xdc"}]},
+        "mapping": {"files": {"data/timing.xdc": {}}},
+        "mapping-with-format": {"files": {"data/timing.xdc": {}, "FILE_FORMAT": "hex"}},
+        "mapped-id": {
+            "files": {"source_1": {"path": "data/timing.xdc", "description": "Input / Output", "FILE_FORMAT": "hex"}}
+        },
+        "field": {"source_file": "data/timing.xdc"},
+    }
+    bd = tmp_path / "design.bd"
+    bd.write_text(json.dumps(documents[form]))
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - design.bd\n"
+    )
+    body = (
+        "python3 - <<'PY'\n"
+        "from pathlib import Path\n"
+        "import re\n"
+        "script = Path('project.tcl').read_text()\n"
+        'bd = Path(re.search(r\'import_bd_file "([^"]+)"\', script).group(1))\n'
+        "related = bd.parent / 'data/timing.xdc'\n"
+        "assert related.read_text() == 'source constraint'\n"
+        "related.write_text('vendor updated')\n"
+        "PY\n"
+    )
+
+    result = run_vivado(tmp_path, body=body)
+
+    assert result.returncode == 0, result.stderr
+    assert source.read_text() == "source constraint"
+
+
+@pytest.mark.parametrize("form", ["list", "mapping", "field", "nested-parameter", "xml"])
+@pytest.mark.parametrize("filename", ["none", "name", "format"])
+def test_vivado_stages_explicit_files_named_like_parameter_sentinels(tmp_path, form, filename):
+    source = tmp_path / filename
+    source.write_text("source data")
+    documents = {
+        "list": json.dumps({"files": [filename]}),
+        "mapping": json.dumps({"files": {filename: {}}}),
+        "field": json.dumps({"source_file": filename}),
+        "nested-parameter": json.dumps({"parameters": {"files": [{"file_name": filename}]}}),
+        "xml": f"<component><file><name>{filename}</name></file></component>",
+    }
+    bd = tmp_path / "design.bd"
+    bd.write_text(documents[form])
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - design.bd\n"
+    )
+    body = (
+        "python3 - <<'PY'\n"
+        "from pathlib import Path\n"
+        "import re\n"
+        "script = Path('project.tcl').read_text()\n"
+        'bd = Path(re.search(r\'import_bd_file "([^"]+)"\', script).group(1))\n'
+        f"related = bd.parent / {filename!r}\n"
+        "assert related.read_text() == 'source data'\n"
+        "related.write_text('vendor updated')\n"
+        "PY\n"
+    )
+
+    result = run_vivado(tmp_path, body=body)
+
+    assert result.returncode == 0, result.stderr
+    assert source.read_text() == "source data"
+
+
+@pytest.mark.parametrize("entry", [None, False, 7, {}, {"name": None}])
+def test_vivado_reports_invalid_explicit_file_list_entries(tmp_path, entry):
+    bd = tmp_path / "design.bd"
+    text = json.dumps({"files": [entry]})
+    bd.write_text(text)
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - design.bd\n"
+    )
+
+    result = run_vivado(tmp_path, body='touch "$TOOL_CALLED"\n')
+
+    assert result.returncode != 0
+    assert not (tmp_path / "called").exists()
+    assert bd.read_text() == text
+
+
+@pytest.mark.parametrize("name", ["missing.xdc", "missing.custom", "none"])
+def test_vivado_reports_missing_explicit_files_regardless_of_suffix(tmp_path, name):
+    bd = tmp_path / "design.bd"
+    text = json.dumps({"files": [name]})
+    bd.write_text(text)
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - design.bd\n"
+    )
+
+    result = run_vivado(tmp_path, body='touch "$TOOL_CALLED"\n')
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert not (tmp_path / "called").exists()
+    assert bd.read_text() == text
+
+
 def test_vivado_stages_generic_data_file_references(tmp_path):
     data = tmp_path / "data/image.dat"
     data.parent.mkdir()
@@ -594,6 +778,20 @@ def test_vivado_accepts_disabled_and_generated_file_parameters(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "core.xci").read_text() == text
+
+
+@pytest.mark.parametrize("value", ["none", "no_coe_file_loaded"])
+def test_vivado_does_not_treat_disabled_parameter_as_a_file(tmp_path, value):
+    unrelated = tmp_path / value
+    unrelated.write_text("unrelated")
+    text = json.dumps({"ip_inst": {"parameters": {"component_parameters": {"Coe_File": [{"value": value}]}}}})
+    write_project(tmp_path, text)
+
+    result = run_vivado(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert unrelated.read_text() == "unrelated"
+    assert not (tmp_path / "build/vivado/vivado_generator/ips/core" / value).exists()
 
 
 @pytest.mark.parametrize("remove_source", [False, True])

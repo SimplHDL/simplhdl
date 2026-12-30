@@ -28,7 +28,10 @@ def _field_kind(name: str) -> str | None:
     compact = name.replace("_", "")
     if compact in {"outputdir", "outputdirectory", "gendirectory", "elaborationdir", "celaborationdir", "shareddir"}:
         return "output"
-    if re.search(r"(?:^|_)file(?:_|$)", name) or compact.endswith(("filename", "filepath")):
+    # A FILE token alone does not imply a path: FILE_FORMAT and FILE_TYPE are metadata.
+    if re.search(r"(?:^|_)file(?:_(?:name|path))?(?:_(?:\d+|a|b))?$", name) or re.search(
+        r"(?:filename|filepath)\d*$", compact
+    ):
         return "input"
     return None
 
@@ -65,27 +68,59 @@ def _looks_like_path(value: str) -> bool:
     )
 
 
-def _json_paths(value, inherited=None, *, file_map=False):
+def _json_paths(value, inherited=None, *, file_map=False, parameter_map=False):
     if isinstance(value, str):
-        if inherited or (file_map and _looks_like_path(value)):
+        if inherited or file_map:
             yield value, inherited or "input"
     elif isinstance(value, list):
         for item in value:
-            yield from _json_paths(item, inherited, file_map=file_map)
+            if file_map and not isinstance(item, (str, dict)):
+                raise ValueError(f"Invalid explicit file entry: {item!r}")
+            entries = tuple(_json_paths(item, inherited, file_map=file_map, parameter_map=parameter_map))
+            if file_map and not entries:
+                raise ValueError(f"Explicit file entry has no path: {item!r}")
+            yield from entries
     elif isinstance(value, dict):
+        entry_fields = {"name", "path", "file", "filename", "file_name", "filepath", "file_path"}
+        metadata_fields = entry_fields | {"description", "type", "file_type", "filetype", "format", "usage"}
+        is_descriptor = file_map and any(
+            key.lower() in entry_fields and isinstance(item, str) for key, item in value.items()
+        )
         for key, item in value.items():
-            if file_map and _looks_like_path(key):
+            key_name = key.lower()
+            is_metadata = key_name in metadata_fields or bool(
+                re.search(r"(?:^|_)file_(?:format|type|mode|width|depth|count|exists|enabled)$", key_name)
+            )
+            descriptor = (
+                file_map
+                and isinstance(item, dict)
+                and any(isinstance(field, str) and field.lower() in entry_fields for field in item)
+            )
+            if (
+                file_map
+                and not is_descriptor
+                and isinstance(item, (str, dict))
+                and not descriptor
+                and (not is_metadata or item == {})
+            ):
                 yield key, "input"
             kind = _field_kind(key)
+            role = "parameter" if kind == "input" and parameter_map and not file_map else kind
             if isinstance(item, str):
-                if file_map and key.lower() in {"name", "path"}:
+                if file_map and key_name in entry_fields:
                     yield item, "input"
                 elif key.lower() == "value" and inherited:
                     yield item, inherited
-                elif kind:
-                    yield item, kind
+                elif role:
+                    yield item, role
             else:
-                yield from _json_paths(item, kind, file_map=key.lower() in {"files", "file_set", "fileset"})
+                yield from _json_paths(
+                    item,
+                    role,
+                    file_map=descriptor or key_name in {"files", "file_set", "fileset"},
+                    parameter_map=parameter_map
+                    or key_name in {"parameters", "component_parameters", "model_parameters"},
+                )
 
 
 def _xml_paths(root):
@@ -100,7 +135,11 @@ def _xml_paths(root):
             if kind:
                 yield (
                     text,
-                    "optional" if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.") else kind,
+                    "optional"
+                    if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.")
+                    else "parameter"
+                    if kind == "input"
+                    else kind,
                 )
         elif name == "name" and parent_name == "file":
             yield text, "input"
@@ -112,7 +151,11 @@ def _xml_paths(root):
             if kind:
                 yield (
                     text,
-                    "optional" if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.") else kind,
+                    "optional"
+                    if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.")
+                    else "parameter"
+                    if kind == "input"
+                    else kind,
                 )
         elif name == "value" and parent_name in {"component", "design"} and _looks_like_path(text):
             # Minimal unqualified component descriptions also occur in existing projects.
@@ -138,7 +181,7 @@ def _document_values(text: str, description: str):
         root = ElementTree.fromstring(text)
         return list(_xml_paths(root))
     except (ValueError, ElementTree.ParseError) as exc:
-        raise ValueError(f"Unsupported Vivado IP description: {description}") from exc
+        raise ValueError(f"Unsupported Vivado IP description {description}: {exc}") from exc
 
 
 def _safe_value(value: str, description: str, *, allow_parent: bool = False) -> Path | None:
@@ -215,10 +258,20 @@ def _dependencies(
             raise ValueError(f"Vivado IP dependency traversal is too deep: {document}")
         text = document.read_text(encoding="utf-8-sig")
         for value, kind in _document_values(text, str(document)):
-            if value.strip().lower() in {"", "true", "false", "none", "null", "no_coe_file_loaded", "no_mem_loaded"}:
+            if kind in {"parameter", "optional", "heuristic"} and value.strip().lower() in {
+                "",
+                "true",
+                "false",
+                "none",
+                "null",
+                "no_coe_file_loaded",
+                "no_mem_loaded",
+            }:
                 continue
             path = _safe_value(value, str(document), allow_parent=True)
             if path is None:
+                if kind in {"input", "parameter"}:
+                    raise ValueError(f"Invalid Vivado IP file reference in {document}: {value!r}")
                 continue
             depth = len(Path(os.path.abspath(document.parent)).parts) - 1
             for part in path.parts:
@@ -249,7 +302,7 @@ def _dependencies(
             if candidate.is_symlink() and not candidate.exists():
                 raise ValueError(f"Unsafe Vivado IP dependency link: {candidate}")
             if not candidate.exists():
-                if kind == "input":
+                if kind in {"input", "parameter"}:
                     raise FileNotFoundError(f"Vivado IP dependency not found: {candidate}")
                 continue
             if not candidate.is_file():
