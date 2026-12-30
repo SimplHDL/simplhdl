@@ -99,7 +99,8 @@ class Simplhdl:
                     target_args.projectspec = self.args.projectspec
                     target_args.outputdir = self.args.outputdir
                     target_args.verbose = self.args.verbose
-                    self.context.cli = CliArguments(target_args)
+                    if issubclass(FlowFactory.get_flows()[target], V1Flow):
+                        self.context.cli = CliArguments(target_args)
                 try:
                     if target:
                         target_class = FlowFactory.get_flows()[target]
