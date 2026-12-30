@@ -60,7 +60,9 @@ class Simplhdl:
         return project
 
     def run(self):
-        builddir = self.builddir.joinpath(self.args.flow)
+        # Keep the caller's path spelling (including symlinks), but supply absolute
+        # directories to both legacy and v1 plugins.
+        builddir = self.builddir.absolute().joinpath(self.args.flow)
         project = self.create_project(builddir)
         if self.args.flow == "run" and getattr(self.args, "target", None) and not getattr(self.args, "list", None):
             target = project.get_target(self.args.target)
@@ -83,7 +85,12 @@ class Simplhdl:
             self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
+        target_flow = None
         try:
+            # Temporary opt-in bridge for legacy Flows needing the same v1 model view.
+            attach_model = getattr(flow, "_attach_v1_project_view", None)
+            if attach_model is not None:
+                attach_model(self.project_view)
             if self.args.flow == "info":
                 flow.inspection_file_types = self.context.file_types
                 target = getattr(self.args, "infoflow", None)
@@ -122,6 +129,19 @@ class Simplhdl:
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
+        except Exception as exc:
+            flow._log_failure(exc)
+            if (
+                target_flow is not None
+                and target_flow is not flow
+                and target_flow._log_handler is not flow._log_handler
+            ):
+                target_flow._log_failure(exc)
+            raise
+        finally:
+            if target_flow is not None and target_flow is not flow:
+                target_flow._close_log()
+            flow._close_log()
 
     def run_target(self, target, project):
         from .cli.arguments import parse_arguments
@@ -148,7 +168,8 @@ class Simplhdl:
                     args._simplhdl_explicit.add(name)
             self.args = args
             self.context.cli = CliArguments(args)
-            builddir = args.outputdir / args.flow
+            # Relative Target output roots belong to the Target's working context.
+            builddir = args.outputdir.absolute() / args.flow
             project.buildDir = builddir
             self.run_prepared_flow(project, builddir)
 

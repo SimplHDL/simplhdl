@@ -5,6 +5,7 @@ import random
 import shutil
 
 from ..api.v1 import Flow, FlowInfo
+from ..utils import same_path
 from .flow import FlowError
 
 
@@ -29,6 +30,9 @@ class SimulationFlowV1(Flow):
         self.toplevels = list(project.top_levels)
         if not self.toplevels:
             raise FlowError("Simulation top level is not defined")
+        for library in project.libraries:
+            if library.external and not library.path.exists():
+                raise FlowError(f"External library {library.name} doesn't exist at {library.path}")
         for file in self.files:
             if not file.path.exists():
                 raise FileNotFoundError(f"{file.path}: doesn't exist")
@@ -74,24 +78,22 @@ class SimulationFlowV1(Flow):
         sources = [file.path for view in ("source", "active") for file in self.project.files(view=view)]
         for index, (source, destination) in enumerate(copies):
             for other_source, other_destination in copies[:index]:
-                if self._same_path(destination, other_destination) and not self._same_path(source, other_source):
+                if same_path(destination, other_destination) and not same_path(source, other_source):
                     raise FlowError(f"Memory inputs {other_source} and {source} have the same output {destination}")
-            if self._same_path(source, destination):
+            if same_path(source, destination):
                 continue
-            if any(self._same_path(destination, protected) for protected in sources):
+            if any(same_path(destination, protected) for protected in sources):
                 raise FlowError(f"Memory output {destination} would overwrite a declared project source")
         for source, destination in copies:
-            if not self._same_path(source, destination):
+            if not same_path(source, destination):
                 shutil.copy(source, destination)
 
-    @staticmethod
-    def _same_path(first, second):
-        if first.resolve() == second.resolve():
-            return True
-        try:
-            return os.path.samefile(first, second)
-        except FileNotFoundError:
-            return False
+    def check_output_destinations(self, destinations):
+        """Reject simulation outputs that alias any source or active input."""
+        sources = [file.path for view in ("source", "active") for file in self.project.files(view=view)]
+        for destination in destinations:
+            if any(same_path(destination, source) for source in sources):
+                raise FlowError(f"Simulation output {destination} would overwrite a declared project source")
 
     def environment(self):
         env = os.environ.copy()

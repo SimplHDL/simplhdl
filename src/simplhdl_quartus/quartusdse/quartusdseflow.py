@@ -7,7 +7,7 @@ from simplhdl import Project
 from simplhdl.plugin import FlowTools, ImplementationFlow
 from simplhdl.utils import sh
 
-from ..quartusflow import QuartusFlow
+from ..quartusflow import LegacyQuartusFlow as QuartusFlow
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
@@ -43,17 +43,33 @@ class QuartusDseFlow(ImplementationFlow):
         self.templates = templates
         self.tools.add(FlowTools.QUARTUS)
 
+    def _attach_v1_project_view(self, project_view):
+        self._quartus_project_view = project_view
+
     def run(self) -> None:
         quartus = QuartusFlow("quartus", None, self.project, self.builddir)
-        quartus.validate()
-        quartus.configure()
-        quartus.generate()
-        self.execute()
+        try:
+            if hasattr(self, "_quartus_project_view"):
+                quartus._attach_v1_project_view(self._quartus_project_view)
+            quartus.validate()
+            quartus.configure()
+            quartus.generate()
+            self.execute(quartus)
+        finally:
+            quartus._close_log()
 
-    def execute(self):
+    def execute(self, quartus=None):
+        if quartus is None:
+            quartus = QuartusFlow("quartus", None, self.project, self.builddir)
+            try:
+                if hasattr(self, "_quartus_project_view"):
+                    quartus._attach_v1_project_view(self._quartus_project_view)
+                return self.execute(quartus)
+            finally:
+                quartus._close_log()
         name = self.project.name
         if self.args.gui:
-            sh(["quartus_dsew", name], cwd=self.builddir)
+            quartus._invoke(["quartus_dsew", name], runner=sh, cwd=self.builddir)
             return
         args = self.args.dse_args
         if self.args.num_seeds:
@@ -61,7 +77,7 @@ class QuartusDseFlow(ImplementationFlow):
         if self.args.dse_file:
             args += f" --use-dse-file {self.args.dse_file}"
         command = f"quartus_dse {args} {name}".split()
-        sh(command, cwd=self.builddir, output=True)
+        quartus._invoke(command, runner=sh, cwd=self.builddir, output=True)
 
     def is_tool_setup(self) -> None:
         exit: bool = False
