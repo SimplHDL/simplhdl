@@ -107,9 +107,21 @@ def test_settings_mapping_updates_require_an_edit(tmp_path, monkeypatch, categor
 
         def run(self, context, config, project, info):
             assert dict(getattr(project, category)) == {"keep": "new", "added": None}
+            settings = getattr(project, category)
+            cycle = []
+            cycle.append(cycle)
             with project.edit():
-                getattr(project, category).clear()
-            assert not getattr(project, category)
+                detached = settings.setdefault("cycle", cycle)
+                detached.append("not stored")
+                stored = settings.get("cycle")
+                assert stored[0] is stored
+                assert len(stored) == 1
+                stored.append("reassigned")
+                settings["cycle"] = stored
+            assert settings["cycle"][1] == "reassigned"
+            with project.edit():
+                settings.clear()
+            assert not settings
 
     classes = {"parser": SettingsParser, "settings": SettingsFlow}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
@@ -175,3 +187,146 @@ def test_v1_settings_share_values_with_legacy_plugins(tmp_path, monkeypatch):
 
     assert main() is None
     assert observed == [({"DEBUG": "0"}, {"WIDTH": "16"}, {"DEPTH": "64"}, {"trace": "no"})]
+
+
+@pytest.mark.parametrize("category", ["defines", "parameters", "generics", "plusargs"])
+def test_nested_settings_are_detached_from_assignment_and_read_aliases(tmp_path, monkeypatch, category):
+    spec = tmp_path / "settings.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class SettingsParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            settings = getattr(project, category)
+            value = {"nested": [{"value": "original"}]}
+            with project.edit():
+                settings["setting"] = value
+            value["nested"].append("assignment alias")
+            settings["setting"]["nested"][0]["value"] = "read alias"
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            settings = getattr(project, category)
+            observed.append(settings["setting"])
+            changed = settings["setting"]
+            changed["nested"].append("reassigned")
+            with project.edit():
+                settings["setting"] = changed
+            changed["nested"].append("late alias")
+
+    class SettingsFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(getattr(project, category)["setting"])
+
+    classes = {"parser": SettingsParser, "generator": SettingsGenerator, "settings": SettingsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "settings"])
+
+    assert main() is None
+    assert observed == [
+        {"nested": [{"value": "original"}]},
+        {"nested": [{"value": "original"}, "reassigned"]},
+    ]
+
+
+def test_nested_settings_interoperate_with_legacy_plugins(tmp_path, monkeypatch):
+    spec = tmp_path / "legacy.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.defines["nested"] = {"values": ["legacy"]}
+            return Fileset("legacy-settings")
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            detached = project.defines["nested"]
+            detached["values"].append("not yet stored")
+            assert project.defines["nested"] == {"values": ["legacy"]}
+            with project.edit():
+                project.defines["nested"] = detached
+            detached["values"].append("not stored")
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy-settings")
+
+        def run(self):
+            observed.append(self.project.defines["nested"])
+
+    classes = {"parser": LegacyParser, "generator": SettingsGenerator, "legacy-settings": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-settings"]
+    )
+
+    assert main() is None
+    assert observed == [{"values": ["legacy", "not yet stored"]}]
+
+
+def test_opaque_values_that_cannot_be_safely_detached_are_rejected(tmp_path, monkeypatch):
+    spec = tmp_path / "legacy.spec"
+    spec.write_text("settings")
+    observed = []
+
+    class SharedValue:
+        def __deepcopy__(self, memo):
+            return self
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.defines["opaque"] = {"nested": SharedValue()}
+            project.defines["safe"] = "original"
+            return Fileset("legacy-settings")
+
+    class SettingsGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with pytest.raises(ProjectError, match="safely detach"):
+                project.defines["opaque"]
+            with project.edit():
+                with pytest.raises(ProjectError, match="safely detach"):
+                    project.defines["safe"] = {"nested": SharedValue()}
+            observed.append(project.defines["safe"])
+
+    class SettingsFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": LegacyParser, "generator": SettingsGenerator, "settings": SettingsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "settings"])
+
+    assert main() is None
+    assert observed == ["original"]

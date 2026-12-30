@@ -839,9 +839,15 @@ class Project:
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
 
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
-    of plugin role. Supported value types and exact operations remain provisional. In-place changes to mutable values
-    are not tracked by the mapping; use immutable values and replace entries inside an edit until value semantics are
-    specified. Legacy plugins continue to access the same underlying settings during migration.
+    of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
+    mutable value, edit a detached copy and reassign it inside an edit; in-place changes to a retrieved value alone do
+    not update the model. The same applies to values returned by mapping methods such as get and setdefault.
+
+    Supported value types and exact operations remain provisional. For now, detached values can contain built-in
+    None, bool, int, float, complex, str, bytes, bytearray, list, tuple, dict, set, and frozenset values, including
+    nested and cyclic containers. Other types are rejected on v1 reads and writes because arbitrary copying cannot
+    safely guarantee isolation. Legacy plugins continue to access the same underlying settings through their legacy
+    interface, which does not provide the v1 edit guard or detached-value guarantee.
 
     Attributes:
         name: Project name.

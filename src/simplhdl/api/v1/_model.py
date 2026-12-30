@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import MutableMapping
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 from . import EditSession, FileReference, Fileset, Project
@@ -27,16 +28,39 @@ class _EditSession(EditSession):
 class _Settings(MutableMapping[str, object]):
     """Edit-guarded view of a setting category in the shared core model."""
 
+    @staticmethod
+    def _detached(value):
+        # Arbitrary copy hooks can return the original object or retain references
+        # into it. Only copy graphs whose built-in types have known semantics.
+        seen = set()
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            kind = type(item)
+            if kind in (type(None), bool, int, float, complex, str, bytes, bytearray):
+                continue
+            if kind is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif kind in (list, tuple, set, frozenset):
+                pending.extend(item)
+            else:
+                raise ProjectError(f"Cannot safely detach project setting value of type {kind.__name__}")
+        return deepcopy(value)
+
     def __init__(self, project, settings):
         self._project = project
         self._settings = settings
 
     def __getitem__(self, key):
-        return self._settings[key]
+        return self._detached(self._settings[key])
 
     def __setitem__(self, key, value):
         self._project._require_edit()
-        self._settings[key] = value
+        self._settings[key] = self._detached(value)
 
     def __delitem__(self, key):
         self._project._require_edit()
