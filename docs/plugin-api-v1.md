@@ -844,4 +844,6 @@ exploratory view, not a substitute for validating a final compile plan. Selectio
 references remain live. Rendering shared Filesets visits each once, and plotting builds local graphs without mutating the
 Project Model. The `info` command shows all source declarations alongside selected active files when generation runs,
 the views differ, or their detached properties cannot be compared safely; an inspected v1 Flow supplies its normal
-description but is not executed.
+description but is not executed. Without `--generate`, inspection does not construct or run Generators. For legacy
+Flow-specific selection, static Generator input-type hints can retain relevant source inputs; missing hints produce a
+warning and a conservative view. These hints never determine whether a Generator executes.

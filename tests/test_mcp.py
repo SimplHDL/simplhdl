@@ -131,6 +131,30 @@ def test_flow_specific_generated_files(tmp_path, monkeypatch):
     assert {Path(file["path"]).name for file in legacy} == {"top.sv", "timing.xdc", "quartus.qsf"}
 
 
+def test_flow_inspection_without_generation_does_not_construct_generators(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Generator
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    marker = tmp_path / "generator-constructed"
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            marker.write_text("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run Generators")
+
+    monkeypatch.setitem(GeneratorFactory.registry, "constructor_probe", TestGenerator)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles:\n  - top.sv\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+
+    files = list_files(project_dir=str(tmp_path), flow="icarus")
+
+    assert [Path(file["path"]).name for file in files] == ["top.sv"]
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("flow", ["quartus", "vivado"])
 @pytest.mark.parametrize("generate", [False, True])
 def test_flow_inspection_lists_unknown_file(tmp_path, monkeypatch, flow, generate):
@@ -420,6 +444,24 @@ def test_run_flow_and_read_flow_log(tmp_path):
     log_data = read_flow_log(flow="info", project_dir=str(tmp_path), outputdir="_build")
     assert log_data["flow"] == "info"
     assert "simplhdl.log" in log_data["logs"]
+
+
+def test_run_info_reports_a_log_from_the_current_source_tree(tmp_path, monkeypatch):
+    # run_flow changes cwd in its subprocess; keep any relative PYTHONPATH entries pointing at this checkout.
+    paths = [str(Path(entry).resolve()) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry]
+    source = str(REPO_ROOT / "src")
+    if source not in paths:
+        paths.insert(0, source)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(paths))
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: log_test\n")
+
+    result = asyncio.run(run_flow(flow="info", project_dir=str(tmp_path), extra_args=["--libraries"]))
+
+    assert result["returncode"] == 0, result["stderr"]
+    log_path = tmp_path / "_build" / "info" / "simplhdl.log"
+    assert result["log_file"] == str(log_path)
+    assert log_path.is_file()
+    assert "simplhdl.log" in read_flow_log(flow="info", project_dir=str(tmp_path))["logs"]
 
 
 def test_mcp_server_creation_and_third_party_extensions(monkeypatch):

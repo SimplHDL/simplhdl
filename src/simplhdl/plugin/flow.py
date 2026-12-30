@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from inspect import getattr_static
 
 from argparse import Namespace
 from pathlib import Path
@@ -104,7 +105,37 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
         selected = set(flow.get_files(fileset))
     if include_generator_inputs:
         for generator in generators:
-            if isinstance(generator, V1Generator):
+            if isinstance(generator, type):
+                # Read only class metadata here: inspection must not instantiate Generators.
+                types = getattr(generator, "supported_file_types", None)
+                if isinstance(types, type):
+                    types = (types,)
+                if not isinstance(types, tuple) or not all(isinstance(item, type) for item in types):
+                    logging.getLogger(__name__).warning(
+                        "Generator '%s' has no static inspection hint; displaying a conservative view that may be incomplete",
+                        generator.__name__,
+                    )
+                    selected.update(ordered)
+                    continue
+                if getattr_static(generator, "accepts_inspection_input", None) is not None:
+                    logging.getLogger(__name__).warning(
+                        "Generator '%s' has an unevaluated inspection hint; displaying a conservative view that may be incomplete",
+                        generator.__name__,
+                    )
+                usage = flow.usedin
+                if usage is None and flow.category == FlowCategory.SIMULATION:
+                    usage = UsedIn.SIMULATION
+                elif usage is None and flow.category == FlowCategory.IMPLEMENTATION:
+                    usage = UsedIn.IMPLEMENTATION
+                generator_usage = getattr(generator, "usedin", None)
+                selected.update(
+                    file
+                    for file in ordered
+                    if isinstance(file, types)
+                    and (usage is None or usage in file.usedin)
+                    and (generator_usage is None or generator_usage in file.usedin)
+                )
+            elif isinstance(generator, V1Generator):
                 # Optional migration hints for legacy inspection only; execution is never skipped by these hints.
                 accepts = getattr(generator, "accepts_inspection_input", None)
                 types = getattr(generator, "supported_file_types", None)

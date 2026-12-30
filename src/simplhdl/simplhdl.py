@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,6 +24,41 @@ from .project.project import Project, ProjectError
 from .utils import chdir
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _flow_log(builddir):
+    """Keep the v1 Flow log scoped to its invocation."""
+    builddir.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(builddir / "simplhdl.log", mode="w")
+    handler.setLevel(logging.NOTSET)
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        yield
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+
+
+@contextmanager
+def _legacy_inspection_flow(name, args, project, builddir):
+    """Close only log handlers installed for the temporary legacy Flow instance."""
+    root = logging.getLogger()
+    previous = set(root.handlers)
+    log_path = (builddir / "simplhdl.log").absolute()
+    try:
+        yield FlowFactory.get_flow(name, args, project, builddir)
+    finally:
+        for handler in tuple(root.handlers):
+            if (
+                handler not in previous
+                and isinstance(handler, logging.FileHandler)
+                and Path(handler.baseFilename) == log_path
+            ):
+                root.removeHandler(handler)
+                handler.close()
 
 
 class Simplhdl:
@@ -87,10 +123,12 @@ class Simplhdl:
         """Dispatch a Flow against the project already prepared for this run."""
         flow_class = FlowFactory.get_flows()[self.args.flow]
         if self.args.flow == "info":
-            self.run_info(flow_class, project, builddir)
+            with _flow_log(builddir):
+                self.run_info(flow_class, project, builddir)
             return
         if issubclass(flow_class, V1Flow):
-            self.run_v1_flow(flow_class, project, builddir)
+            with _flow_log(builddir):
+                self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
         try:
@@ -122,25 +160,26 @@ class Simplhdl:
             if issubclass(target_class, V1Flow):
                 self.inspect_v1_flow(target_class, target_args, project, builddir / target, generate)
             else:
-                target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
-                if target_flow.supported_file_types is None:
-                    logger.warning(
-                        "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                with _legacy_inspection_flow(target, target_args, project, builddir / target) as target_flow:
+                    if target_flow.supported_file_types is None:
+                        logger.warning(
+                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                        )
+                    if generate:
+                        generators = list(
+                            GeneratorFactory.get_generators(
+                                target_args, project, target_flow.builddir, context=self.context
+                            )
+                        )
+                        self.run_generators(target_flow, generators)
+                    else:
+                        generators = [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                    selected = inspection_files(
+                        project, flow=target_flow, generators=generators, include_generator_inputs=not generate
                     )
-                generators = list(
-                    GeneratorFactory.get_generators(target_args, project, target_flow.builddir, context=self.context)
-                )
-                if generate:
-                    self.run_generators(target_flow, generators)
-                selected = inspection_files(
-                    project, flow=target_flow, generators=generators, include_generator_inputs=not generate
-                )
-                flow.selected = self.project_view._references_for_core_selection(selected)
+                    flow.selected = self.project_view._references_for_core_selection(selected)
         elif generate:
             self.run_v1_generators(project, builddir, info)
-        else:
-            # Preserve plugin-construction diagnostics even when no generation is requested.
-            list(GeneratorFactory.get_generators(self.args, project, builddir, context=self.context))
         config = plugin_config(self.context, "flow", "info")
         with plugin_errors(self.context):
             flow.run(self.context, config, self.project_view, info)

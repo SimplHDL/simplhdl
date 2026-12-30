@@ -208,7 +208,11 @@ def load_project(
                     simpl.run_v1_generators(project, builddir, info)
             else:
                 flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
-                generators = list(GeneratorFactory.get_generators(args, project, builddir))
+                generators = (
+                    list(GeneratorFactory.get_generators(args, project, builddir))
+                    if should_generate
+                    else [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                )
                 # The legacy option generated files without filtering the result.
                 project._inspection_flow = flow_instance if flow else None
                 project._inspection_generators = generators
