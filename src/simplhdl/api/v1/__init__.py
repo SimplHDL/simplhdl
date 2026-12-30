@@ -1294,7 +1294,10 @@ class Project:
 
     @property
     def hooks(self) -> Mapping[str, Sequence[str]]:
-        """Return a detached snapshot of named project hook commands."""
+        """Return a detached snapshot of named project hook commands.
+
+        Hook mutation and the long-term hook interface are provisional.
+        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
@@ -1310,14 +1313,6 @@ class Project:
     @property
     def plusargs(self) -> MutableMapping[str, object]:
         """Managed simulation runtime plusargs; changes require project.edit()."""
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
-
-    @property
-    def hooks(self) -> Mapping[str, Sequence[str]]:
-        """Snapshot of existing project hook commands, for incremental Flow migration.
-
-        Hook mutation and the long-term hook interface are provisional.
-        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def add_target(self, name: str, *, flow: str, args: Sequence[str] = (), cwd: str | Path) -> None:
@@ -1815,6 +1810,12 @@ class Flow:
     its workflow after generation. The same flow instance receives describe and run. Like other plugins, a flow may
     query or edit the Project Model; edits use project.edit(). Parsed arguments are available through context.cli.args;
     context.cli.explicit() distinguishes user-supplied values from argument-parser defaults when resolving settings.
+
+    For provisional inspection, a Flow may offer a side-effect-free static or class method
+    ``inspection_files(context, config, project, info)`` returning all active references the Flow may consume. The
+    core invokes it after any requested generation, passes only the public run context, configuration, model, and Flow
+    description, and unions the result with Generator input hints. Missing or unusable selectors produce a conservative,
+    incomplete view. Inspection selectors never determine whether Generators execute.
 
     API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
     Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is

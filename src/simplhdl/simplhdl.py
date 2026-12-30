@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from argparse import Namespace
 from contextlib import contextmanager
+from inspect import getattr_static
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -158,14 +159,17 @@ class Simplhdl:
             target_args._simplhdl_explicit.update(self.args._simplhdl_explicit.intersection(names))
             target_class = FlowFactory.get_flows()[target]
             if issubclass(target_class, V1Flow):
-                target_info = self.inspect_v1_flow(target_class, target_args, project, builddir / target, generate)
-                generators = [] if generate else [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                target_info, target_files = self.inspect_v1_flow(
+                    target_class, target_args, project, builddir / target, generate
+                )
+                generators = () if generate else GeneratorFactory.inspection_generators()
                 selected = inspection_files(
                     project,
                     flow=target_info,
                     generators=generators,
                     include_generator_inputs=not generate,
                     file_types=self.context.file_types,
+                    flow_files=target_files,
                 )
                 flow.selected = self.project_view._references_for_core_selection(selected)
             else:
@@ -182,7 +186,7 @@ class Simplhdl:
                         )
                         self.run_generators(target_flow, generators)
                     else:
-                        generators = [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                        generators = GeneratorFactory.inspection_generators()
                     selected = inspection_files(
                         project,
                         flow=target_flow,
@@ -280,9 +284,30 @@ class Simplhdl:
             _, info = self.describe_v1_flow(flow_class, builddir)
             if generate:
                 self.run_v1_generators(project, builddir, info)
-            return info
+            return info, self.v1_flow_inspection_files(flow_class, info)
         finally:
             self.args, self.context.cli = original_args, original_cli
+
+    def v1_flow_inspection_files(self, flow_class, info):
+        """Adapt an optional public, side-effect-free v1 Flow selector for core inspection."""
+        selector = getattr_static(flow_class, "inspection_files", None)
+        if selector is None:
+            return None
+        if not isinstance(selector, (staticmethod, classmethod)):
+            logger.warning("Flow inspection selector is not static; selection may be incomplete")
+            return None
+        try:
+            config = plugin_config(self.context, "flow", self.args.flow)
+            references = tuple(flow_class.inspection_files(self.context, config, self.project_view, info))
+            files = self.project_view._core_files_for_inspection(references)
+        except Exception:
+            self.context.check_diagnostics()
+            self.project_view.check_healthy()
+            logger.warning("Flow inspection selector is unusable; selection may be incomplete")
+            return None
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+        return files
 
     def run_v1_flow(self, flow_class, project, builddir):
         flow, info = self.describe_v1_flow(flow_class, builddir)

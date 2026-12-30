@@ -383,10 +383,6 @@ class ProjectView(Project):
     def plusargs(self):
         return _Settings(self, self._core.plusargs)
 
-    @property
-    def hooks(self):
-        return {name: tuple(commands) for name, commands in self._core.hooks.items()}
-
     def add_target(self, name, *, flow, args=(), cwd):
         self._require_edit()
         cwd = Path(cwd)
@@ -766,6 +762,15 @@ class ProjectView(Project):
     def _reference_for_core_inspection(self, file):
         """Adapt a core File for temporary inspection serialization."""
         return _Reference(self, file)
+
+    def _core_files_for_inspection(self, references):
+        """Adapt active public references for temporary core inspection selection."""
+        files = []
+        for reference in references:
+            if not isinstance(reference, _Reference) or reference._project is not self or not reference.is_active:
+                raise ValueError("Inspection selection requires active references from this project")
+            files.append(reference._file)
+        return tuple(files)
 
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()

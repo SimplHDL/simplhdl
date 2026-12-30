@@ -95,6 +95,11 @@ class GeneratorFactory:
             yield cls.get_generator(name, args, project, builddir, context=context)
 
     @classmethod
+    def inspection_generators(cls):
+        """Return Generator classes without constructing them or evaluating execution priorities."""
+        return tuple(cls.registry.values())
+
+    @classmethod
     def get_ordered_generators(cls):
         overrides = _load_priority_overrides("generator", "SIMPLHDL_GENERATORS")
         ordered = [

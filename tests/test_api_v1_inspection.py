@@ -375,6 +375,7 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
     spec = tmp_path / "project.spec"
     spec.write_text("")
     resource = tmp_path / "compiled-lib"
+    resource.mkdir()
     seen = []
 
     class LegacyParser(ParserBase):
@@ -392,6 +393,10 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
 
         def run(self, context, config, project, info):
             seen.append((dict(project.hooks), [(lib.name, lib.external, lib.path) for lib in project.libraries]))
+            vendor = next(library for library in project.libraries if library.name == "vendor")
+            assert vendor.external and Path(vendor.path).is_dir()
+            with pytest.raises(TypeError):
+                project.hooks["unexpected"] = ("command",)
 
     classes = {"parser": LegacyParser, "utility": UtilityFlow}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
@@ -1138,4 +1143,113 @@ def test_v1_flow_cli_inspection_passes_description_to_static_generator_hint(
     assert str(source) in capsys.readouterr().out
     cwd = tmp_path if named_target else Path.cwd()
     assert seen == [(frozenset({"simulation"}), frozenset({"example-tool"}), tmp_path / "build/info/probe", cwd)]
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+def test_v1_flow_cli_inspection_uses_public_flow_selector(tmp_path, monkeypatch, capsys, named_target):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "top.sv"
+    other = tmp_path / "timing.xdc"
+    spec.write_text("")
+    source.write_text("")
+    other.write_text("")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                fileset.add_file(other)
+                if named_target:
+                    project.add_target("inspect", flow="info", args=["--flow", "probe", "--files"], cwd=tmp_path)
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"example-tool"}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            seen.append((context.cli.args.flow, info.tools, Path.cwd()))
+            return project.files(file_type="systemverilogfile")
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    classes = {"parser": TestParser, "probe": ProbeFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    invocation = ["run", "--target", "inspect"] if named_target else ["info", "--flow", "probe", "--files"]
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *invocation])
+
+    assert main() is None
+    output = capsys.readouterr().out
+    assert str(source) in output and str(other) not in output
+    assert seen == [("probe", frozenset({"example-tool"}), tmp_path if named_target else Path.cwd())]
+
+
+@pytest.mark.parametrize("flow_name", ["legacy", "v1"])
+def test_inspection_without_generation_does_not_evaluate_generator_priority(tmp_path, monkeypatch, capsys, flow_name):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.sv"
+    marker = tmp_path / "priority-evaluated"
+    spec.write_text("")
+    source.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class UnsafePriority:
+        def __get__(self, instance, owner):
+            marker.write_text("evaluated")
+            return 50
+
+    class TestGenerator(Generator):
+        priority = UnsafePriority()
+
+        def __init__(self):
+            raise AssertionError("inspection must not construct Generators")
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection must not run Generators")
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("inspection must not run the Flow")
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow, "v1": ProbeFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", flow_name, "--files"],
+    )
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out
     assert not marker.exists()

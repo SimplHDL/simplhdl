@@ -91,7 +91,15 @@ class FlowError(Exception):
 
 
 def inspection_selection(
-    project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None, *, warn=True
+    project,
+    flow=None,
+    generators=(),
+    fileset=None,
+    include_generator_inputs=False,
+    file_types=None,
+    *,
+    flow_files=None,
+    warn=True,
 ):
     """Return the selected files and whether all relevant selectors were available."""
     target = fileset if fileset is not None else project.defaultDesign
@@ -101,7 +109,7 @@ def inspection_selection(
     if flow is None:
         return ordered, True
     v1_flow = isinstance(flow, FlowInfo)
-    complete = not v1_flow and flow.supported_file_types is not None
+    complete = flow_files is not None if v1_flow else flow.supported_file_types is not None
 
     def incomplete(generator, reason):
         nonlocal complete
@@ -115,12 +123,12 @@ def inspection_selection(
     # Legacy plugins may already use get_files() for an unrelated API.
     # Without a declared contract, retain a conservative project view.
     if v1_flow:
-        # A Flow description is not a declaration of the files that Flow consumes.
-        if warn:
+        # A description alone is not a declaration of the files that Flow consumes.
+        if flow_files is None and warn:
             logging.getLogger(__name__).warning(
                 "V1 Flow file selection is not declared; displaying a conservative view that may be incomplete"
             )
-        selected = set(ordered)
+        selected = set(ordered if flow_files is None else flow_files)
     elif flow.supported_file_types is None:
         selected = {file for file in ordered if flow.usedin is None or flow.usedin in file.usedin}
     else:
@@ -203,7 +211,17 @@ def inspection_selection(
                     selected.update(file for file in matches if not purposes or purposes.intersection(file.usedin))
                     continue
                 if v1_flow:
-                    # The Flow itself already keeps every input in this conservative view.
+                    purposes = flow.categories & {"simulation", "implementation"}
+                    generator_usage = getattr_static(generator, "usedin", None)
+                    if generator_usage is not None and not isinstance(generator_usage, str):
+                        incomplete(generator, "has an unusable inspection usage hint")
+                        continue
+                    selected.update(
+                        file
+                        for file in matches
+                        if (not purposes or purposes.intersection(file.usedin))
+                        and (generator_usage is None or generator_usage in file.usedin)
+                    )
                     continue
                 usage = flow.usedin
                 if usage is None and flow.category == FlowCategory.SIMULATION:
@@ -223,9 +241,13 @@ def inspection_selection(
     return [file for file in ordered if file in selected], complete
 
 
-def inspection_files(project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None):
+def inspection_files(
+    project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None, *, flow_files=None
+):
     """Select an inspection view using the same selectors as flow and generator plugins."""
-    selected, _ = inspection_selection(project, flow, generators, fileset, include_generator_inputs, file_types)
+    selected, _ = inspection_selection(
+        project, flow, generators, fileset, include_generator_inputs, file_types, flow_files=flow_files
+    )
     return selected
 
 

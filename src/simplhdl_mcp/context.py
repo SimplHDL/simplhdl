@@ -79,6 +79,7 @@ def _build_simpl_arg_parser() -> tuple[argparse.ArgumentParser, Any]:
     ensure_plugins_loaded()
     parser = argparse.ArgumentParser(prog="simpl", add_help=False)
     parser.add_argument("--projectspec", type=Path, help="Project specification file")
+    parser.add_argument("--diagnostic-severity", action="append", default=[], metavar="IDENTIFIER=SEVERITY")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Increase verbosity")
     parser.add_argument(
         "-o",
@@ -206,16 +207,18 @@ def load_project(
                 # FlowInfo describes purposes and tools, not a file-selection contract.
                 _, info = simpl.describe_v1_flow(flow_class, builddir)
                 project._inspection_flow = info if flow else None
-                project._inspection_generators = [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                project._inspection_generators = GeneratorFactory.inspection_generators()
                 project._inspection_generated = should_generate
                 if should_generate:
                     simpl.run_v1_generators(project, builddir, info)
+                if flow:
+                    project._inspection_flow_files = simpl.v1_flow_inspection_files(flow_class, info)
             else:
                 flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
                 generators = (
                     list(GeneratorFactory.get_generators(args, project, builddir))
                     if should_generate
-                    else [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                    else GeneratorFactory.inspection_generators()
                 )
                 # The legacy option generated files without filtering the result.
                 project._inspection_flow = flow_instance if flow else None
@@ -231,6 +234,7 @@ def load_project(
                     generators=project._inspection_generators,
                     include_generator_inputs=not project._inspection_generated,
                     file_types=project._inspection_file_types,
+                    flow_files=getattr(project, "_inspection_flow_files", None),
                 )
 
         return project
