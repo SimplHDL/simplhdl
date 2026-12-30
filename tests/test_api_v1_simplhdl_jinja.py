@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -16,6 +17,7 @@ from simplhdl.project.files import SystemVerilogFile, UsedIn
 from simplhdl_chisel.chisel import ChiselGenerator
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_peakrdl.systemrdl import PeakRdlGenerator
 
 
 def test_bundled_parser_and_generator_render_with_user_mapping_and_source_provenance(tmp_path, monkeypatch):
@@ -358,7 +360,49 @@ def test_template_output_cannot_overwrite_a_project_input(tmp_path, monkeypatch)
     assert original.read_text() == "module original; endmodule\n"
 
 
-@pytest.mark.parametrize("generator,base_type", [(Jinja2Generator, "jinja2file"), (ChiselGenerator, "chiselbuildfile")])
+@pytest.mark.parametrize("alias", ["hardlink", "symlink"])
+def test_info_generate_rejects_output_linked_to_declared_source(tmp_path, monkeypatch, capsys, alias):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module generated; endmodule\n")
+    original = tmp_path / "original.sv"
+    original.write_text("module original; endmodule\n")
+    output = tmp_path / "build/info/jinja2/top.sv"
+    output.parent.mkdir(parents=True)
+    if alias == "hardlink":
+        os.link(original, output)
+    else:
+        output.symlink_to(original)
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [top.sv.j2, original.sv]\n")
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--generate", "--files"],
+    )
+
+    assert main() == 1
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert original.read_text() == "module original; endmodule\n"
+    assert output.read_text() == "module original; endmodule\n"
+    assert template.read_text() == "module generated; endmodule\n"
+
+
+@pytest.mark.parametrize(
+    "generator,base_type",
+    [
+        (Jinja2Generator, "jinja2file"),
+        (ChiselGenerator, "chiselbuildfile"),
+        (PeakRdlGenerator, "systemrdlfile"),
+    ],
+)
 @pytest.mark.parametrize("multiple_parents", [False, True])
 def test_flow_inspection_selects_specialized_generator_inputs_by_usage(
     tmp_path, monkeypatch, capsys, generator, base_type, multiple_parents

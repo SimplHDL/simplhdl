@@ -11,6 +11,14 @@ from simplhdl.utils import jinja2_copy
 logger = logging.getLogger(__name__)
 
 
+def _file_identity(path):
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
 class Jinja2Generator(Generator):
     priority = 100
     # Temporary inspection bridge; the core checks specializations in its registry.
@@ -34,7 +42,8 @@ class Jinja2Generator(Generator):
         if len({path.resolve() for path in destinations}) != len(destinations):
             raise ValueError("Jinja2 templates would generate the same output path")
         protected = {file.path.resolve() for view in ("source", "active") for file in project.files(view=view)}
-        if any(path.resolve() in protected for path in destinations):
+        identities = {identity for path in protected if (identity := _file_identity(path)) is not None}
+        if any(path.resolve() in protected or _file_identity(path) in identities for path in destinations):
             raise ValueError("Jinja2 output would overwrite a project input")
         logger.debug("Running Jinja2 Generator")
         with project.edit():

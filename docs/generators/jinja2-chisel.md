@@ -13,7 +13,8 @@ Any file in the project ending with `.j2` (`Jinja2File`) is processed by `Jinja2
 3. The rendered output replaces the template in the active Project Model, while the source view retains the template.
    The Generator detects the output type using the effective user extension mapping, or records an unknown type when
    no mapping applies. Provenance identifies the template as a partial input list because templates can include other
-   files. Output paths that collide with another output or a Project Model input are rejected before rendering.
+   files. Before rendering, output paths that collide with another output or with a Project Model input, including a
+   hard-link alias, are rejected.
 
 ## Chisel Generator (`simplhdl_chisel`)
 
