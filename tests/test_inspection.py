@@ -27,6 +27,57 @@ from simplhdl_vivado.vivadoflow import VivadoFlow
 from simplhdl_vivado.ipxact import VivadoGenerator
 
 
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("columns", [40, 240])
+def test_xsim_inspection_prints_declared_symlink_path_literally(tmp_path, named_target, columns):
+    source = tmp_path / "actual.sv"
+    source.write_text("module top; endmodule\n")
+    declared = tmp_path / ("a_long_declared_filename_" * 4 + "rtl[bold]:smile:.sv")
+    declared.symlink_to(source)
+    (tmp_path / "project.yml").write_text(
+        '#%SimplAPI=1.0\ntop: top\nfiles: ["' + declared.name + '"]\ntargets: {view: "info --flow xsim --files"}\n'
+    )
+    invocation = ["run", "-t", "view"] if named_target else ["info", "--flow", "xsim", "--files"]
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", *invocation],
+        cwd=tmp_path,
+        env={**os.environ, "COLUMNS": str(columns)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(declared) in result.stdout
+    assert str(source) not in result.stdout
+
+
+@pytest.mark.parametrize("colliding_graph", ["files.png", "filesets.png"])
+def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, colliding_graph):
+    build = tmp_path / "build/info"
+    build.mkdir(parents=True)
+    log = build / "simplhdl.log"
+    (build / colliding_graph).symlink_to(log.name)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--files"],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == (1 if colliding_graph == "files.png" else 0), result.stderr
+    assert not log.read_bytes().startswith(b"\x89PNG")
+    if colliding_graph == "files.png":
+        assert "simplhdl.log" in result.stderr
+    else:
+        assert (build / "files.png").read_bytes().startswith(b"\x89PNG")
+
+
 def test_replace_file_preserves_graph_and_attributes(fileset, design, tmp_path):
     first = File(tmp_path / "first.v")
     source = Jinja2File(tmp_path / "second.sv.j2", usedin=[UsedIn.SIMULATION], order=25, encrypt=True)
