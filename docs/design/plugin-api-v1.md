@@ -60,19 +60,18 @@ the block; queries that require a valid dependency order may fail if the graph i
 interface remains under review.
 
 An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The
-core provides a `project.edit()` context manager for grouped, exclusive model edits. In the default mode, the core
-prepares and validates the model when the block exits; the faster mode defers full validation until after all generators.
+core provides a `project.edit()` context manager for grouped, exclusive model edits. The core prepares the model when an
+outermost edit exits; full validation runs at the lifecycle boundaries described below.
 An exception escaping the edit block fails the run even if a plugin catches it afterward. The core prevents further
 model edits, safely stops or awaits other workers, and retains the traceback. The failed run's model is discarded;
 rollback is not required, and files already written are not automatically rolled back. A generator may use multiple
-outermost edit blocks; each is prepared and validated at exit in the default mode. A no-op generator may omit edits, and
-the core still validates at completion in the default mode. Nested blocks in the same plugin execution share the lock
-and count as the same edit; validation runs when the outermost block exits. An exception escaping an inner block also
-fails the run, even if caught afterward. If validation on edit exit reports an effective error or fatal diagnostic, the
+outermost edit blocks; a no-op generator may omit edits. Nested blocks share the outer edit and prepare when it exits.
+An exception escaping an inner block also fails the run, even if caught afterward. If preparation or full validation
+reports an effective error or fatal diagnostic, the
 core similarly stops accepting further edits and abandons the run, safely stopping or awaiting parallel workers.
-Diagnostics demoted to warnings follow the configured continuation rules. The edit context yields an `EditSession`;
-after the outermost exit its `result` exposes the `ValidationResult`, or `None` when full validation is deferred. Normal
-validation outcomes do not raise exceptions.
+Diagnostics demoted to warnings follow the configured continuation rules. Provisionally, the outer `EditSession.result`
+reports preparation diagnostics only; it is not the full model validation result. Full validation diagnostics are
+available through the run context at lifecycle boundaries.
 The run is marked failed regardless of whether the plugin inspects the result.
 
 A generator author declares a numeric priority without naming other generators; higher values run earlier and the base
@@ -216,13 +215,11 @@ defaults. For settings also supplied by environment or configuration, `context.c
 user-supplied option from an argument-parser default. The exact hook signatures and how non-CLI runs supply a namespace
 remain under review.
 
-By default, the core validates after parsing. For a generator with an edit block, validation at edit exit counts as its
-validation and is not repeated on return; a generator without an edit block is validated at completion. A faster mode
-validates after parsing and once after all generators, before the flow. Preparing the model for later priorities is not
-disabled by the faster mode. Validation uses one stable model state, waiting for an active edit or using a consistent
-snapshot as needed. Validation errors and fatal diagnostics stop progression; warnings do not, unless configuration
-promotes them to errors. Fatal diagnostics cannot be demoted. Separate model-change detection is not required for the
-initial API.
+The core validates after parsing and, by default, after all generators before the flow. The provisional
+`--validate-after-each-generator` debugging option instead validates after each generator, including a no-op generator.
+Both modes prepare the model for later priorities. Validation uses one stable model state, waiting for an active edit or
+using a consistent snapshot as needed. Validation errors and fatal diagnostics stop progression; warnings do not, unless
+configuration promotes them to errors. Fatal diagnostics cannot be demoted.
 
 Validation of model structure does not require every expected generated file to exist during initial parsing. File
 availability is checked when the file is needed. A flow can stage tool-specific copies in its build area if a tool
@@ -711,8 +708,7 @@ minimum, review the interface against these scenarios:
     vendor-specific dependency.
 90. The core invokes each enabled generator according to priority; equal-priority generators may run in parallel, and a
     generator with no work returns without making changes.
-91. By default, edit-exit validation counts for the generator; a generator without an edit block is validated at
-    completion. The faster mode validates after all generators and before the flow.
+91. By default, full model validation runs after all generators; debugging mode validates after each generator.
 92. Generators receive distinct default directories under the flow build directory and can access the shared directory.
 93. The generator hook receives its own output directory and accesses the shared flow directory through `FlowInfo`.
 94. Generator authors can indicate a default early or late order without naming other generators; users can configure
@@ -725,20 +721,17 @@ minimum, review the interface against these scenarios:
 99. An exception escaping an edit block fails the run even if caught afterward; no subsequent generator or flow can
     commit model changes, and the traceback is retained.
 100. Model reads by other plugins do not observe half-finished edits; separate reads may see different completed edits.
-101. A generator may use multiple outermost edit blocks; a no-op generator may omit edits and is still validated at
-     completion in the default mode.
+101. A generator may use multiple outermost edit blocks; a no-op generator may omit edits.
 102. Plugin model mutations outside `project.edit()` are rejected; read-only queries need no edit block.
-103. Nested edit blocks in the same plugin execution share the lock, count as one edit, and validate on outermost exit.
+103. Nested edit blocks share the outer edit and prepare the model on outermost exit.
 104. An exception escaping an inner edit block fails the run even if it is caught afterward.
 105. A plugin can query its own changes inside an edit block; a query requiring valid dependency order can fail if the
      graph is temporarily invalid.
-106. An effective error or fatal diagnostic on edit exit prevents further model edits and abandons the run; parallel
+106. An effective error or fatal diagnostic during preparation or validation prevents further model edits; parallel
      workers are safely stopped or awaited.
-107. After an edit, its session exposes the validation result, or `None` when full validation is deferred; the core
-     marks the run failed regardless of whether the plugin inspects the result.
-108. Edit-exit validation is not repeated when the generator returns; a generator without an edit block is validated
-     at completion in the default mode.
-109. Validation uses one stable model state, including when a no-op generator finishes during another generator's edit.
+107. Provisionally, an outer edit session exposes preparation diagnostics, not the full model validation result.
+108. Debugging mode validates after every generator, including a no-op generator.
+109. Validation uses one stable model state, including when a generator finishes during another worker's edit.
 110. Generators produce new files in their own output directories without modifying original source files; replacing an
      active model reference does not modify or delete its input file.
 111. Generators can report partial or unknown input provenance, and incomplete information is identified as such.

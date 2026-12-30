@@ -51,9 +51,8 @@ class Simplhdl:
                 fileset = parser.parse(spec_path, project, self.args)
                 project.defaultDesign.add_fileset(fileset)
         if isinstance(parser, V1Parser):
-            if not self.project_view.validated_edits:
-                self.project_view.validate()
-                self.context.check_diagnostics()
+            self.project_view.validate()
+            self.context.check_diagnostics()
         else:
             with self.project_view.legacy_execution():
                 project.elaborate()
@@ -110,7 +109,7 @@ class Simplhdl:
                     target_flow.args, project, target_flow.builddir, context=self.context
                 )
                 if getattr(self.args, "generate", False):
-                    with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+                    with self.project_view.generation(debug=getattr(self.args, "validate_after_each_generator", False)):
                         flow.generators = list(generators)
                         self._run_generators(target_flow, flow.generators)
                 else:
@@ -134,7 +133,13 @@ class Simplhdl:
             flow_args = self.args.flow_args
             if flow_args and flow_args[0] == "--":
                 flow_args = flow_args[1:]
-            global_names = ("projectspec", "outputdir", "verbose", "diagnostic_severity", "defer_model_validation")
+            global_names = (
+                "projectspec",
+                "outputdir",
+                "verbose",
+                "diagnostic_severity",
+                "validate_after_each_generator",
+            )
             namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
             args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
             for name in global_names:
@@ -147,7 +152,7 @@ class Simplhdl:
             self.run_prepared_flow(project, builddir)
 
     def run_generators(self, flow, generators=None):
-        with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+        with self.project_view.generation(debug=getattr(self.args, "validate_after_each_generator", False)):
             self._run_generators(flow, generators)
 
     def _run_generators(self, flow, generators=None):
@@ -167,8 +172,9 @@ class Simplhdl:
                     continue
                 generator.run(flow)
                 try:
-                    flow.project.elaborate()
-                    flow.project.validate()
+                    self.project_view.prepare()
+                    self.project_view.check_healthy()
+                    self.project_view.generator_completed()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
         with self.project_view.legacy_execution():
@@ -177,15 +183,12 @@ class Simplhdl:
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
-        deferred = getattr(self.args, "defer_model_validation", False)
         config = plugin_config(self.context, "generator", generator.name)
-        with plugin_errors(self.context), self.project_view.generator_execution() as execution:
+        with plugin_errors(self.context):
             generator.run(self.context, config, self.project_view, info, generator_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
-        if not execution["edits"] and not deferred:
-            self.project_view.validate()
-            self.context.check_diagnostics()
+        self.project_view.generator_completed()
 
     def run_v1_flow(self, flow_class, project, builddir):
         with plugin_errors(self.context):
@@ -198,7 +201,7 @@ class Simplhdl:
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
-        with self.project_view.generation(deferred=getattr(self.args, "defer_model_validation", False)):
+        with self.project_view.generation(debug=getattr(self.args, "validate_after_each_generator", False)):
             self._run_v1_generators(project, info, builddir)
         config = plugin_config(self.context, "flow", self.args.flow)
         with plugin_errors(self.context):
@@ -235,5 +238,6 @@ class Simplhdl:
                 with self.project_view.legacy_execution():
                     if generator.supported_file_types is None or generator.get_files(legacy_flow):
                         generator.run(legacy_flow)
-                    project.elaborate()
-                    project.validate()
+                    self.project_view.prepare()
+                    self.project_view.check_healthy()
+                    self.project_view.generator_completed()

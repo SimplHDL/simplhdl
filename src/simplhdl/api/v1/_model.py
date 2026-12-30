@@ -9,7 +9,7 @@ from collections.abc import MutableMapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
-from threading import RLock, get_ident, local
+from threading import RLock, get_ident
 from types import MappingProxyType
 
 import networkx as nx
@@ -343,13 +343,11 @@ class ProjectView(Project):
         self._editing = False
         self._edit_owner = None
         self._lock = RLock()
-        self._execution = local()
-        self._deferred_generators = 0
+        self._generation = None
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
         self._warned_duplicates = set()
-        self.validated_edits = 0
 
     @property
     @_stable_read
@@ -652,34 +650,35 @@ class ProjectView(Project):
                 raise
 
     @contextmanager
-    def generation(self, *, deferred=False):
-        """Apply the run's validation mode throughout Generator dispatch."""
-        if deferred:
-            with self._lock:
-                self._deferred_generators += 1
+    def generation(self, *, debug=False):
+        """Validate at stable Generator boundaries and before leaving generation."""
+        state = {"debug": debug, "revision": 0, "validated_revision": None}
+        with self._lock:
+            previous = self._generation
+            self._generation = state
         completed = False
         try:
             yield
             completed = True
         finally:
-            if deferred:
-                with self._lock:
-                    try:
-                        if completed:
-                            self.check_healthy()
+            with self._lock:
+                try:
+                    if completed:
+                        self.check_healthy()
+                        if not debug or state["validated_revision"] != state["revision"]:
                             self.validate()
                             self.check_healthy()
-                    finally:
-                        self._deferred_generators -= 1
+                finally:
+                    self._generation = previous
 
-    @contextmanager
-    def generator_execution(self):
-        state = {"edits": 0}
-        self._execution.generator = state
-        try:
-            yield state
-        finally:
-            del self._execution.generator
+    def generator_completed(self):
+        with self._lock:
+            self.check_healthy()
+            state = self._generation
+            if state is not None and state["debug"]:
+                self.validate()
+                self.check_healthy()
+                state["validated_revision"] = state["revision"]
 
     @contextmanager
     def edit(self):
@@ -688,22 +687,15 @@ class ProjectView(Project):
                 raise ProjectError("A failed project cannot be edited")
             outermost = not self._editing
             if outermost:
-                state = getattr(self._execution, "generator", None)
-                if state is not None:
-                    state["edits"] += 1
                 self._editing = True
                 self._edit_owner = get_ident()
             try:
                 session = _EditSession()
                 yield session
                 if outermost and not self._failed and not self._context.diagnostics.failed:
-                    if self._deferred_generators:
-                        self.prepare()
-                    else:
-                        session._result = self.validate()
-                        self.validated_edits += 1
-                        if not session.result.can_continue:
-                            self._failed = True
+                    session._result = self.prepare()
+                    if self._generation is not None:
+                        self._generation["revision"] += 1
             except BaseException as exc:
                 self._failed = True
                 if not any(item.cause is exc for item in self._context.diagnostics.diagnostics):
@@ -742,13 +734,46 @@ class ProjectView(Project):
 
     @_stable_read
     def prepare(self):
+        diagnostics = []
         try:
             for design in self._core._designs:
                 design.validate_filesets()
             self._core.elaborate()
         except ProjectError as exc:
             self._failed = True
-            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), cause=exc)
+            diagnostics.append(
+                self._context.diagnostics.emit(
+                    "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc), cause=exc
+                )
+            )
+        return ValidationResult(diagnostics)
+
+    def _validation_locations(self, exc):
+        locations = []
+        if isinstance(exc, ProjectCycleError):
+            for obj in exc.objects:
+                if isinstance(obj, CoreFileset):
+                    locations.append(
+                        DiagnosticLocation(
+                            model_object=_Fileset(self, obj), source_location=getattr(obj, "_source_location", None)
+                        )
+                    )
+                elif isinstance(obj, File):
+                    locations.append(
+                        DiagnosticLocation(
+                            model_object=_Reference(self, obj), source_location=getattr(obj, "_source_location", None)
+                        )
+                    )
+            if exc.objects and isinstance(exc.objects[0], CoreFileset):
+                cycle = (*exc.objects, exc.objects[0])
+                graph = self._core.defaultDesign._filesets
+                for first, second in zip(cycle, cycle[1:]):
+                    for location in graph[first][second].get("source_locations", ()):
+                        locations.append(DiagnosticLocation(source_location=location))
+            elif exc.objects and isinstance(exc.objects[0], File):
+                cycle = (*exc.objects, exc.objects[0])
+                locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
+        return locations
 
     @_stable_read
     def validate(self):
@@ -789,34 +814,10 @@ class ProjectView(Project):
                     )
             diagnostics.extend(self._warn_compilation_overrides())
         except ProjectError as exc:
-            locations = []
-            if isinstance(exc, ProjectCycleError):
-                for obj in exc.objects:
-                    if isinstance(obj, CoreFileset):
-                        locations.append(
-                            DiagnosticLocation(
-                                model_object=_Fileset(self, obj),
-                                source_location=getattr(obj, "_source_location", None),
-                            )
-                        )
-                    elif isinstance(obj, File):
-                        locations.append(
-                            DiagnosticLocation(
-                                model_object=_Reference(self, obj),
-                                source_location=getattr(obj, "_source_location", None),
-                            )
-                        )
-                if exc.objects and isinstance(exc.objects[0], CoreFileset):
-                    cycle = (*exc.objects, exc.objects[0])
-                    graph = self._core.defaultDesign._filesets
-                    for first, second in zip(cycle, cycle[1:]):
-                        for location in graph[first][second].get("source_locations", ()):
-                            locations.append(DiagnosticLocation(source_location=location))
-                elif exc.objects and isinstance(exc.objects[0], File):
-                    cycle = (*exc.objects, exc.objects[0])
-                    locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
             diagnostics.append(
-                self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
+                self._context.diagnostics.emit(
+                    "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc)
+                )
             )
         return ValidationResult(diagnostics)
 

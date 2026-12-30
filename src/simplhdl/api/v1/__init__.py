@@ -702,12 +702,13 @@ class ValidationResult:
 class EditSession:
     """The result of a grouped Project Model edit.
 
-    The result becomes available after the outermost edit block exits when validation is enabled. It is None while
-    validation has not yet run or when full validation is deferred to the end of generation. A failed result marks the
-    run failed whether or not a plugin inspects it.
+    Provisionally, the result records preparation diagnostics after an outermost edit. It is not a full Project Model
+    validation result. It is None before outermost exit, for a nested session, or when preparation did not run. A failed
+    preparation marks the run failed whether or not a plugin inspects the result. Full validation diagnostics are
+    reported through the run context at the configured lifecycle boundaries.
 
     Attributes:
-        result: Validation result for the completed edit, or None when not yet available or deferred.
+        result: Provisional preparation result, or None when preparation has not run for this session.
     """
 
     result: ValidationResult | None
@@ -1203,9 +1204,9 @@ class Project:
     rules. A successful recognition identifies the discovered specification, and the core passes that same result to
     the parser rather than requiring it to discover the specification again. A parser populates the core-created
     project directly and returns no root fileset. The core prepares and validates the model after parsing. By default,
-    validation at edit exit counts as that generator's validation; a generator without an edit block is validated at
-    completion. The provisional CLI option --defer-model-validation defers full generator validation until all
-    generators finish, while still preparing after edits. Generators at the same priority
+    full validation runs after all generators, before the flow. The provisional CLI option
+    --validate-after-each-generator enables full validation after every generator for debugging. Edits are prepared on
+    outermost exit in both modes. Generators at the same priority
     may run in parallel. The core serializes plugin mutations of the shared model, prevents other plugins' reads from
     observing half-finished edits, and validates against one stable model state. The core provides a reusable check for
     a flow's final compile plan and returns structured diagnostics. Flows remain responsible for tool-specific checks.
@@ -1297,14 +1298,12 @@ class Project:
         Plugins must use this context for model mutations; the core rejects plugin mutations outside an edit block.
         Read-only queries do not require one. This is a model-safety rule, not a restriction on plugin roles.
 
-        In the default validation mode, the core prepares and validates the model when the edit block exits. The faster
-        mode defers full validation until after all generators. A generator may use multiple outermost edit blocks;
-        each is prepared and validated at exit in the default mode, without repeating that validation on return. A
-        generator with no edits may omit the block, and the core still validates at completion in the default mode.
-        Validation uses one stable model state, waiting for an active edit or using a consistent snapshot as needed.
-        Nested edit blocks in the same plugin execution share the lock, count as the same edit, and validate only when
-        the outermost block exits. After the outermost exit, the edit session exposes its ValidationResult; when full
-        validation is deferred, the result is None. Normal validation outcomes do not raise exceptions.
+        The core prepares the model when the outermost block exits. Full model validation runs after parsing and, by
+        default, after all generators. An optional debugging mode validates after each generator, including no-op
+        generators. A generator may use multiple outermost edit blocks. Validation uses one stable model state, waiting
+        for an active edit or using a consistent snapshot as needed. Nested edit blocks share the outer edit and prepare
+        only when it exits. Provisionally, the outer edit session's result describes preparation only, not full model
+        validation. Full validation diagnostics are reported through the run context at the lifecycle boundary.
 
         Other plugins' model reads do not observe a half-finished edit. The core can block reads or provide consistent
         snapshots; plugins do not manage read locks themselves. Separate reads may see different completed edits.
@@ -1314,7 +1313,7 @@ class Project:
         An exception escaping any edit block, including a nested block, fails the run even if a plugin catches it later.
         The core prevents further model edits, safely stops or awaits other workers, and retains the traceback. The
         failed run's model is discarded; rollback is not required, and files already written are not automatically
-        rolled back. If validation on edit exit reports an effective error or fatal diagnostic, the core similarly
+        rolled back. If preparation or full validation reports an effective error or fatal diagnostic, the core similarly
         stops accepting further edits and abandons the run, safely stopping or awaiting parallel workers. Diagnostics
         demoted to warnings follow the configured continuation rules.
 

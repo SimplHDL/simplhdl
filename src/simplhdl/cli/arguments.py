@@ -117,7 +117,7 @@ def parse_arguments(
     )
     parser.add_argument("--projectspec", type=Path, help="Project specification file")
     parser.add_argument(
-        "--defer-model-validation", action="store_true", help="Defer full Generator model validation until generation ends"
+        "--validate-after-each-generator", action="store_true", help="Debug: validate the model after each Generator"
     )
     parser.add_argument(
         "--diagnostic-severity",

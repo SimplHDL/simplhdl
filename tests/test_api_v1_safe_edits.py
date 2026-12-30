@@ -272,9 +272,7 @@ def test_caught_inactive_reference_failure_stops_subsequent_edits(tmp_path, monk
         def run(self, context, config, project, flow, generator_dir):
             old = project.files()[0]
             with project.edit():
-                project.add_generated_file(
-                    generator_dir / "new.sv", fileset=old.fileset, file_type=None, replaces=old
-                )
+                project.add_generated_file(generator_dir / "new.sv", fileset=old.fileset, file_type=None, replaces=old)
                 with pytest.raises(ProjectError, match="inactive"):
                     project.update_file(old, library="other")
                 with pytest.raises(ProjectError):
@@ -293,7 +291,7 @@ def test_caught_inactive_reference_failure_stops_subsequent_edits(tmp_path, monk
     assert any("inactive" in diagnostic.message and diagnostic.severity == "fatal" for diagnostic in events)
 
 
-def test_deferred_generator_validation_still_checks_before_flow(tmp_path, monkeypatch):
+def test_final_generator_validation_still_checks_before_flow(tmp_path, monkeypatch):
     events = []
 
     class TestParser(Parser):
@@ -320,16 +318,17 @@ def test_deferred_generator_validation_still_checks_before_flow(tmp_path, monkey
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            pytest.fail("deferred errors must stop the flow")
+            pytest.fail("validation errors must stop the flow")
 
     install_plugins(
         monkeypatch,
         tmp_path,
         {"parser": TestParser, "first": InvalidGenerator, "later": LaterGenerator, "test": TestFlow},
     )
-    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
     assert main() == 1
-    assert events == [None, "later"]
+    result, event = events
+    assert result.can_continue and not result.diagnostics
+    assert event == "later"
 
 
 def test_failed_edit_rejects_a_waiting_peer(tmp_path, monkeypatch):
@@ -412,8 +411,8 @@ def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monk
     assert state["observed"] == "complete"
 
 
-def test_target_preserves_deferred_validation_mode(tmp_path, monkeypatch):
-    results = []
+def test_target_preserves_debug_validation_mode(tmp_path, monkeypatch):
+    events = []
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -422,30 +421,43 @@ def test_target_preserves_deferred_validation_mode(tmp_path, monkeypatch):
         def parse(self, context, config, project, spec_path):
             with project.edit():
                 project.add_target("smoke", flow="test", cwd=tmp_path)
+                project.get_or_create_fileset(source_id="shared", name="inputs", library="work")
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             with project.edit() as edit:
-                project.defines["ready"] = True
-            results.append(edit.result)
+                project.get_or_create_fileset(source_id="shared", name="inputs", library="other")
+            assert edit.result.can_continue
+            events.append("first")
+
+    class LaterGenerator(Generator):
+        priority = 0
+
+        def run(self, context, config, project, flow, generator_dir):
+            events.append("later")
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            assert project.defines["ready"] is True
+            pytest.fail("debug validation must stop the flow")
 
-    spec = install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    monkeypatch.setattr(
-        sys, "argv", ["simpl", "--projectspec", str(spec), "--defer-model-validation", "run", "-t", "smoke"]
+    spec = install_plugins(
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "generator": TestGenerator, "later": LaterGenerator, "test": TestFlow},
     )
-    assert main() is None
-    assert results == [None]
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "--validate-after-each-generator", "run", "-t", "smoke"]
+    )
+    assert main() == 1
+    assert events == ["first"]
 
 
-def test_edit_validation_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):
+def test_preparation_result_does_not_claim_later_validation_diagnostics(tmp_path, monkeypatch):
     validating, reported = Event(), Event()
+    state = {}
     results = []
 
     class TestParser(Parser):
@@ -458,6 +470,8 @@ def test_edit_validation_result_excludes_another_workers_diagnostic(tmp_path, mo
 
         def parse(self, context, config, project, spec_path):
             original_sink = context.diagnostics.sink
+            state["context"] = context
+            state["original_sink"] = original_sink
 
             def sink(diagnostic):
                 if diagnostic.identifier == "simplhdl.order_override":
@@ -474,30 +488,34 @@ def test_edit_validation_result_excludes_another_workers_diagnostic(tmp_path, mo
                     reported.set()
 
             context.diagnostics.sink = sink
-            try:
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    worker = pool.submit(peer)
-                    with project.edit() as edit:
-                        fileset = project.add_fileset("inputs")
-                        fileset.add_file(tmp_path / "first.txt", order=90)
-                        fileset.add_file(tmp_path / "second.txt", order=10)
-                    worker.result(timeout=5)
-                results.append((edit.result, tuple(context.diagnostics.diagnostics)))
-            finally:
-                context.diagnostics.sink = original_sink
+            state["worker"] = state["pool"].submit(peer)
+            with project.edit() as edit:
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(tmp_path / "first.txt", order=90)
+                fileset.add_file(tmp_path / "second.txt", order=10)
+            results.append(edit.result)
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            pass
+            state["worker"].result(timeout=5)
+            results.append(tuple(context.diagnostics.diagnostics))
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
-    assert main() is None
-    result, all_diagnostics = results[0]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        state["pool"] = pool
+        try:
+            assert main() is None
+        finally:
+            validating.set()
+            reported.set()
+            if "context" in state:
+                state["context"].diagnostics.sink = state["original_sink"]
+    result, all_diagnostics = results
     assert result.can_continue
-    assert [item.identifier for item in result.diagnostics] == ["simplhdl.order_override"]
+    assert not result.diagnostics
     assert {item.identifier for item in all_diagnostics} == {"simplhdl.order_override", "example.peer"}
 
 
@@ -557,7 +575,8 @@ def test_generator_workers_can_make_multiple_outer_edits(tmp_path, monkeypatch):
     assert all(result.can_continue and not result.diagnostics for result in results)
 
 
-def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_generator_worker_edits_prepare_in_both_validation_modes(tmp_path, monkeypatch, debug):
     results = []
 
     class TestParser(Parser):
@@ -590,12 +609,15 @@ def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypat
             assert edit.result.can_continue
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     assert main() is None
-    assert results == [None, None]
+    assert len(results) == 2
+    assert all(result.can_continue and not result.diagnostics for result in results)
 
 
-def test_deferred_mode_covers_edits_between_generator_hooks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_edits_between_generator_hooks_are_prepared(tmp_path, monkeypatch, debug):
     allow_worker = Event()
     captured = {}
     results = []
@@ -644,17 +666,20 @@ def test_deferred_mode_covers_edits_between_generator_hooks(tmp_path, monkeypatc
         tmp_path,
         {"parser": TestParser, "first": FirstGenerator, "second": SecondGenerator, "test": TestFlow},
     )
-    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=1) as pool:
         captured["pool"] = pool
         try:
             assert main() is None
         finally:
             allow_worker.set()
-    assert results == [None, None]
+    assert len(results) == 2
+    assert all(result.can_continue and not result.diagnostics for result in results)
 
 
-def test_deferred_generation_includes_inspection_generator_construction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_inspection_generator_construction_can_prepare_edits(tmp_path, monkeypatch, debug):
     allow_worker = Event()
     captured = {}
     results = []
@@ -700,7 +725,6 @@ def test_deferred_generation_includes_inspection_generator_construction(tmp_path
             str(spec),
             "-o",
             str(tmp_path / "build"),
-            "--defer-model-validation",
             "info",
             "--flow",
             "legacy",
@@ -708,16 +732,19 @@ def test_deferred_generation_includes_inspection_generator_construction(tmp_path
             "--generate",
         ],
     )
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=1) as pool:
         captured["pool"] = pool
         try:
             assert main() is None
         finally:
             allow_worker.set()
-    assert results == [None]
+    assert len(results) == 1 and results[0].can_continue and not results[0].diagnostics
 
 
-def test_deferred_final_validation_waits_for_an_admitted_edit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_generator_boundary_validation_waits_for_an_admitted_edit(tmp_path, monkeypatch, debug):
     opened, returning, release = Event(), Event(), Event()
     captured = {}
     results = []
@@ -748,14 +775,15 @@ def test_deferred_final_validation_waits_for_an_admitted_edit(tmp_path, monkeypa
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            pytest.fail("the deferred validation error must stop the flow")
+            pytest.fail("the validation error must stop the flow")
 
     def release_worker():
         assert returning.wait(5)
         release.set()
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=2) as pool:
         captured["pool"] = pool
         controller = pool.submit(release_worker)
@@ -766,11 +794,11 @@ def test_deferred_final_validation_waits_for_an_admitted_edit(tmp_path, monkeypa
             release.set()
         captured["worker"].result(timeout=5)
         controller.result(timeout=5)
-    assert results == [None]
+    assert len(results) == 1 and results[0].can_continue and not results[0].diagnostics
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_edits_prepare_dependencies_before_the_next_generator(tmp_path, monkeypatch, deferred):
+@pytest.mark.parametrize("debug", [False, True])
+def test_edits_prepare_dependencies_before_the_next_generator(tmp_path, monkeypatch, debug):
     results = []
 
     class TestParser(Parser):
@@ -810,24 +838,15 @@ def test_edits_prepare_dependencies_before_the_next_generator(tmp_path, monkeypa
         tmp_path,
         {"parser": TestParser, "first": FirstGenerator, "second": SecondGenerator, "test": TestFlow},
     )
-    if deferred:
-        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     assert main() is None
-    if deferred:
-        assert results == [None]
-    else:
-        assert results[0].can_continue and not results[0].diagnostics
+    assert results[0].can_continue and not results[0].diagnostics
 
 
-@pytest.mark.parametrize(
-    "edit_kind",
-    [
-        "none",
-        "hook",
-        pytest.param("worker", marks=pytest.mark.xfail(strict=True, reason="Worker edit attribution is unresolved")),
-    ],
-)
-def test_generator_completion_validation_distinguishes_edits(tmp_path, monkeypatch, edit_kind):
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("edit_kind", ["none", "hook", "worker"])
+def test_generator_boundary_validation_is_independent_of_edits(tmp_path, monkeypatch, edit_kind, debug):
     original = tmp_path / "original.sv"
     other = tmp_path / "other.sv"
     original.write_text("original")
@@ -871,7 +890,7 @@ def test_generator_completion_validation_distinguishes_edits(tmp_path, monkeypat
                         pool.submit(worker).result(timeout=5)
                 else:
                     worker()
-            # An external filesystem change makes a repeated validation observable.
+            # An external filesystem change is observable at the validation boundary.
             change_requested.set()
             assert changed.wait(5)
 
@@ -883,6 +902,8 @@ def test_generator_completion_validation_distinguishes_edits(tmp_path, monkeypat
             results.append([item.identifier for item in context.diagnostics.diagnostics])
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=1) as pool:
         external_change = pool.submit(retarget_source)
         try:
@@ -893,12 +914,13 @@ def test_generator_completion_validation_distinguishes_edits(tmp_path, monkeypat
     if edit_kind != "none":
         edit_result, diagnostics = results
         assert edit_result.can_continue and not edit_result.diagnostics
-        assert diagnostics == []
+        assert diagnostics == ["simplhdl.duplicate_reference"]
     else:
         assert results == [["simplhdl.duplicate_reference"]]
 
 
-def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("debug", [False, True])
+def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, monkeypatch, debug):
     original = tmp_path / "original.sv"
     other = tmp_path / "other.sv"
     original.write_text("original")
@@ -952,6 +974,8 @@ def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, mon
             observed.extend(item.identifier for item in context.diagnostics.diagnostics)
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=2) as pool:
         captured["pool"] = pool
         external_change = pool.submit(retarget_source)
