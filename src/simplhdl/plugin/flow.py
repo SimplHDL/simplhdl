@@ -106,7 +106,9 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
         for generator in generators:
             if isinstance(generator, V1Generator):
                 # V1 generators decide their own inputs at run time, so preserve a conservative view.
-                selected.update(ordered)
+                # A migrated plugin can provide a temporary legacy inspection adapter.
+                adapter = getattr(generator, "legacy_inspection_accepts", None)
+                selected.update(ordered if adapter is None else (file for file in ordered if adapter(file, flow)))
             elif generator.supported_file_types is not None:
                 selected.update(generator.get_files(flow, fileset))
     return [file for file in ordered if file in selected]

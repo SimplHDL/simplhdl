@@ -297,6 +297,31 @@ class ProjectView(Project):
         return self._core.name
 
     @property
+    def part(self):
+        return self._core.part
+
+    @part.setter
+    def part(self, value):
+        self._require_edit()
+        if value is not None and not isinstance(value, str):
+            raise ProjectError("Project part must be a string or None")
+        self._core.part = value
+
+    @property
+    def top_levels(self):
+        return list(self._core.defaultDesign.toplevels)
+
+    @top_levels.setter
+    def top_levels(self, value):
+        self._require_edit()
+        if isinstance(value, str):
+            raise ProjectError("Top levels must be a sequence of strings")
+        tops = list(value)
+        if any(not isinstance(top, str) for top in tops):
+            raise ProjectError("Top levels must be a sequence of strings")
+        self._core.defaultDesign.toplevels = tops
+
+    @property
     def defines(self):
         return _Settings(self, self._core.defines)
 

@@ -7,7 +7,7 @@ from simplhdl import Project
 from simplhdl.plugin import FlowTools, ImplementationFlow
 from simplhdl.utils import sh
 
-from ..quartusflow import QuartusFlow
+from ..quartusflow import LegacyQuartusFlow as QuartusFlow
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)

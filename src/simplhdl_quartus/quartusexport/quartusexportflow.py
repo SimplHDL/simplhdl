@@ -25,7 +25,7 @@ from simplhdl.project.files import (
 )
 from simplhdl_encrypt.encrypt.encryptflow import encrypt
 
-from ..quartusflow import QuartusFlow
+from ..quartusflow import LegacyQuartusFlow as QuartusFlow
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
