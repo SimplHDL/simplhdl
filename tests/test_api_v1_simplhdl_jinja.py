@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import sys
+from importlib.metadata import EntryPoint
+from pathlib import Path
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import Flow, FlowInfo, Parser
+from simplhdl.plugin.flow import FlowBase, FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserFactory
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_jinja2.jinja2 import Jinja2Generator
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+
+
+def test_bundled_parser_and_generator_render_with_user_mapping_and_source_provenance(tmp_path, monkeypatch):
+    template = tmp_path / "design.custom.j2"
+    template.write_text("module {{ 'example' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles:\n  - design.custom.j2\n")
+    config = tmp_path / "config.toml"
+    config.write_text('[file_types.extensions]\n".custom" = "systemverilogfile"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+    seen = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            (output,) = project.files()
+            (source,) = project.files(view="source")
+            assert source.path == template
+            assert output.path.name == "design.custom"
+            assert output.path.read_text() == "module example; endmodule"
+            assert output.file_type == "systemverilogfile"
+            assert output.generated
+            assert [ref.path for ref in output.inputs] == [template]
+            assert not output.inputs_complete
+            seen.append(True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert seen == [True]
+    assert template.read_text() == "module {{ 'example' }}; endmodule\n"
+
+
+def test_bundled_parser_uses_selected_spec_context_and_runs_named_v1_target(tmp_path, monkeypatch):
+    selected = tmp_path / "selected"
+    actual = tmp_path / "actual"
+    selected.mkdir()
+    actual.mkdir()
+    (actual / "project.yml").write_text(
+        '#%SimplAPI=1.0\ndependencies: [child.yml]\nfiles: [top.custom]\n'
+        'defines: {ROOT: yes}\ntargets: {smoke: "inspect --message hello"}\n'
+    )
+    (selected / "project.yml").symlink_to(actual / "project.yml")
+    (selected / "child.yml").write_text(
+        "#%SimplAPI=1.0\nlibrary: childlib\nfiles: [child.v]\nparameters: {WIDTH: 8}\n"
+    )
+    (selected / "child.v").write_text("module child; endmodule")
+    (selected / "top.custom").write_text("module top; endmodule")
+    config = tmp_path / "config.toml"
+    config.write_text('[file_types.extensions]\n".custom" = "systemverilogfile"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+    seen = []
+
+    class Inspect(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--message")
+
+        def describe(self, context, config, project, build_dir):
+            assert context.cli.args.message == "hello"
+            assert Path.cwd() == selected
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            child, top = project.files()
+            assert (child.path, child.library) == (selected / "child.v", "childlib")
+            assert (top.path, top.file_type) == (selected / "top.custom", "systemverilogfile")
+            assert project.parameters["WIDTH"] == 8
+            assert project.defines["ROOT"] is True
+            seen.append(True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(selected / "project.yml"), "-o", str(tmp_path / "build"), "run", "-t", "smoke"],
+    )
+
+    assert main() is None
+    assert seen == [True]
+
+
+def test_root_project_identity_and_hdl_settings_reach_v1_flow(tmp_path, monkeypatch):
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        '#%SimplAPI=1.0\nproject: demo\npart: xc7z007sclg225-2\ntop: "top glbl"\n'
+        'defines: {FEATURE: 1}\nparameters: {WIDTH: 32}\ngenerics: {SIZE: 16}\nplusargs: {TEST: smoke}\n'
+    )
+    seen = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert project.name == "demo"
+            assert project.part == "xc7z007sclg225-2"
+            assert list(project.top_levels) == ["top", "glbl"]
+            assert dict(project.defines) == {"FEATURE": 1}
+            assert dict(project.parameters) == {"WIDTH": 32}
+            assert dict(project.generics) == {"SIZE": 16}
+            assert dict(project.plusargs) == {"TEST": "smoke"}
+            seen.append(True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert seen == [True]
+
+
+def test_root_project_identity_is_shared_with_legacy_flow(tmp_path, monkeypatch):
+    spec = tmp_path / "project.yml"
+    spec.write_text('#%SimplAPI=1.0\nproject: demo\npart: device\ntop: "top glbl"\n')
+    seen = []
+
+    class Inspect(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("inspect")
+
+        def run(self):
+            seen.append((self.project.name, self.project.part, self.project.defaultDesign.toplevels))
+
+    classes = {"simplhdl_parser": SimplHdlParser, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert seen == [("demo", "device", ["top", "glbl"])]
+
+
+def test_generator_renders_only_templates_for_selected_flow_and_keeps_unknown_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEST_HDL_MODULE", "my_module")
+    sim = tmp_path / "sim.unusual.j2"
+    impl = tmp_path / "impl.sv.j2"
+    sim.write_text("module {{ os.environ['TEST_HDL_MODULE'] }}; endmodule\n")
+    impl.write_text("module impl; endmodule\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(sim, usage="simulation")
+                fileset.add_file(impl, usage="implementation")
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            output, untouched = project.files()
+            assert output.path.name == "sim.unusual"
+            assert output.path.read_text() == "module my_module; endmodule"
+            assert output.file_type is None
+            assert output.usage == {"simulation"}
+            assert untouched.path == impl and not untouched.generated
+            seen.append(True)
+
+    classes = {"parser": Inputs, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert seen == [True]
+
+
+def test_shared_spec_is_a_dependency_of_each_parent(tmp_path, monkeypatch):
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ndependencies: [left.yml, right.yml]\n")
+    for parent in ("left", "right"):
+        (tmp_path / f"{parent}.yml").write_text(
+            f"#%SimplAPI=1.0\ndependencies: [shared.yml]\nfiles: [{parent}.v]\n"
+        )
+        (tmp_path / f"{parent}.v").write_text(f"module {parent}; endmodule")
+    (tmp_path / "shared.yml").write_text("#%SimplAPI=1.0\nfiles: [shared.v]\n")
+    (tmp_path / "shared.v").write_text("module shared; endmodule")
+    seen = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            names = [ref.path.name for ref in project.files()]
+            assert sorted(names) == ["left.v", "right.v", "shared.v"]
+            assert names.index("shared.v") < names.index("left.v")
+            assert names.index("shared.v") < names.index("right.v")
+            seen.append(True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(tmp_path / "project.yml"), "-o", str(tmp_path / "build"), "inspect"],
+    )
+
+    assert main() is None
+    assert seen == [True]

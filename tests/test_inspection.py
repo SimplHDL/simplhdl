@@ -22,7 +22,6 @@ from simplhdl.project.files import (
     VivadoXciFile,
 )
 from simplhdl.project.fileset import FileOrder
-from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_quartus.spd import QuartusGenerator
 from simplhdl_quartus.quartusflow import QuartusFlow
 from simplhdl_vivado.vivadoflow import VivadoFlow
@@ -54,23 +53,6 @@ def test_replace_rejects_existing_file(fileset, tmp_path):
     fileset.add_file(second)
     with pytest.raises(ValueError, match="already in the project"):
         fileset.replace_file(first, second)
-
-
-def test_generator_selection_and_templating(fileset, project, tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_HDL_MODULE", "my_module")
-    path = tmp_path / "top.sv.j2"
-    path.write_text("module {{ os.environ['TEST_HDL_MODULE'] }}; endmodule\n")
-    source = Jinja2File(path, usedin=[UsedIn.SIMULATION])
-    fileset.add_file(source)
-    flow = Namespace(category=FlowCategory.SIMULATION)
-    gen = Jinja2Generator("jinja2", Namespace(), project, tmp_path / "out")
-    assert gen.get_files(flow) == [source]
-    assert gen.get_files(Namespace(category=FlowCategory.IMPLEMENTATION)) == []
-    gen.run(flow)
-    generated = fileset.files()[0]
-    assert isinstance(generated, SystemVerilogFile)
-    assert generated.parent_file is source and generated.generated
-    assert generated.path.read_text() == "module my_module; endmodule"
 
 
 def test_generator_priority_overrides(monkeypatch, tmp_path):

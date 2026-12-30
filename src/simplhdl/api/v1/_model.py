@@ -297,6 +297,11 @@ class ProjectView(Project):
     def name(self):
         return self._core.name
 
+    @name.setter
+    def name(self, value):
+        self._require_edit()
+        self._core.name = value
+
     @property
     def defines(self):
         return _Settings(self, self._core.defines)
