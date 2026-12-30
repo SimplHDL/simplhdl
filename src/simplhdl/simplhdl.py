@@ -84,6 +84,7 @@ class Simplhdl:
             self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
+        target_flow = None
         try:
             if self.args.flow == "info":
                 flow.inspection_file_types = self.context.file_types
@@ -120,6 +121,19 @@ class Simplhdl:
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
+        except Exception as exc:
+            flow._log_failure(exc)
+            if (
+                target_flow is not None
+                and target_flow is not flow
+                and target_flow._log_handler is not flow._log_handler
+            ):
+                target_flow._log_failure(exc)
+            raise
+        finally:
+            if target_flow is not None and target_flow is not flow:
+                target_flow._close_log()
+            flow._close_log()
 
     def run_target(self, target, project):
         from .cli.arguments import parse_arguments
