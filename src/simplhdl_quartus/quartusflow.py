@@ -199,11 +199,32 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
     def run(self, context, config, project, info):
+        from .staging import check_tool_workspaces, record_tool_outputs, tool_workspaces
+
         args = context.cli.args
         builddir = info.build_dir
+        source_paths = {reference.path.resolve() for reference in project.files(view="source")}
+        ip_files = [
+            reference
+            for reference in project.files(usage="implementation")
+            if reference.file_type is not None
+            and any(
+                context.file_types.is_kind_of(reference.file_type, kind)
+                for kind in ("quartusipfile", "quartusqsysfile")
+            )
+        ]
+        workspaces = tool_workspaces(ip_files, source_paths)
+
+        def invoke(command, **options):
+            check_tool_workspaces(workspaces, source_paths)
+            result = sh(command, **options)
+            for owner, source in workspaces:
+                record_tool_outputs(owner, source, source_paths)
+            return result
+
         if args.archive:
             fileset = {"project": "full_db", "project-service-request": "sr", "project-source": "basic"}[args.archive]
-            sh(
+            invoke(
                 [
                     "quartus_sh",
                     "--archive",
@@ -248,11 +269,11 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
         )
         generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=project)
         if updated:
-            sh(["quartus_sh", "-t", "project.tcl"], cwd=builddir, output=True)
+            invoke(["quartus_sh", "-t", "project.tcl"], cwd=builddir, output=True)
         if args.gui:
-            sh(["quartus", project.name], cwd=builddir)
+            invoke(["quartus", project.name], cwd=builddir)
         else:
-            sh(
+            invoke(
                 ["quartus_sh", "-t", "run.tcl", args.step, "-project", project.name],
                 cwd=builddir,
                 output=True,

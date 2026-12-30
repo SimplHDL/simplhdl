@@ -285,7 +285,7 @@ class QuartusGenerator(V1Generator):
                 references.append((reference, kind))
         if not references:
             return
-        from .staging import stage_ip, stage_qsys, stage_zip
+        from .staging import record_tool_outputs, stage_ip, stage_qsys, stage_zip
 
         source_paths = {reference.path.resolve() for reference in project.files(view="source")}
         staged = []
@@ -313,6 +313,7 @@ class QuartusGenerator(V1Generator):
                 )
             simulation_files = []
             if simulate_reference:
+                owner = path.parent / f".{reference.path.name}.owner.json"
                 for ip in [path, *(path.parent / relative for relative in related)]:
                     spd_file = ip.parent / ip.stem / f"{ip.stem}.spd"
                     if changed or not spd_file.exists():
@@ -320,6 +321,7 @@ class QuartusGenerator(V1Generator):
                         if related:
                             command.append(f"--search-path={path.parent},$")
                         sh([*command, str(ip)], cwd=ip.parent)
+                        record_tool_outputs(owner, reference.path, source_paths)
                     declared_simulators = set()
                     compatible_simulator = False
                     names = {
