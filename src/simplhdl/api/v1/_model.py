@@ -104,7 +104,13 @@ class _Reference(FileReference):
     @property
     def inputs(self):
         inputs = getattr(self._file, "_v1_inputs", None)
-        return None if inputs is None else tuple(_Reference(self._project, file) for file in inputs)
+        return (
+            None
+            if inputs is None
+            else tuple(
+                item if isinstance(item, _SourceReference) else _Reference(self._project, item) for item in inputs
+            )
+        )
 
     @property
     def inputs_complete(self):
@@ -218,9 +224,7 @@ class _Fileset(Fileset):
 
     def add_file(self, path, *, library=None, file_type=None, usage=None, source_location=None, order=None, before=()):
         self._project._require_edit()
-        before = tuple(before)
-        for item in before:
-            self._project._active_reference(item)
+        before = tuple(self._project._active_reference(item) for item in before)
         registry = self._project._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -251,8 +255,8 @@ class _Fileset(Fileset):
         file._source_location = source_location
         self._fileset.add_file(file)
         for item in before:
-            self._fileset._files.add_edge(item._file, file)
-            item._file._v1_required_after = (*getattr(item._file, "_v1_required_after", ()), file)
+            self._fileset._files.add_edge(item, file)
+            item._v1_required_after = (*getattr(item, "_v1_required_after", ()), file)
         reference = _Reference(self._project, file)
         self._project._remember_source(reference)
         return reference
@@ -322,6 +326,8 @@ class ProjectView(Project):
             self._core._v1_source_references.append(source)
 
     def _active_reference(self, reference):
+        if isinstance(reference, _SourceReference):
+            reference = reference._reference
         if not isinstance(reference, _Reference) or reference._project is not self:
             raise ProjectError("File reference does not belong to this project")
         if not reference.is_active:
@@ -534,7 +540,8 @@ class ProjectView(Project):
 
     def update_file(self, reference, *, properties=None, **fields):
         self._require_edit()
-        self._active_reference(reference)
+        file = self._active_reference(reference)
+        reference = _Reference(self, file)
         if fields.keys() - {"library", "usage"}:
             raise ProjectError("Unsupported file field")
         updates = {}
@@ -568,6 +575,9 @@ class ProjectView(Project):
         self._require_edit()
         file = self._active_reference(reference)
         path = self._new_path(path)
+        old_key = file._path.resolve()
+        if File._cache.get(old_key) is file:
+            del File._cache[old_key]
         file._path = path
         File._cache[path.resolve()] = file
 
@@ -629,7 +639,11 @@ class ProjectView(Project):
             library = str.__str__(library)
         if inputs is not None:
             inputs = tuple(inputs)
-            if any(not isinstance(item, _Reference) or item._project is not self for item in inputs):
+            if any(
+                not isinstance(item, (_Reference, _SourceReference))
+                or (item._reference if isinstance(item, _SourceReference) else item)._project is not self
+                for item in inputs
+            ):
                 raise ProjectError("File reference does not belong to this project")
         elif inputs_complete:
             raise ProjectError("Unknown provenance cannot be complete")
@@ -638,21 +652,25 @@ class ProjectView(Project):
             if replaced_file in after:
                 raise ProjectError("A replacement cannot require the reference it replaces")
             if not replaced_file.generated:
-                self._remember_source(replaces)
+                self._remember_source(_Reference(self, replaced_file))
         file_class = registry._core_class(file_type) if file_type is not None else None
         file = (file_class or UnknownFile)(self._new_path(path), generated=True)
         file._v1_file_type = file_type
         file._v1_properties = output_properties
         file._v1_library = library
         file.usedin = list(output_usage)
-        file._v1_inputs = None if inputs is None else tuple(item._file for item in inputs)
+        file._v1_inputs = (
+            None
+            if inputs is None
+            else tuple(item if isinstance(item, _SourceReference) else item._file for item in inputs)
+        )
         file._v1_inputs_complete = inputs_complete
         file._source_location = source_location
         if replaces is None:
             fileset._fileset.add_file(file)
         else:
             if replaced_file.generated:
-                file._v1_replaced_sources = getattr(replaced_file, "_v1_replaced_sources", ())
+                file._v1_replaced_sources = self._sources_for_generated(replaced_file)
             else:
                 file._v1_replaced_sources = (replaced_file._v1_source_reference,)
             usage = list(file.usedin)

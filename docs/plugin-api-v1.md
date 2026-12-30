@@ -530,7 +530,8 @@ block; the core prevents further model edits and safely stops or awaits other wo
 last path and properties for inspection; it does not redirect to a replacement.
 
 `FileReference.is_active` reports whether a reference is currently active. To prevent another plugin from changing it
-between a check and an active-reference mutation, perform both inside the same edit block.
+between a check and an active-reference mutation, perform both inside the same edit block. A source-view reference keeps
+its declared path and properties; while it reports active, it can also identify that active use for model edits.
 
 The tool can write beside or update the copy without touching the original source, which can be used again on a later
 run. A staging generator must run at a higher priority than generators that need the new path; equal-priority peers
@@ -569,8 +570,9 @@ unknown provenance; a supplied input list is partial by default and can be marke
 
 The generator is responsible for discovering and reporting the provenance it knows; the core does not inspect every
 format or independently verify that the list is exhaustive. The current draft accepts Project Model file references as
-inputs. How to represent contributing files that are not model file references remains open; a generator can report
-partial provenance without registering additional active files.
+inputs, including source-view and inactive historical references. A source-view input retains its declared path, while
+an active-view input reflects its own path. How to represent contributing files that are not model file references remains
+open; a generator can report partial provenance without registering additional active files.
 
 Recording an output's provenance does not automatically consume its inputs. An input remains available to other
 generators and may remain a source for the flow, including when the input was itself generated. A generator may produce
