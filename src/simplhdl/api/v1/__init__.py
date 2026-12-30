@@ -1281,6 +1281,14 @@ class Project:
         """Managed simulation runtime plusargs; changes require project.edit()."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
+    @property
+    def hooks(self) -> Mapping[str, Sequence[str]]:
+        """Snapshot of existing project hook commands, for incremental Flow migration.
+
+        Hook mutation and the long-term hook interface are provisional.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
     def add_target(self, name: str, *, flow: str, args: Sequence[str] = (), cwd: str | Path) -> None:
         """Declare a named Flow invocation inside an edit.
 

@@ -411,6 +411,10 @@ class ProjectView(Project):
     def plusargs(self):
         return _Settings(self, self._core.plusargs)
 
+    @property
+    def hooks(self):
+        return {name: tuple(commands) for name, commands in self._core.hooks.items()}
+
     def add_target(self, name, *, flow, args=(), cwd):
         self._require_edit()
         cwd = Path(cwd)
