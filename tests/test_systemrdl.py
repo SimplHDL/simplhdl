@@ -81,7 +81,7 @@ def test_hierarchy_templates_use_top_maps_and_regblocks_use_unique_leaves(tmp_pa
         setattr(generator, method_name, MethodType(method, generator))
     generator.render_template = lambda **kwargs: systemrdl.PeakRdlGenerator.render_template(generator, **kwargs)
 
-    systemrdl.PeakRdlGenerator.run(generator, SimpleNamespace(category=systemrdl.FlowCategory.SIMULATION))
+    systemrdl.PeakRdlGenerator._run_legacy(generator, SimpleNamespace(category=systemrdl.FlowCategory.SIMULATION))
 
     output = generator.builddir / "systemrdl" / "templates"
     assert (output / "first_root_hierachymap_pkg.sv").read_text() == "first_root_hierachymap_pkg:first_root:first"
