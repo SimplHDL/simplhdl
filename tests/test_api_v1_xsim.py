@@ -23,7 +23,8 @@ from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_vivado.xsim.xsimflow import XsimFlow
 
 
-def test_xsim_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("output_root", ["absolute", "default", "relative"])
+def test_xsim_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings(tmp_path, monkeypatch, output_root):
     (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: rtl\nfiles: [child.vhd, child.v]\n")
     (tmp_path / "child.vhd").write_text("entity child is end;\n")
     (tmp_path / "child.v").write_text("module child_v; endmodule\n")
@@ -54,6 +55,11 @@ def test_xsim_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
     monkeypatch.setattr(CoreProject, "_instance", None)
+    output_args = {
+        "absolute": ["-o", str(tmp_path / "build")],
+        "default": [],
+        "relative": ["-o", "relative-build"],
+    }[output_root]
     monkeypatch.setattr(
         sys,
         "argv",
@@ -61,8 +67,7 @@ def test_xsim_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings
             "simpl",
             "--projectspec",
             str(spec),
-            "-o",
-            str(tmp_path / "build"),
+            *output_args,
             "xsim",
             "--seed",
             "42",
@@ -72,7 +77,7 @@ def test_xsim_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings
     )
 
     assert main() is None
-    build = tmp_path / "build/xsim"
+    build = tmp_path / {"absolute": "build", "default": "_build", "relative": "relative-build"}[output_root] / "xsim"
     log = (build / "tool.log").read_text()
     assert log.index(f"{tmp_path / 'child.vhd'}\n") < log.index(f"{tmp_path / 'child.v'}\n")
     assert log.index(f"{tmp_path / 'child.v'}\n") < log.index(f"{build / 'jinja2/top.sv'}\n")
