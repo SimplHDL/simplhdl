@@ -434,9 +434,12 @@ def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow
     (tmp_path / "top.vhd").write_text("entity top is end;\n")
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     (tmp_path / "third.sv").write_text("module top; endmodule\n")
+    (tmp_path / "glbl.sv").write_text("module glbl; endmodule\n")
     (tmp_path / "test_top.py").write_text("# cocotb test\n")
     lib = tmp_path / "libcocotb.so"
     lib.touch()
+    other_library = "work" if default_library == "custom" else "other"
+    declared_top = f"{other_library}.top" if mode == "qualified" else "top"
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "cocotb-config"):
@@ -444,9 +447,11 @@ def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow
         if name == "cocotb-config":
             script = f'case "$1" in --lib-name-path|--libpython) echo "{lib}";; --python-bin) echo "{sys.executable}";; --pygpi-entry-point) echo entry;; esac'
         elif name == "qrun":
-            script = 'if [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi'
+            script = 'if [ "$1" = "-version" ]; then echo "qrun 2024.1"; else printf "%s\\n" "$COCOTB_TOPLEVEL" "$TOPLEVEL" > top.env; fi'
+        elif name == "vopt":
+            script = 'printf "%s\\n" "$@" > vopt.args'
         elif name == "vsim":
-            script = 'printf "%s\\n" "$@" > simulator.args'
+            script = 'printf "%s\\n" "$@" > simulator.args; printf "%s\\n" "$COCOTB_TOPLEVEL" "$TOPLEVEL" > top.env'
         else:
             script = ":"
         tool.write_text(f"#!/bin/sh\n{script}\n")
@@ -460,12 +465,13 @@ def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow
         def parse(self, filename, project, args):
             default = Library(default_library)
             project.defaultDesign.defaultLibrary = default
-            project.defaultDesign.toplevels = ["other.top" if mode == "qualified" else "top", "test_top"]
+            project.defaultDesign.toplevels = [declared_top, "test_top", "glbl"]
             root = Fileset("root", library=default)
             if mode in ("default", "qualified"):
                 root.add_file(VhdlFile(tmp_path / "top.vhd"))
             root.add_file(CocotbPythonFile(tmp_path / "test_top.py"))
-            other = Fileset("other", library=Library("other"))
+            root.add_file(SystemVerilogFile(tmp_path / "glbl.sv"))
+            other = Fileset("other", library=Library(other_library))
             other.add_file(SystemVerilogFile(tmp_path / "top.sv"))
             root.add_fileset(other)
             if mode == "ambiguous":
@@ -474,7 +480,13 @@ def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow
                 root.add_fileset(third)
             return root
 
-    classes = {"parser": Inputs, flow: flow_class}
+    seen = []
+
+    class Observe(Generator):
+        def run(self, context, config, project, flow_info, generator_dir):
+            seen.append(project)
+
+    classes = {"parser": Inputs, "observe": Observe, flow: flow_class}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
@@ -489,6 +501,16 @@ def test_cocotb_top_library_resolution(tmp_path, monkeypatch, capsys, flow, flow
         return
     artifact = tmp_path / "build" / flow / ("project.qrun" if flow == "questasim" else "simulator.args")
     assert ("-foreign" if mode == "default" else "-pli") in artifact.read_text()
+    build = tmp_path / "build" / flow
+    expected_top = f"{default_library if mode == 'default' else other_library}.top"
+    if flow == "questasim":
+        assert f"-top {expected_top}" in artifact.read_text().splitlines()
+        assert "-top glbl" in artifact.read_text().splitlines()
+    else:
+        assert expected_top in (build / "vopt.args").read_text().splitlines()
+        assert "glbl" in (build / "vopt.args").read_text().splitlines()
+    assert (build / "top.env").read_text().splitlines() == [declared_top, declared_top]
+    assert seen[0].top_levels == [declared_top, "test_top", "glbl"]
 
 
 @pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])

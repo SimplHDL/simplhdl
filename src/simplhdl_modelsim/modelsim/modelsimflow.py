@@ -372,7 +372,7 @@ class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
             "is_systemverilog": lambda file: self.is_type(file, "systemverilogfile"),
             "make_path": _make_path,
             "shell": _make_shell,
-            "toplevels": " ".join(_make_shell(top) for top in self.toplevels),
+            "toplevels": " ".join(_make_shell(top) for top in self.cocotb.toplevels),
             "wavedump": self.args.wavedump,
             "cocotbtop": self.cocotb_top,
             "vlog_args": self.vlog_args(),

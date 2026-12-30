@@ -13,7 +13,7 @@ class SiemensCocotb:
     def __init__(self, flow, files):
         self.flow = flow
         self.enabled = flow.cocotb_top is not None
-        self.toplevels = flow.toplevels
+        self.toplevels = list(flow.toplevels)
         if not self.enabled:
             return
         dut = self.toplevels[0]
@@ -55,6 +55,9 @@ class SiemensCocotb:
         interfaces = {match[1] for match in matches}
         if len(interfaces) != 1:
             raise FlowError(f"Ambiguous HDL language for Cocotb top '{dut}'")
+        resolved_library = next(iter(libraries))
+        if not library and resolved_library is not None:
+            self.toplevels[0] = f"{resolved_library}.{name}"
         self.interface = next(iter(interfaces))
         self.has_verilog = any(
             flow.is_type(file, "verilogfile") or flow.is_type(file, "systemverilogfile") for file in files
@@ -71,9 +74,9 @@ class SiemensCocotb:
         flow = self.flow
         env.update(
             COCOTB_TEST_MODULES=flow.cocotb_top,
-            COCOTB_TOPLEVEL=self.toplevels[0],
+            COCOTB_TOPLEVEL=flow.toplevels[0],
             MODULE=flow.cocotb_top,
-            TOPLEVEL=self.toplevels[0],
+            TOPLEVEL=flow.toplevels[0],
             LIBPYTHON_LOC=str(get_libpython()),
             PYGPI_PYTHON_BIN=str(get_pythonbin()),
             GPI_USERS=get_gpi_users(),
