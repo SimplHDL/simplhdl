@@ -825,28 +825,27 @@ reference and its examples are proposals for review.
 ## Reusable project inspection
 
 The provisional `Inspector` works with the public shared Project Model and an optional selection of active references.
-Utility Flows can use it without accessing core objects or model graphs:
+A Flow can call it from its normal `run` hook, including an `--info` path, without accessing core objects or graphs:
 
 ```python
 from simplhdl.api.v1.inspection import Inspector
 
 
-def inspect_simulation(project, output_dir):
+def inspect_simulation(context, config, project, info):
     inspector = Inspector(project, files=project.files(usage="simulation"))
-    inspector.print_source_files()  # All original declarations, not just the active selection.
-    inspector.print_filesets()
-    inspector.graph_files(output_dir)
-    inspector.graph_filesets(output_dir)
+    inspector.print_info(info.build_dir)  # Print project metadata, views, and graphs.
 ```
 
 `Inspector.ordering()` returns selected dependent/predecessor pairs with equivalent declarations accounted for; it is an
 exploratory view, not a substitute for validating a final compile plan. Selections have snapshot membership, while active
 references remain live. Rendering shared Filesets visits each once, and plotting builds local graphs without mutating the
-Project Model. The `info` command shows all source declarations alongside selected active files when generation runs,
-the views differ, or their detached properties cannot be compared safely; an inspected v1 Flow supplies its normal
-description but is not executed. Without `--generate`, inspection does not construct or run Generators. For legacy
-Flow-specific selection, static Generator input-type hints can retain relevant source inputs; missing hints produce a
-warning and a conservative view. These hints never determine whether a Generator executes.
+Project Model. `print_info()` may also be called without an output directory to omit graph files. It does not execute a
+Flow or Generator; a Flow's normal lifecycle decides when to call it. The `info` command shows all source declarations
+alongside selected active files when generation runs, the views differ, or their detached properties cannot be compared
+safely; an inspected v1 Flow supplies its normal description but is not executed. Without `--generate`, inspection does
+not construct or run Generators. For legacy Flow-specific selection, static Generator input-type hints can retain
+relevant source inputs; missing hints produce a warning and a conservative view. These hints never determine whether a
+Generator executes.
 
 For the provisional legacy-Flow inspection bridge, a Generator may also provide a side-effect-free static or class
 method `inspection_applies(flow)` receiving a public `FlowInfo`. Returning `False` declares that the Generator

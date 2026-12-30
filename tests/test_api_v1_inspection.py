@@ -329,6 +329,84 @@ def test_utility_flow_can_inspect_shared_filesets_without_core_graphs(tmp_path, 
     assert (tmp_path / "build" / "utility" / "filesets.png").is_file()
 
 
+def test_v1_flow_info_option_uses_general_project_inspector(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.sv"
+    declared = tmp_path / "declared.sv"
+    unrelated = tmp_path / "timing.xdc"
+    spec.write_text("")
+    source.write_text("module top; endmodule\n")
+    unrelated.write_text("")
+    declared.symlink_to(source)
+    output = tmp_path / "build"
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.name = "demo"
+                project.part = "part-123"
+                project.top_levels = ["top"]
+                project.defines["FEATURE"] = "on"
+                fileset = project.add_fileset("inputs", library="work")
+                fileset.add_file(declared)
+                fileset.add_file(unrelated, usage="implementation")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            assert context.cli.args.info and context.cli.explicit("info") is True
+            assert flow.categories == {"simulation"}
+            original = project.files()[0]
+            generated = generator_dir / "generated.sv"
+            generated.write_text("module top; endmodule\n")
+            with project.edit():
+                project.add_generated_file(
+                    generated,
+                    fileset=original.fileset,
+                    file_type="systemverilogfile",
+                    replaces=original,
+                    inputs=[original],
+                )
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--info", action="store_true")
+
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"example"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
+            assert context.cli.args.info and context.cli.explicit("info") is True
+            Inspector(project, files=project.files(usage="simulation")).print_info(info.build_dir)
+            seen.append(True)
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "simulate": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulate", "--info"])
+
+    assert main() is None
+    printed = capsys.readouterr().out
+    assert all(text in printed for text in ("demo", "part-123", "top", "FEATURE", "work", "inputs"))
+    source_view, active_view = printed.split("ACTIVE FILES:")
+    assert "SOURCE FILES:" in source_view and str(declared) in source_view and str(unrelated) in source_view
+    assert str(output / "simulate/generator/generated.sv") in active_view
+    assert str(unrelated) not in active_view
+    assert (output / "simulate/files.png").is_file()
+    assert (output / "simulate/filesets.png").is_file()
+    assert seen == [True]
+
+
 def test_inspection_distinguishes_same_name_filesets_and_compilation_contexts(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("COLUMNS", "240")
     spec = tmp_path / "project.spec"
@@ -371,7 +449,7 @@ def test_inspection_distinguishes_same_name_filesets_and_compilation_contexts(tm
     assert "same (shared)" not in active
 
 
-def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
+def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch, capsys):
     spec = tmp_path / "project.spec"
     spec.write_text("")
     resource = tmp_path / "compiled-lib"
@@ -392,11 +470,14 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
             seen.append((dict(project.hooks), [(lib.name, lib.external, lib.path) for lib in project.libraries]))
             vendor = next(library for library in project.libraries if library.name == "vendor")
             assert vendor.external and Path(vendor.path).is_dir()
             with pytest.raises(TypeError):
                 project.hooks["unexpected"] = ("command",)
+            Inspector(project).print_info()
 
     classes = {"parser": LegacyParser, "utility": UtilityFlow}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
@@ -408,6 +489,9 @@ def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
 
     assert main() is None
     assert seen == [({"pre-build": ("run-check",)}, [("work", False, Path("work")), ("vendor", True, resource)])]
+    output = capsys.readouterr().out
+    assert "pre-build" in output and "run-check" in output
+    assert "vendor" in output and str(resource) in output
 
 
 def test_target_listing_is_json_and_does_not_run_generators(tmp_path, monkeypatch, capsys):

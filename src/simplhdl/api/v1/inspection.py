@@ -51,6 +51,76 @@ class Inspector:
         for file in self.project.files(view="source"):
             self.console.print(str(file.path))
 
+    def print_source_view(self, *, force: bool = False) -> None:
+        """Label and print original declarations when they differ from active references or are requested."""
+
+        def fields(file):
+            return (file.path, file.fileset, file.library, file.usage, file.file_type, file.generated, file.properties)
+
+        source = self.project.files(view="source")
+        active = self.project.files(view="active")
+        try:
+            differs = [fields(file) for file in source] != [fields(file) for file in active]
+        except RecursionError:
+            differs = True
+        if force or differs:
+            self.console.print("SOURCE FILES:")
+            self.print_source_files()
+            self.console.print("ACTIVE FILES:")
+
+    def print_hooks(self) -> None:
+        """Print the project's named hook commands."""
+        self.console.print("HOOKS:")
+        for name, value in self.project.hooks.items():
+            self.console.print(f"  - {name}: {list(value)}")
+
+    def print_libraries(self) -> None:
+        """Print the project's library names."""
+        self.console.print("LIBRARIES:")
+        for library in self.project.libraries:
+            self.console.print(f"  - {library.name}")
+
+    def print_info(self, output_dir: str | Path | None = None, *, force_source: bool = False) -> None:
+        """Print project metadata and selected Filesets, optionally writing their graphs.
+
+        Original declarations are labeled separately when the source and active views differ or ``force_source`` is
+        True. Only public Project Model queries are used; calling this method does not run a Flow or Generator.
+        """
+        self.console.print("PROJECTNAME")
+        self.console.print(f"  - {self.project.name}")
+        self.console.print()
+        self.console.print("PART")
+        self.console.print(f"  - {self.project.part}")
+        self.console.print()
+        self.console.print("TOPLEVELS")
+        for top in self.project.top_levels:
+            self.console.print(f"  - {top}")
+        for heading, values in (
+            ("PLUSARGS", self.project.plusargs),
+            ("DEFINES", self.project.defines),
+            ("PARAMETERS", self.project.parameters),
+            ("GENERICS", self.project.generics),
+        ):
+            self.console.print()
+            self.console.print(heading)
+            for name, value in values.items():
+                self.console.print(f"  - {name}: {value}")
+        self.console.print()
+        self.print_hooks()
+        self.console.print()
+        self.console.print("RESOURCES")
+        for library in self.project.libraries:
+            if library.external:
+                self.console.print(f"  - {library.name}: {library.path}")
+        self.console.print()
+        self.print_libraries()
+        self.console.print()
+        self.print_source_view(force=force_source)
+        self.print_filesets()
+        if output_dir is not None:
+            self.graph_files(output_dir)
+            self.graph_filesets(output_dir)
+
     def ordering(self) -> Sequence[tuple[FileReference, FileReference]]:
         """Return selected ordering pairs, including constraints from equivalent declarations."""
         return self.project.ordering(self.files)
