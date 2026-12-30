@@ -239,7 +239,7 @@ class _LegacyInspection(SimulationFlow):
             project = getattr(self, "_inspection_project", None)
             if project is None:
                 raise FlowError("Project inspection requires the shared model")
-            Inspector(project).print_info(self.builddir)
+            Inspector(project, protected_outputs=[self.builddir / "simplhdl.log"]).print_info(self.builddir)
             return
 
         self.run_hooks("pre")
