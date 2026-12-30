@@ -268,6 +268,11 @@ class PeakRdlGenerator(Generator):
     # Temporary inspection bridge; the core checks specializations in its registry.
     inspection_input_type = "systemrdlfile"
 
+    @staticmethod
+    def inspection_applies(flow):
+        """Static source types cover all possible inspection inputs for this Flow."""
+        return True
+
     def accepts_inspection_input(self, file, flow):
         """Offer the legacy inspection view a hint without restricting generator execution."""
         category = getattr(flow, "category", FlowCategory.DEFAULT)

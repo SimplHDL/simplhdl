@@ -875,6 +875,50 @@ def test_legacy_inspection_includes_specialized_vivado_ip_inputs(tmp_path, monke
     assert "core.custom" in capsys.readouterr().out.replace("\n", "")
 
 
+@pytest.mark.parametrize("tool, included", [("vivado", True), ("quartus", False)])
+def test_vivado_generator_inspection_hint_matches_the_target_tool(tmp_path, monkeypatch, capsys, tool, included):
+    ip = tmp_path / "core.xci"
+    ip.write_text("<component/>")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(ip, usage="implementation")
+
+    class Target(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, tools={tool}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return ()
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the target Flow")
+
+    classes = {"parser": Inputs, "vivado_generator": VivadoGenerator, "target": Target}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "target", "--files"],
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert ("core.xci" in output) is included
+
+
 def test_vivado_relocates_only_implementation_use_of_a_shared_path(tmp_path, monkeypatch):
     ip = tmp_path / "core.xci"
     ip.write_text("<component/>")

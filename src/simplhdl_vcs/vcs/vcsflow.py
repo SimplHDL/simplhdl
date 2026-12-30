@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import shlex
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,9 @@ from jinja2 import Template
 
 from simplhdl import Fileset, Project
 from simplhdl.plugin import FlowTools, SimulationFlow
+from simplhdl.plugin.flow import FlowError
+from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
+from simplhdl.plugin.vendor_sim_v1 import make_command, write_cocotb_environment
 from simplhdl.utils import escape, sh
 
 from ..resources.templates import vcs as vcstemplates
@@ -19,7 +23,7 @@ from ..resources.templates import vcs as vcstemplates
 logger = logging.getLogger(__name__)
 
 
-class VcsFlow(SimulationFlow):
+class _LegacyInspection(SimulationFlow):
     @classmethod
     def parse_args(self, subparsers) -> None:
         parser = subparsers.add_parser("vcs", help="Vcs HDL Simulation Flow")
@@ -234,3 +238,134 @@ class VcsFlow(SimulationFlow):
 
     def is_verdi(self) -> bool:
         return os.environ.get("SNPS_SIM_DEFAULT_GUI") == "verdi" or os.environ.get("VERDI_HOME")
+
+
+class VcsFlow(SimulationFlowV1):
+    """VCS simulation on the shared project model."""
+
+    tools = frozenset({"vcs"})
+
+    def __new__(cls, *args):
+        if args:
+            return _LegacyInspection(*args)
+        return super().__new__(cls)
+
+    @classmethod
+    def parse_args(cls, subparsers):
+        _LegacyInspection.parse_args(subparsers)
+
+    @classmethod
+    def add_arguments(cls, parser):
+        class ExistingParser:
+            def add_parser(self, *args, **kwargs):
+                return parser
+
+        _LegacyInspection.parse_args(ExistingParser())
+
+    def run(self, context, config, project, info):
+        self.prepare(context, project, info)
+        files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
+        for tool in ("vlogan", "vhdlan", "vcs"):
+            if shutil.which(tool) is None:
+                raise FlowError("Vcs is not setup correctly")
+        outputs = ["Makefile", "synopsys_sim.setup", *(f"input-{index}.f" for index in range(len(files)))]
+        if project.generics or project.parameters:
+            outputs.append("vcs.parameters")
+        if self.args.wavedump == "vpd":
+            outputs.append("simv-run.do")
+        if self.cocotb_top is not None:
+            outputs += ["cocotb.mk", "pli.tab"]
+        self.check_output_destinations([self.builddir / name for name in outputs])
+        self.copy_memory_files()
+        libraries = {library.name: (library.path, library.external) for library in project.libraries}
+        libraries.setdefault("work", ("work", False))
+        for file in files:
+            libraries.setdefault(file.library or "work", (file.library or "work", False))
+        setup = "WORK > work\n" + "".join(f"{name}: {path}\n" for name, (path, _) in libraries.items())
+        (self.builddir / "synopsys_sim.setup").write_text(setup)
+        for path, external in libraries.values():
+            if not external:
+                (self.builddir / path).mkdir(parents=True, exist_ok=True)
+        defines = [f"+define+{name}={value}" for name, value in project.defines.items()]
+        commands = []
+        for index, file in enumerate(files):
+            is_vhdl = self.is_type(file, "vhdlfile")
+            language = "-vhdl08" if is_vhdl else ("-sverilog" if self.is_type(file, "systemverilogfile") else "+v2k")
+            filename = f"input-{index}.f"
+            contents = [language, f"-work {file.library or 'work'}"]
+            if not is_vhdl:
+                contents += [f"+incdir+{path}" for path in self.include_dirs()]
+            contents.append(str(file.path))
+            (self.builddir / filename).write_text("\n".join(contents) + "\n")
+            tool = "vhdlan" if is_vhdl else "vlogan"
+            extra = self.args.vhdlan_args if is_vhdl else self.args.vlogan_args
+            flags = [] if is_vhdl else list(defines)
+            flags += shlex.split(extra)
+            if self.args.verbose == 0:
+                flags.append("-q")
+            elif self.args.verbose > 1:
+                flags.append("-verbose" if is_vhdl else "-V")
+            if any(name.startswith("UVM_") for name in project.plusargs) and not is_vhdl:
+                flags += ["-ntb_opts", "uvm"]
+            if self.is_verdi() and (not is_vhdl or self.args.gui):
+                flags.append("-kdb")
+            warnings = ["+warn=noLNX_OS_VERUN"] if not is_vhdl else []
+            commands.append(make_command([tool, "-full64", *warnings, *flags, "-f", filename]))
+        parameters = {**project.generics, **project.parameters}
+        if parameters:
+            formatter = _LegacyInspection.format
+            (self.builddir / "vcs.parameters").write_text(
+                "".join(
+                    f"assign {str(value) if type(value) in (int, float) else formatter(self, str(value))} "
+                    f"{name.replace('.', '/')}\n"
+                    for name, value in parameters.items()
+                )
+            )
+        vcs_args = ["vcs", "-full64", "-licqueue", "+warn=noLINX_KRNL", f"-timescale={self.args.timescale}"]
+        if parameters:
+            vcs_args += ["-gfile", "vcs.parameters", "-lca"]
+        if self.args.gui or self.args.wavedump:
+            vcs_args.append("-debug_access+all")
+            if self.is_verdi():
+                vcs_args.append("-kdb")
+        if self.args.verbose == 0:
+            vcs_args.append("-q")
+        if any(name.startswith("UVM_") for name in project.plusargs):
+            vcs_args += ["-ntb_opts", "uvm"]
+        vcs_args += shlex.split(self.args.vcs_args)
+        simv_args = ["./simv", "-licqueue"]
+        if str(self.seed) != "1":
+            simv_args.append(f"+ntb_random_seed={self.seed}")
+        simv_args += [f"+{name}={value}" for name, value in project.plusargs.items()]
+        if self.args.wavedump:
+            if self.args.wavedump != "vpd":
+                raise NotImplementedError(f"Wavedump for {self.args.wavedump} format is not yet implemented")
+            (self.builddir / "simv-run.do").write_text(
+                "set fid [dump -file waves.vpd -type VPD]\ndump -add . -aggregates -fid $fid\nrun\nquit\n"
+            )
+            simv_args += ["-ucli", "-do", "simv-run.do"]
+        simv_args += shlex.split(self.args.simv_args)
+        cocotb_include = ""
+        cocotb_flags = ""
+        if self.cocotb_top is not None:
+            write_cocotb_environment(self)
+            (self.builddir / "pli.tab").write_text("acc+=rw,wn:*\n")
+            cocotb_include = "include cocotb.mk\n"
+            cocotb_flags = " +warn=noVPI-CT-NS +vpi -P pli.tab -load $(shell cocotb-config --lib-name-path vpi vcs) -debug_access+r+w+nomemcbk -debug_region+cell+encrypt -debug_acc+pp+f+dmptf"
+        makefile = cocotb_include + ".PHONY: compile elaborate simulate gui\ncompile:\n"
+        makefile += "".join(f"\t{command}\n" for command in commands) or "\t@:\n"
+        makefile += f"elaborate: compile\n\t{make_command(vcs_args)}{cocotb_flags} {make_command(self.toplevels)}\n"
+        makefile += f"simulate: elaborate\n\t{make_command(simv_args)}\n"
+        makefile += f"gui: elaborate\n\t{make_command([*simv_args, '-gui'])}\n"
+        (self.builddir / "Makefile").write_text(makefile)
+        env = self.environment()
+        for command in project.hooks.get("pre", ()):
+            sh(shlex.split(command), cwd=self.builddir, output=True, env=env)
+        step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
+        sh(["make", step], cwd=self.builddir, output=True, env=env)
+        if self.args.step == "simulate":
+            for command in project.hooks.get("post", ()):
+                sh(shlex.split(command), cwd=self.builddir, output=True, env=env)
+
+    def is_verdi(self):
+        return bool(os.environ.get("SNPS_SIM_DEFAULT_GUI") == "verdi" or os.environ.get("VERDI_HOME"))

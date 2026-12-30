@@ -169,6 +169,11 @@ class Component:
 class LegacyVivadoGenerator(GeneratorBase):
     supported_file_types = (VivadoXciFile, VivadoXcixFile)
 
+    @staticmethod
+    def inspection_applies(flow):
+        """Describe legacy IP expansion applicability without constructing a Generator."""
+        return "simulation" in flow.categories
+
     def accepts_file(self, file, flow=None):
         return flow is not None and flow.category == FlowCategory.SIMULATION and super().accepts_file(file, flow)
 
@@ -249,6 +254,10 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
 
     # Temporary legacy inspection hint; execution queries the shared v1 model.
     inspection_input_type = ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
+
+    @staticmethod
+    def inspection_applies(flow):
+        return "simulation" in flow.categories or ("implementation" in flow.categories and "vivado" in flow.tools)
 
     def __new__(cls, *args, **kwargs):
         # Temporary support for direct legacy construction during migration.

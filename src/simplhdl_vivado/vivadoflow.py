@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
@@ -237,8 +238,30 @@ class VivadoFlow(Flow):
         # Temporary legacy inspection/MCP bridge.
         LegacyVivadoFlow.parse_args(subparsers)
 
+    @staticmethod
+    def _flow_log_directory(project, builddir):
+        """Use a fresh private log directory without touching a user's build files."""
+        builddir.mkdir(parents=True, exist_ok=True)
+        protected = {ref.path.resolve() for view in ("source", "active") for ref in project.files(view=view)}
+        for _ in range(8):
+            directory = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=builddir))
+            if not any(path.is_relative_to(directory.resolve()) for path in protected):
+                return directory
+        raise ValueError("Cannot allocate a Vivado Flow log without colliding with a project input")
+
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
+
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        supported = tuple(
+            cls.__name__.lower() for cls in LegacyVivadoFlow.supported_file_types if cls is not UnknownFile
+        )
+        return [
+            ref
+            for ref in project.files(usage="implementation")
+            if ref.file_type is None or any(context.file_types.is_kind_of(ref.file_type, kind) for kind in supported)
+        ]
 
     def run(self, context, config, project, info):
         args = context.cli.args
@@ -358,12 +381,7 @@ class VivadoFlow(Flow):
             return
         if shutil.which("vivado") is None:
             raise FileNotFoundError("vivado: not found in PATH")
-        kinds = tuple(cls.__name__.lower() for cls in LegacyVivadoFlow.supported_file_types if cls is not UnknownFile)
-        references = [
-            ref
-            for ref in references
-            if ref.file_type is None or any(context.file_types.is_kind_of(ref.file_type, kind) for kind in kinds)
-        ]
+        references = self.inspection_files(context, config, project, info)
         if not project.validate_compile_plan(references).can_continue:
             return
         model = SimpleNamespace(

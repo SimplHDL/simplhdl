@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
+from contextlib import contextmanager
+from inspect import getattr_static
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +16,17 @@ from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
 from .api.v1._runtime import plugin_config, plugin_errors
 from .api.v1._target import Target as V1Target
-from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools
+from .plugin.flow import (
+    FlowCategory,
+    FlowError,
+    FlowFactory,
+    FlowTools,
+    _acquire_flow_log,
+    _check_input_collisions,
+    _record_flow_failure,
+    _release_flow_log,
+    inspection_files,
+)
 from .plugin.generator import GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
@@ -23,6 +35,39 @@ from .project.project import Project, ProjectError
 from .utils import chdir
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _flow_log(builddir, project):
+    """Keep the v1 Flow log scoped to its invocation."""
+    log_path = builddir / "simplhdl.log"
+    sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
+    _check_input_collisions([log_path], sources, "Flow log")
+    builddir.mkdir(parents=True, exist_ok=True)
+    handler = _acquire_flow_log(log_path)
+    try:
+        yield
+    except Exception as exc:
+        _record_flow_failure(handler, exc)
+        raise
+    finally:
+        _release_flow_log(handler)
+
+
+@contextmanager
+def _legacy_inspection_flow(name, args, project, builddir):
+    """Close only log handlers installed for the temporary legacy Flow instance."""
+    flow = None
+    try:
+        flow = FlowFactory.get_flow(name, args, project, builddir)
+        yield flow
+    except Exception as exc:
+        if flow is not None:
+            flow._log_failure(exc)
+        raise
+    finally:
+        if flow is not None:
+            flow._close_log()
 
 
 class Simplhdl:
@@ -63,81 +108,134 @@ class Simplhdl:
         # directories to both legacy and v1 plugins.
         builddir = self.builddir.absolute().joinpath(self.args.flow)
         project = self.create_project(builddir)
-        if self.args.flow == "run" and getattr(self.args, "target", None) and not getattr(self.args, "list", None):
-            target = project.get_target(self.args.target)
+        if self.args.flow == "run" and not getattr(self.args, "list", None):
+            name = getattr(self.args, "target", None)
+            if name:
+                target = project.get_target(name)
+            else:
+                if not project.targets:
+                    raise ProjectError("No target defined")
+                target = project.defaultTarget
+                if isinstance(target, V1Target):
+                    raise FlowError("Select a v1 Target explicitly with -t; default Target selection is not decided")
             if isinstance(target, V1Target):
                 self.run_target(target, project)
-                return
-        if self.args.flow == "run" and not getattr(self.args, "list", None) and not getattr(self.args, "target", None):
-            if not project.targets:
-                raise ProjectError("No target defined")
-            if isinstance(next(iter(project.targets.values()), None), V1Target):
-                raise FlowError("Select a v1 Target explicitly with -t; default Target selection is not decided")
-        if self.args.flow == "run" and getattr(self.args, "flow_args", ()):
-            raise FlowError("Additional flow arguments require an explicitly selected v1 Target")
+            else:
+                if getattr(self.args, "flow_args", ()):
+                    raise FlowError("Additional flow arguments require an explicitly selected v1 Target")
+                if target.args.flow == "run":
+                    raise FlowError("Target flow can't be 'run'")
+                with chdir(target.cwd):
+                    Simplhdl(target.args).run()
+            return
         self.run_prepared_flow(project, builddir)
 
     def run_prepared_flow(self, project, builddir):
         """Dispatch a Flow against the project already prepared for this run."""
         flow_class = FlowFactory.get_flows()[self.args.flow]
+        if self.args.flow == "info":
+            with _flow_log(builddir, self.project_view):
+                self.run_info(flow_class, project, builddir)
+            return
         if issubclass(flow_class, V1Flow):
-            self.run_v1_flow(flow_class, project, builddir)
+            logdir = builddir
+            log_directory = getattr_static(flow_class, "_flow_log_directory", None)
+            if log_directory is not None:
+                if not isinstance(log_directory, (staticmethod, classmethod)):
+                    raise FlowError("Flow log directory hook must be static")
+                with plugin_errors(self.context):
+                    logdir = flow_class._flow_log_directory(self.project_view, builddir)
+                if not isinstance(logdir, Path) or not logdir.is_absolute() or not logdir.is_relative_to(builddir):
+                    raise FlowError("Flow log directory must be absolute and within the build directory")
+            with _flow_log(logdir, self.project_view):
+                self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
-        target_flow = None
         try:
             # Temporary opt-in bridge for legacy Flows needing the same v1 model view.
             attach_model = getattr(flow, "_attach_v1_project_view", None)
             if attach_model is not None:
                 attach_model(self.project_view)
-            if self.args.flow == "info":
-                flow.inspection_file_types = self.context.file_types
-                target = getattr(self.args, "infoflow", None)
-                target_flow = flow
-                if target:
-                    from .cli.arguments import parse_arguments
-
-                    if target not in FlowFactory.get_flows() or target in ("info", "run"):
-                        raise FlowError(f"Unknown inspection flow '{target}'")
-                    try:
-                        target_args = parse_arguments([target], context=self.context)
-                    except SystemExit as exc:
-                        raise FlowError(f"Cannot inspect flow '{target}' without required options") from exc
-                    target_args.projectspec = self.args.projectspec
-                    target_args.outputdir = self.args.outputdir
-                    target_args.verbose = self.args.verbose
-                    target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
-                    if target_flow.supported_file_types is None:
-                        logger.warning(
-                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
-                        )
-                flow.view_flow = target_flow if target else None
-                flow.generators = list(
-                    GeneratorFactory.get_generators(
-                        target_flow.args, project, target_flow.builddir, context=self.context
-                    )
-                )
-                if getattr(self.args, "generate", False):
-                    self.run_generators(target_flow, flow.generators)
-            else:
-                self.run_generators(flow)
+            self.run_generators(flow)
             flow.run()
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
         except Exception as exc:
             flow._log_failure(exc)
-            if (
-                target_flow is not None
-                and target_flow is not flow
-                and target_flow._log_handler is not flow._log_handler
-            ):
-                target_flow._log_failure(exc)
             raise
         finally:
-            if target_flow is not None and target_flow is not flow:
-                target_flow._close_log()
             flow._close_log()
+
+    def run_info(self, flow_class, project, builddir):
+        """Inspect through the v1 model, adapting only temporary legacy selectors."""
+        from .cli.arguments import parse_arguments
+
+        flow, info = self.describe_v1_flow(flow_class, builddir)
+        target = getattr(self.args, "infoflow", None)
+        generate = getattr(self.args, "generate", False)
+        if target:
+            if target not in FlowFactory.get_flows() or target in ("info", "run"):
+                raise FlowError(f"Unknown inspection flow '{target}'")
+            try:
+                target_args = parse_arguments([target], context=self.context)
+            except SystemExit as exc:
+                raise FlowError(f"Cannot inspect flow '{target}' without required options") from exc
+            names = ("projectspec", "outputdir", "verbose", "diagnostic_severity")
+            for name in names:
+                setattr(target_args, name, getattr(self.args, name))
+            target_args._simplhdl_explicit.update(self.args._simplhdl_explicit.intersection(names))
+            target_class = FlowFactory.get_flows()[target]
+            if issubclass(target_class, V1Flow):
+                target_info, target_files = self.inspect_v1_flow(
+                    target_class, target_args, project, builddir / target, generate
+                )
+                generators = () if generate else GeneratorFactory.inspection_generators()
+                selected = inspection_files(
+                    project,
+                    flow=target_info,
+                    generators=generators,
+                    include_generator_inputs=not generate,
+                    file_types=self.context.file_types,
+                    flow_files=target_files,
+                )
+                flow.selected = self.project_view._references_for_core_selection(selected)
+            else:
+                with _legacy_inspection_flow(target, target_args, project, builddir / target) as target_flow:
+                    if target_flow.supported_file_types is None:
+                        logger.warning(
+                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                        )
+                    if generate:
+                        original_args, original_cli = self.args, self.context.cli
+                        self.args = target_args
+                        self.context.cli = CliArguments(target_args)
+                        try:
+                            generators = list(
+                                GeneratorFactory.get_generators(
+                                    target_args, project, target_flow.builddir, context=self.context
+                                )
+                            )
+                            self.run_generators(target_flow, generators)
+                        finally:
+                            self.args, self.context.cli = original_args, original_cli
+                    else:
+                        generators = GeneratorFactory.inspection_generators()
+                    selected = inspection_files(
+                        project,
+                        flow=target_flow,
+                        generators=generators,
+                        include_generator_inputs=not generate,
+                        file_types=self.context.file_types,
+                    )
+                    flow.selected = self.project_view._references_for_core_selection(selected)
+        elif generate:
+            self.run_v1_generators(project, builddir, info)
+        config = plugin_config(self.context, "flow", "info")
+        with plugin_errors(self.context):
+            flow.run(self.context, config, self.project_view, info)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
 
     def run_target(self, target, project):
         from .cli.arguments import parse_arguments
@@ -198,7 +296,7 @@ class Simplhdl:
             self.project_view.validate()
             self.context.check_diagnostics()
 
-    def run_v1_flow(self, flow_class, project, builddir):
+    def describe_v1_flow(self, flow_class, builddir):
         with plugin_errors(self.context):
             flow = flow_class()
         builddir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +307,54 @@ class Simplhdl:
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
+        return flow, info
+
+    def inspect_v1_flow(self, flow_class, target_args, project, builddir, generate):
+        # A Flow description and its Generators receive the same parsed context
+        # as an ordinary invocation, not the inspection command's arguments.
+        original_args, original_cli = self.args, self.context.cli
+        self.args = target_args
+        self.context.cli = CliArguments(target_args)
+        try:
+            _, info = self.describe_v1_flow(flow_class, builddir)
+            if generate:
+                self.run_v1_generators(project, builddir, info)
+            return info, self.v1_flow_inspection_files(flow_class, info)
+        finally:
+            self.args, self.context.cli = original_args, original_cli
+
+    def v1_flow_inspection_files(self, flow_class, info):
+        """Adapt an optional public, side-effect-free v1 Flow selector for core inspection."""
+        selector = getattr_static(flow_class, "inspection_files", None)
+        if selector is None:
+            return None
+        if not isinstance(selector, (staticmethod, classmethod)):
+            logger.warning("Flow inspection selector is not static; selection may be incomplete")
+            return None
+        try:
+            config = plugin_config(self.context, "flow", self.args.flow)
+            references = tuple(flow_class.inspection_files(self.context, config, self.project_view, info))
+            files = self.project_view._core_files_for_inspection(references)
+        except Exception:
+            self.context.check_diagnostics()
+            self.project_view.check_healthy()
+            logger.warning("Flow inspection selector is unusable; selection may be incomplete")
+            return None
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+        return files
+
+    def run_v1_flow(self, flow_class, project, builddir):
+        flow, info = self.describe_v1_flow(flow_class, builddir)
+        if self.args.flow != "run":
+            self.run_v1_generators(project, builddir, info)
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            flow.run(self.context, config, self.project_view, info)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+
+    def run_v1_generators(self, project, builddir, info):
         for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
@@ -238,8 +384,3 @@ class Simplhdl:
                     generator.run(legacy_flow)
                 project.elaborate()
                 project.validate()
-        config = plugin_config(self.context, "flow", self.args.flow)
-        with plugin_errors(self.context):
-            flow.run(self.context, config, self.project_view, info)
-        self.context.check_diagnostics()
-        self.project_view.check_healthy()
