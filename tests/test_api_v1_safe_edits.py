@@ -373,8 +373,13 @@ def test_failed_edit_rejects_a_waiting_peer(tmp_path, monkeypatch):
 
 
 def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monkeypatch):
-    attempted = Event()
+    ready, attempted = Event(), Event()
     state = {}
+
+    def read():
+        assert ready.wait(5)
+        attempted.set()
+        return state["project"].defines["state"]
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -388,12 +393,7 @@ def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monk
     class LegacyGenerator(GeneratorBase):
         def run(self, flow):
             self.project.defines["state"] = "partial"
-
-            def read():
-                attempted.set()
-                return state["project"].defines["state"]
-
-            state["future"] = state["pool"].submit(read)
+            ready.set()
             assert attempted.wait(5)
             self.project.defines["state"] = "complete"
 
@@ -406,8 +406,11 @@ def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monk
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "legacy": LegacyGenerator, "test": TestFlow})
     with ThreadPoolExecutor(max_workers=1) as pool:
-        state["pool"] = pool
-        assert main() is None
+        state["future"] = pool.submit(read)
+        try:
+            assert main() is None
+        finally:
+            ready.set()
     assert state["observed"] == "complete"
 
 
@@ -618,7 +621,6 @@ def test_generator_worker_edits_prepare_in_both_validation_modes(tmp_path, monke
 
 @pytest.mark.parametrize("debug", [False, True])
 def test_edits_between_generator_hooks_are_prepared(tmp_path, monkeypatch, debug):
-    allow_worker = Event()
     captured = {}
     results = []
 
@@ -627,13 +629,7 @@ def test_edits_between_generator_hooks_are_prepared(tmp_path, monkeypatch, debug
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            def worker():
-                assert allow_worker.wait(5)
-                with project.edit() as edit:
-                    project.defines["between"] = True
-                return edit.result
-
-            captured["worker"] = captured["pool"].submit(worker)
+            captured["project"] = project
 
     class FirstGenerator(Generator):
         priority = 100
@@ -647,8 +643,9 @@ def test_edits_between_generator_hooks_are_prepared(tmp_path, monkeypatch, debug
         priority = 50
 
         def __init__(self):
-            allow_worker.set()
-            results.append(captured["worker"].result(timeout=5))
+            with captured["project"].edit() as edit:
+                captured["project"].defines["between"] = True
+            results.append(edit.result)
 
         def run(self, context, config, project, flow, generator_dir):
             assert project.defines["between"] is True
@@ -668,19 +665,13 @@ def test_edits_between_generator_hooks_are_prepared(tmp_path, monkeypatch, debug
     )
     if debug:
         monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        captured["pool"] = pool
-        try:
-            assert main() is None
-        finally:
-            allow_worker.set()
+    assert main() is None
     assert len(results) == 2
     assert all(result.can_continue and not result.diagnostics for result in results)
 
 
 @pytest.mark.parametrize("debug", [False, True])
 def test_inspection_generator_construction_can_prepare_edits(tmp_path, monkeypatch, debug):
-    allow_worker = Event()
     captured = {}
     results = []
 
@@ -689,18 +680,13 @@ def test_inspection_generator_construction_can_prepare_edits(tmp_path, monkeypat
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            def worker():
-                assert allow_worker.wait(5)
-                with project.edit() as edit:
-                    project.defines["constructed"] = True
-                return edit.result
-
-            captured["worker"] = captured["pool"].submit(worker)
+            captured["project"] = project
 
     class TestGenerator(Generator):
         def __init__(self):
-            allow_worker.set()
-            results.append(captured["worker"].result(timeout=5))
+            with captured["project"].edit() as edit:
+                captured["project"].defines["constructed"] = True
+            results.append(edit.result)
 
         def run(self, context, config, project, flow, generator_dir):
             assert project.defines["constructed"] is True
@@ -734,12 +720,7 @@ def test_inspection_generator_construction_can_prepare_edits(tmp_path, monkeypat
     )
     if debug:
         monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        captured["pool"] = pool
-        try:
-            assert main() is None
-        finally:
-            allow_worker.set()
+    assert main() is None
     assert len(results) == 1 and results[0].can_continue and not results[0].diagnostics
 
 
@@ -942,22 +923,21 @@ def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, mon
         finally:
             changed.set()
 
+    def independent_worker():
+        assert allow_worker.wait(5)
+        with captured["project"].edit():
+            captured["project"].defines["external-worker"] = True
+
     class TestParser(Parser):
         def recognize(self, context, config, requested):
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
+            captured["project"] = project
             with project.edit():
                 fileset = project.add_fileset("input")
                 fileset.add_file(first)
                 fileset.add_file(second)
-
-            def worker():
-                assert allow_worker.wait(5)
-                with project.edit():
-                    project.defines["parser-worker"] = True
-
-            captured["worker"] = captured["pool"].submit(worker)
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
@@ -977,7 +957,7 @@ def test_noop_generator_is_validated_despite_unrelated_worker_edit(tmp_path, mon
     if debug:
         monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     with ThreadPoolExecutor(max_workers=2) as pool:
-        captured["pool"] = pool
+        captured["worker"] = pool.submit(independent_worker)
         external_change = pool.submit(retarget_source)
         try:
             assert main() is None
@@ -1028,8 +1008,7 @@ def test_generator_workers_can_edit_using_parser_captured_project(tmp_path, monk
     assert outcomes == ["flow"]
 
 
-def test_parser_worker_edit_is_not_charged_to_running_generator(tmp_path, monkeypatch):
-    allow_parser_worker = Event()
+def test_parser_captured_reference_works_with_joined_generator_worker(tmp_path, monkeypatch):
     captured = {}
 
     class TestParser(Parser):
@@ -1037,22 +1016,19 @@ def test_parser_worker_edit_is_not_charged_to_running_generator(tmp_path, monkey
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
+            captured["project"] = project
             with project.edit():
                 captured["reference"] = project.add_fileset("input").add_file(tmp_path / "input.sv")
 
-            def worker():
-                assert allow_parser_worker.wait(5)
-                with project.edit():
-                    project.defines["parser-worker"] = True
-
-            captured["worker"] = captured["pool"].submit(worker)
-
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with project.edit():
-                project.update_file(captured["reference"], library="work")
-            allow_parser_worker.set()
-            captured["worker"].result(timeout=5)
+            def worker():
+                with captured["project"].edit():
+                    project.update_file(captured["reference"], library="work")
+                    project.defines["worker"] = True
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(worker).result(timeout=5)
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -1060,15 +1036,10 @@ def test_parser_worker_edit_is_not_charged_to_running_generator(tmp_path, monkey
 
         def run(self, context, config, project, info):
             assert project.files()[0].library == "work"
-            assert project.defines["parser-worker"] is True
+            assert project.defines["worker"] is True
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        captured["pool"] = pool
-        try:
-            assert main() is None
-        finally:
-            allow_parser_worker.set()
+    assert main() is None
 
 
 def test_compile_plan_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):

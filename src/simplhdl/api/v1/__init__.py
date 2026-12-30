@@ -1215,11 +1215,16 @@ class Project:
     further model edits and safely stops or awaits other workers. Historical references remain usable where explicitly
     supported, such as provenance. Instances are created by the core.
 
+    Each plugin must finish or join its own background work that accesses the Project Model before its hook returns.
+    Plugins may use threads or processes; this responsibility does not require plugin-managed model locks. The core
+    manages its own Generator workers and does not promise to discover arbitrary plugin-created work after a hook returns.
+
     Parsers interpret project specifications and populate the model. Generators normally add their own outputs and
     decide those outputs' types and properties, without changing existing files or their properties. A generator handles
     the IP staging workaround, which can relocate an existing active reference to a copy. Flows consume the model for
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
 
+    The project name is exposed as text; an incompatible legacy value is rejected rather than exposing a mutable alias.
     The part and top_levels attributes use the shared model's device part and default design top levels. Assignments
     require an edit. Part must be text or None, including when read from a legacy-populated model; string subclasses
     are interpreted by their underlying text and exposed as ordinary strings. Top levels accept a single text value or
@@ -1227,7 +1232,8 @@ class Project:
     Top levels are detached on assignment and read, so changes to a retrieved collection must be reassigned inside an
     edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other values use the same
     provisional safe detachment rules as settings; unsupported values are rejected rather than exposing a mutable
-    alias. Their exact value representations remain provisional. Legacy plugins do not use these v1 guards.
+    alias. Their exact value representations remain provisional. Legacy access is coordinated, but does not require
+    a v1 edit context.
 
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
@@ -1239,10 +1245,10 @@ class Project:
     Supported value types and exact operations remain provisional. For now, detached values can contain built-in
     None, bool, int, float, complex, str, bytes, bytearray, range, list, tuple, dict, set, frozenset, and standard
     pathlib path values, including nested and cyclic containers. Other types are rejected on v1 reads and writes because
-    arbitrary copying cannot safely guarantee isolation. The temporary legacy adapter coordinates these four settings
-    mappings and their supported nested built-in containers with v1 edits, copies mutable inputs, and rejects values it
-    cannot safely isolate. This is not a permanent compatibility guarantee. Other legacy-facing model attributes are
-    not covered by this adapter and must not be assumed safe for concurrent legacy mutation.
+    arbitrary copying cannot safely guarantee isolation. The temporary legacy adapter coordinates these settings,
+    project name and part, design top levels, hooks, and public Design and Fileset operations with v1 edits. It copies
+    mutable inputs and rejects values it cannot safely isolate. This is not a permanent compatibility guarantee. Other
+    legacy-facing model attributes are not covered and must not be assumed safe for concurrent legacy mutation.
 
     Attributes:
         name: Project name.
@@ -1691,6 +1697,8 @@ class Generator:
     other plugins' model reads do not observe half-finished edits, but separate reads may see different completed edits.
     A generator may use multiple outermost edit blocks; nested blocks in the same plugin execution count as the same
     edit, and a generator with no edits may omit them. Generator-specific CLI options are not supported in API v1.
+    A generator must finish or join its own background work accessing the Project Model before its hook returns; the
+    core manages its own Generator workers.
 
     A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
     default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is

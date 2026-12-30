@@ -45,6 +45,10 @@ In both modes, the core prepares edits for later priorities. Validation uses one
 active edit or using a consistent snapshot as needed. Structural errors stop progression; warnings do not, unless
 promoted by configuration.
 
+Each plugin must finish or join its own background work that accesses the Project Model before its hook returns.
+Plugins may use threads or processes without managing model locks. The core manages its own Generator workers; it does
+not promise to discover arbitrary plugin-created work that starts after a hook returns.
+
 A file expected from a generator does not have to exist when the initial project is parsed. Its availability is checked
 when it is needed.
 
@@ -80,11 +84,12 @@ run, safely stopping or awaiting parallel workers. Diagnostics demoted to warnin
 rules. Provisionally, the outer `EditSession.result` reports preparation diagnostics only; it is not the full model
 validation result. Full validation diagnostics are available through the run context at lifecycle boundaries.
 
-During migration, the temporary legacy adapter coordinates defines, parameters, generics, and plusargs with v1 edits.
-It copies mutable inputs, guards supported nested built-in containers, and reports values it cannot safely isolate.
-This does not promise permanent unversioned compatibility or protect unrelated legacy-facing model attributes from
-concurrent mutation. In particular, legacy `Project.part`, `Design.toplevels`, hooks, targets, Filesets, and Files are
-not covered by the settings adapter; mixed runs with concurrent legacy writes through those paths remain unsafe.
+During migration, the temporary legacy adapter coordinates defines, parameters, generics, plusargs, project name and
+part, design top levels, hooks, and public Design and Fileset operations with v1 edits. It copies mutable inputs, guards
+supported nested built-in containers, and reports values it cannot safely isolate. This does not promise permanent
+unversioned compatibility or protect unrelated legacy-facing model attributes from concurrent mutation. In particular,
+legacy targets, the project build directory, and File attributes are not covered; concurrent legacy writes through
+those paths remain unsafe.
 
 ```python
 with project.edit() as edit:

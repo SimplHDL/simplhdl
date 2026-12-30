@@ -348,32 +348,37 @@ class ProjectView(Project):
         self._warned_order_overrides = set()
         self._warned_duplicates = set()
         core._settings_coordinator.bind(
-            self._check_legacy_setting_write, self._check_legacy_setting_conflict, self._report_legacy_setting_error
+            self._check_legacy_write, self._check_legacy_conflict, self._report_legacy_error
         )
 
-    def _check_legacy_setting_write(self):
+    def _check_legacy_write(self):
         if self._failed or self._context.diagnostics.failed:
-            raise ProjectError("A failed project cannot be modified through legacy settings")
+            raise ProjectError("A failed project cannot be modified through the legacy model")
 
-    def _check_legacy_setting_conflict(self):
+    def _check_legacy_conflict(self):
         if self._editing and self._edit_owner != get_ident():
-            error = ProjectError("Legacy setting write conflicts with an active project edit")
-            self._report_legacy_setting_error(error)
+            error = ProjectError("Legacy model write conflicts with an active project edit")
+            self._report_legacy_error(error)
             raise error
 
-    def _report_legacy_setting_error(self, error):
+    def _report_legacy_error(self, error):
         self._failed = True
         self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
 
     @property
     @_stable_read
     def name(self):
-        return self._core.name
+        name = self._core.name
+        if not isinstance(name, str):
+            raise ProjectError("Project name must be text")
+        return str.__str__(name)
 
     @name.setter
     def name(self, value):
         self._require_edit()
-        self._core.name = value
+        if not isinstance(value, str):
+            raise ProjectError("Project name must be text")
+        self._core.name = str.__str__(value)
 
     @property
     @_stable_read
@@ -388,7 +393,7 @@ class ProjectView(Project):
     @property
     @_stable_read
     def top_levels(self):
-        return _top_levels(self._core.defaultDesign.toplevels)
+        return _top_levels(self._core.defaultDesign._toplevels._snapshot())
 
     @top_levels.setter
     def top_levels(self, value):
@@ -412,8 +417,9 @@ class ProjectView(Project):
         return _Settings(self, self._core.plusargs)
 
     @property
+    @_stable_read
     def hooks(self):
-        return {name: tuple(commands) for name, commands in self._core.hooks.items()}
+        return {name: tuple(commands) for name, commands in self._core.hooks._snapshot().items()}
 
     def add_target(self, name, *, flow, args=(), cwd):
         self._require_edit()
@@ -809,6 +815,8 @@ class ProjectView(Project):
                 self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
             )
         self._pending_diagnostics.clear()
+        if self._context.diagnostics.failed:
+            return ValidationResult(diagnostics)
         try:
             # Hierarchies must be acyclic before preparation can traverse them.
             # File cycles can be diagnosed after preparation has recorded all

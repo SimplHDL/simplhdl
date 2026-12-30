@@ -497,4 +497,4 @@ def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monk
 
     assert main() == 1
     assert not observed
-    assert "Cannot safely isolate legacy project setting text" in capsys.readouterr().err
+    assert "Cannot safely isolate legacy model text" in capsys.readouterr().err

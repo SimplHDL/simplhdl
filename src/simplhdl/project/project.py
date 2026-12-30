@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, MutableSequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -39,27 +39,27 @@ class Project(metaclass=_ProjectSingleton):
     _instance: Project | None = None
 
     def __init__(self, name: str, **attributes) -> None:
-        from ._guarded_settings import GuardedSettings, SettingsCoordinator
+        from ._guarded_settings import GuardedCell, GuardedSettings, SettingsCoordinator
 
-        self._name = name
-        self._designs: list[Design] = []
-        self._part: str | None = None
         self._settings_coordinator = SettingsCoordinator()
+        self._name = GuardedCell(self._settings_coordinator, name)
+        self._designs: list[Design] = []
+        self._part = GuardedCell(self._settings_coordinator, None)
         self._generics = GuardedSettings(self._settings_coordinator)
         self._parameters = GuardedSettings(self._settings_coordinator)
         self._defines = GuardedSettings(self._settings_coordinator)
         self._plusargs = GuardedSettings(self._settings_coordinator)
-        self._hooks: dict[str, list[str]] = {}
+        self._hooks = GuardedSettings(self._settings_coordinator)
         self._targets: dict[str, Target] = {}
         self._builddir: Path | None = None
 
     @property
     def name(self) -> str:
-        return self._name
+        return self._name.value
 
     @name.setter
     def name(self, name: str) -> None:
-        self._name = name
+        self._name.value = name
 
     @property
     def buildDir(self) -> Path | None:
@@ -71,18 +71,16 @@ class Project(metaclass=_ProjectSingleton):
 
     @property
     def defaultDesign(self) -> Design | None:
-        if self._designs:
-            return self._designs[0]
-        else:
-            return None
+        with self._settings_coordinator.read():
+            return self._designs[0] if self._designs else None
 
     @property
     def part(self) -> str | None:
-        return self._part
+        return self._part.value
 
     @part.setter
     def part(self, part: str) -> None:
-        self._part = part
+        self._part.value = part
 
     @property
     def generics(self) -> MutableMapping[str, object]:
@@ -101,7 +99,7 @@ class Project(metaclass=_ProjectSingleton):
         return self._plusargs
 
     @property
-    def hooks(self) -> dict[str, list[str]]:
+    def hooks(self) -> MutableMapping[str, MutableSequence[str]]:
         return self._hooks
 
     @property
@@ -122,8 +120,10 @@ class Project(metaclass=_ProjectSingleton):
             raise ProjectError(f"Target '{name}' not found")
 
     def add_design(self, design: Design) -> None:
-        design._project = self
-        self._designs.append(design)
+        with self._settings_coordinator.write():
+            design._settings_coordinator.attach(self._settings_coordinator)
+            design._project = self
+            self._designs.append(design)
 
     def add_define(self, name: str, value: str) -> None:
         if name in self._defines:

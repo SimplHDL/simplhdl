@@ -173,6 +173,7 @@ class Simplhdl:
                     continue
                 generator.run(flow)
                 try:
+                    self.project_view.check_healthy()
                     self.project_view.prepare()
                     self.project_view.check_healthy()
                     self.project_view.generator_completed()
@@ -239,6 +240,7 @@ class Simplhdl:
                 with self.project_view.legacy_execution():
                     if generator.supported_file_types is None or generator.get_files(legacy_flow):
                         generator.run(legacy_flow)
+                    self.project_view.check_healthy()
                     self.project_view.prepare()
                     self.project_view.check_healthy()
                     self.project_view.generator_completed()

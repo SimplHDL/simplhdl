@@ -186,6 +186,69 @@ def test_noop_generator_is_checked_at_the_configured_boundary(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("debug", [False, True])
+def test_joined_generator_workers_finish_before_the_next_priority(tmp_path, monkeypatch, debug):
+    first_done = Event()
+    captured = {}
+    events = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                captured["parent"] = project.add_fileset("parent")
+                captured["dependency"] = project.add_fileset("dependency")
+                captured["parent"].depends_on(captured["dependency"])
+
+    class FirstGenerator(Generator):
+        priority = 100
+
+        def run(self, context, config, project, flow, generator_dir):
+            def first():
+                with project.edit():
+                    captured["parent"].add_file(tmp_path / "parent.sv")
+                events.append("first")
+                first_done.set()
+
+            def second():
+                assert first_done.wait(5)
+                with project.edit():
+                    captured["dependency"].add_file(tmp_path / "dependency.sv")
+                events.append("second")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first_result = pool.submit(first)
+                second_result = pool.submit(second)
+                first_result.result(timeout=5)
+                second_result.result(timeout=5)
+
+    class SecondGenerator(Generator):
+        priority = 50
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert [ref.path.name for ref in project.files()] == ["dependency.sv", "parent.sv"]
+            events.append("later")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "first": FirstGenerator, "second": SecondGenerator, "test": TestFlow},
+    )
+    if debug:
+        monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
+    assert main() is None
+    assert events == ["first", "second", "later", "flow"]
+
+
+@pytest.mark.parametrize("debug", [False, True])
 @pytest.mark.parametrize("severity", ["error", "fatal"])
 def test_effective_error_in_edit_stops_the_run_immediately(tmp_path, monkeypatch, debug, severity):
     events = []

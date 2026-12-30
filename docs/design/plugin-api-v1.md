@@ -59,6 +59,10 @@ locks to plugins. Separate reads may see different completed edits. The editing 
 the block; queries that require a valid dependency order may fail if the graph is temporarily invalid. The model-editing
 interface remains under review.
 
+Each plugin must finish or join its own background work that accesses the Project Model before its hook returns.
+Plugins may use threads or processes without managing model locks. The core manages its own Generator workers; it does
+not promise to discover arbitrary plugin-created work that starts after a hook returns.
+
 An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The
 core provides a `project.edit()` context manager for grouped, exclusive model edits. The core prepares the model when an
 outermost edit exits; full validation runs at the lifecycle boundaries described below.

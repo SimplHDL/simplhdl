@@ -1,4 +1,4 @@
-"""Run-scoped protection for the temporary legacy settings interface."""
+"""Run-scoped protection for temporary legacy model values."""
 
 from __future__ import annotations
 
@@ -17,29 +17,50 @@ class _UnsafeLegacyValue(ProjectError):
 
 class SettingsCoordinator:
     def __init__(self):
-        self.lock = RLock()
+        self._lock = RLock()
+        self._target = self
         self._check = None
         self._conflict = None
         self._unsafe = None
 
+    @property
+    def lock(self):
+        return self._target._lock
+
+    def attach(self, target):
+        with self._lock:
+            self._target = target._target
+
+    @contextmanager
+    def read(self):
+        while True:
+            target = self._target
+            with target._lock:
+                if target is self._target:
+                    yield target
+                    return
+
     def bind(self, check, conflict, unsafe):
-        with self.lock:
-            self._check = check
-            self._conflict = conflict
-            self._unsafe = unsafe
+        with self.read() as target:
+            target._check = check
+            target._conflict = conflict
+            target._unsafe = unsafe
 
     @contextmanager
     def write(self):
-        if self._conflict is not None:
-            self._conflict()
-        with self.lock:
-            if self._check is not None:
-                self._check()
+        target = self._target
+        if target._check is not None:
+            target._check()
+        if target._conflict is not None:
+            target._conflict()
+        with self.read() as target:
+            if target._check is not None:
+                target._check()
             try:
                 yield
             except _UnsafeLegacyValue as exc:
-                if self._unsafe is not None:
-                    self._unsafe(exc)
+                if target._unsafe is not None:
+                    target._unsafe(exc)
                 raise
 
 
@@ -62,11 +83,9 @@ def _copy_value(value):
                 try:
                     safe_text = type(item).__hash__ is str.__hash__ and (item == text) is True
                 except Exception as exc:
-                    raise _UnsafeLegacyValue("Cannot safely isolate legacy project setting text") from exc
+                    raise _UnsafeLegacyValue("Cannot safely isolate legacy model text") from exc
                 if not safe_text:
-                    raise _UnsafeLegacyValue(
-                        "Cannot safely isolate legacy project setting text with custom hashing or equality"
-                    )
+                    raise _UnsafeLegacyValue("Cannot safely isolate legacy model text with custom hashing or equality")
             memo[id(item)] = text
             continue
         kind = type(item)
@@ -91,7 +110,7 @@ def _copy_value(value):
         elif kind in (list, tuple, set, frozenset):
             pending.extend(item)
         else:
-            raise _UnsafeLegacyValue(f"Cannot safely isolate legacy project setting value of type {kind.__name__}")
+            raise _UnsafeLegacyValue(f"Cannot safely isolate legacy model value of type {kind.__name__}")
     return deepcopy(value, memo)
 
 
@@ -101,11 +120,11 @@ class _GuardedValue:
         self._value = value
 
     def __deepcopy__(self, memo):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return deepcopy(self._value, memo)
 
     def _snapshot(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return deepcopy(self._value)
 
     def __repr__(self):
@@ -134,7 +153,7 @@ def _expose(coordinator, value):
 
 class _GuardedMapping(_GuardedValue, MutableMapping):
     def __getitem__(self, key):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return _expose(self._coordinator, self._value[key])
 
     def __setitem__(self, key, value):
@@ -154,11 +173,11 @@ class _GuardedMapping(_GuardedValue, MutableMapping):
             del self._value[key]
 
     def __iter__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return iter(tuple(self._value))
 
     def __len__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return len(self._value)
 
     def copy(self):
@@ -195,7 +214,7 @@ class _GuardedMapping(_GuardedValue, MutableMapping):
 
 class _GuardedList(_GuardedValue, MutableSequence):
     def __getitem__(self, index):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             value = self._value[index]
             return deepcopy(value) if isinstance(index, slice) else _expose(self._coordinator, value)
 
@@ -217,7 +236,7 @@ class _GuardedList(_GuardedValue, MutableSequence):
             del self._value[index]
 
     def __len__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return len(self._value)
 
     def insert(self, index, value):
@@ -256,25 +275,25 @@ class _GuardedList(_GuardedValue, MutableSequence):
 
 class _GuardedByteArray(_GuardedList):
     def __bytes__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return bytes(self._value)
 
     def decode(self, *args, **kwargs):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return self._value.decode(*args, **kwargs)
 
 
 class _GuardedSet(_GuardedValue, MutableSet):
     def __contains__(self, value):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return value in self._value
 
     def __iter__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return iter(tuple(self._value))
 
     def __len__(self):
-        with self._coordinator.lock:
+        with self._coordinator.read():
             return len(self._value)
 
     def add(self, value):
@@ -315,3 +334,26 @@ class GuardedSettings(_GuardedMapping):
 
     def __init__(self, coordinator):
         super().__init__(coordinator, {})
+
+
+class GuardedCell(_GuardedValue):
+    """A legacy scalar or container value protected by the same coordinator."""
+
+    def __init__(self, coordinator, value):
+        super().__init__(coordinator, _copy_value(value))
+
+    @property
+    def value(self):
+        with self._coordinator.read():
+            return _expose(self._coordinator, self._value)
+
+    @value.setter
+    def value(self, value):
+        with self._coordinator.write():
+            if (
+                isinstance(value, _GuardedValue)
+                and value._coordinator is self._coordinator
+                and self._value is value._value
+            ):
+                return
+            self._value = _copy_value(value)
