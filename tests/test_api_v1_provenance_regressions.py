@@ -6,7 +6,7 @@ from importlib.metadata import EntryPoint
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import Flow, FlowInfo, Generator, Parser
+from simplhdl.api.v1 import FileType, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
@@ -283,3 +283,55 @@ def test_inactive_source_reference_edit_stops_flow_even_when_caught(tmp_path, mo
     outcome = run_plugins(tmp_path, monkeypatch, {"parser": ExampleParser, "generate": Generate, "test": Check})
     assert outcome == 1
     assert observed == [False]
+
+
+def test_mapping_declarations_survive_generated_replacement_and_provenance(tmp_path, monkeypatch):
+    observed = []
+
+    class MappingParser(ExampleParser):
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("plugin.output"), extensions=[".custom"])
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(tmp_path / "package.sv")
+                fileset.add_file(tmp_path / "source.sv", file_type="missing-type")
+
+    class Generate(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            package, source = project.files()
+            with project.edit():
+                project.add_generated_file(
+                    tmp_path / "replacement.custom",
+                    fileset=source.fileset,
+                    file_type=context.file_types.detect(tmp_path / "replacement.custom"),
+                    replaces=source,
+                    inputs=[source],
+                    after=[package],
+                )
+                project.add_generated_file(tmp_path / "unknown.sv", fileset=source.fileset, file_type=None)
+
+    class Check(ExampleFlow):
+        def run(self, context, config, project, info):
+            package, replacement, unknown = project.files()
+            declared = project.files(view="source")
+            observed.extend(
+                [
+                    (package.file_type, package.declared_file_type),
+                    (declared[1].file_type, declared[1].declared_file_type),
+                    (replacement.file_type, replacement.declared_file_type),
+                    (replacement.inputs[0].file_type, replacement.inputs[0].declared_file_type),
+                    (unknown.file_type, unknown.declared_file_type),
+                    project.validate_compile_plan([package, replacement]).can_continue,
+                ]
+            )
+
+    outcome = run_plugins(tmp_path, monkeypatch, {"parser": MappingParser, "generate": Generate, "test": Check})
+    assert outcome is None
+    assert observed == [
+        ("systemverilogfile", None),
+        (None, "missing-type"),
+        ("plugin.output", "plugin.output"),
+        (None, "missing-type"),
+        (None, None),
+        True,
+    ]

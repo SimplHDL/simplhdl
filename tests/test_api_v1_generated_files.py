@@ -246,7 +246,6 @@ def test_final_plan_checks_explicit_order_not_provenance(tmp_path, monkeypatch):
 
 def test_output_properties_and_explicit_empty_provenance(tmp_path, monkeypatch):
     from simplhdl.api.v1 import FileProperty, FileType
-    from simplhdl.project.project import ProjectError
 
     spec = tmp_path / "project.spec"
     spec.write_text("project")
@@ -265,8 +264,6 @@ def test_output_properties_and_explicit_empty_provenance(tmp_path, monkeypatch):
         def run(self, context, config, project, flow, generator_dir):
             (source,) = project.files()
             with project.edit():
-                with pytest.raises(ProjectError, match="Unregistered"):
-                    project.add_generated_file(generator_dir / "bad.sv", fileset=source.fileset, file_type="missing")
                 project.add_generated_file(
                     generator_dir / "future-dir",
                     fileset=source.fileset,
