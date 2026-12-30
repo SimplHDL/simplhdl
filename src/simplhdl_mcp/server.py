@@ -2,27 +2,33 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import wraps
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+import traceback
+from collections.abc import Callable, Mapping
+from typing import Any, TypedDict, cast
 
 from simplhdl import __version__
+from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
 
 from .context import (
     build_flow_cli_args,
     build_server_instructions,
+    ensure_plugins_loaded,
     get_skill_data,
     load_project,
     read_log_file,
     register_external_mcp_extensions,
     run_simpl_cli,
-    serialize_files,
-    serialize_fileset_tree,
+    serialize_model_files,
+    serialize_model_fileset_tree,
     serialize_flows,
     serialize_plugins,
     serialize_project_info,
     serialize_targets,
+    verify_loaded_v1_plugins,
 )
 
 
@@ -54,6 +60,60 @@ def get_project_info(
     return serialize_project_info(project)
 
 
+class FileListResponse(TypedDict):
+    """MCP list-files result and request-level inspection completeness."""
+
+    result: list[dict[str, Any]]
+    selection_declared: bool
+
+
+def _list_files_response(
+    project_dir: str = ".",
+    projectspec: str | None = None,
+    order: str = "compile",
+    usedin: str | None = None,
+    file_type: str | None = None,
+    library: str | None = None,
+    fileset: str | None = None,
+    run_generators_for_flow: str | None = None,
+    outputdir: str = "_build",
+    flow: str | None = None,
+    generate: bool = False,
+    view: str = "active",
+) -> FileListResponse:
+    """
+    List files in the SimplHDL project in 'compile' or 'hierarchy' order.
+
+    Optional filters:
+    - usedin: 'simulation' or 'implementation'
+    - file_type: class name such as 'SystemVerilogFile', 'VerilogFile', 'VhdlFile', 'SystemRdlFile', 'VivadoXdcFile'
+    - library: HDL library name (e.g., 'work')
+    - fileset: exact fileset name
+    - run_generators_for_flow: flow name (e.g., 'questasim' or 'vivado') to run code/IP generators before listing files
+    - flow: inspect files in the context of this flow, including generator inputs before generation
+    - generate: run generators before listing files (requires flow; may run external tools and write files)
+    - view: 'active' (selected files) or 'source' (all original declarations)
+    """
+    project_options = dict(
+        project_dir=project_dir,
+        projectspec=projectspec,
+        outputdir=outputdir,
+        run_generators_for_flow=run_generators_for_flow,
+        flow=flow,
+        generate=generate,
+    )
+    file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset, view=view)
+    if generate or run_generators_for_flow:
+        return cast(FileListResponse, _generated_inspection("files", project_options, file_options))
+    project, inspector, declared = load_project(**project_options, return_inspection=True)
+    return {
+        "result": serialize_model_files(
+            project, inspector.project, **file_options, selected=inspector.files, selection_declared=declared
+        ),
+        "selection_declared": declared,
+    }
+
+
 def list_files(
     project_dir: str = ".",
     projectspec: str | None = None,
@@ -66,32 +126,23 @@ def list_files(
     outputdir: str = "_build",
     flow: str | None = None,
     generate: bool = False,
+    view: str = "active",
 ) -> list[dict[str, Any]]:
-    """
-    List files in the SimplHDL project in 'compile' or 'hierarchy' order.
-
-    Optional filters:
-    - usedin: 'simulation' or 'implementation'
-    - file_type: class name such as 'SystemVerilogFile', 'VerilogFile', 'VhdlFile', 'SystemRdlFile', 'VivadoXdcFile'
-    - library: HDL library name (e.g., 'work')
-    - fileset: exact fileset name
-    - run_generators_for_flow: flow name (e.g., 'questasim' or 'vivado') to run code/IP generators before listing files
-    - flow: inspect files in the context of this flow, including generator inputs before generation
-    - generate: run generators before listing files (requires flow; may run external tools and write files)
-    """
-    project_options = dict(
-        project_dir=project_dir,
-        projectspec=projectspec,
-        outputdir=outputdir,
-        run_generators_for_flow=run_generators_for_flow,
-        flow=flow,
-        generate=generate,
-    )
-    file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset)
-    if generate or run_generators_for_flow:
-        return _generated_inspection("files", project_options, file_options)
-    project = load_project(**project_options)
-    return serialize_files(project, **file_options)
+    """Return file entries; the MCP tool additionally reports request-level completeness."""
+    return _list_files_response(
+        project_dir,
+        projectspec,
+        order,
+        usedin,
+        file_type,
+        library,
+        fileset,
+        run_generators_for_flow,
+        outputdir,
+        flow,
+        generate,
+        view,
+    )["result"]
 
 
 def get_fileset_tree(
@@ -101,6 +152,7 @@ def get_fileset_tree(
     outputdir: str = "_build",
     flow: str | None = None,
     generate: bool = False,
+    view: str = "active",
 ) -> dict[str, Any]:
     """
     Validate the project DAG and return the fileset hierarchy and files per fileset.
@@ -109,9 +161,9 @@ def get_fileset_tree(
         project_dir=project_dir, projectspec=projectspec, outputdir=outputdir, flow=flow, generate=generate
     )
     if generate:
-        return _generated_inspection("filesets", project_options, {"order": order})
-    project = load_project(**project_options)
-    return serialize_fileset_tree(project, order=order)
+        return _generated_inspection("filesets", project_options, {"order": order, "view": view})
+    _, inspector, declared = load_project(**project_options, return_inspection=True)
+    return serialize_model_fileset_tree(inspector, order=order, view=view, selection_declared=declared)
 
 
 def list_targets(
@@ -247,8 +299,17 @@ def read_flow_log(
     return read_log_file(flow=flow, project_dir=project_dir, outputdir=outputdir, tail_lines=tail_lines)
 
 
-def create_server() -> Any:
-    """Create and configure the SimplHDL MCP server, including third-party extensions."""
+def create_server(
+    *,
+    severity_overrides: Mapping[str, str] | None = None,
+    diagnostic_sink: Callable[[Diagnostic], None] | None = None,
+) -> Any:
+    """Create the server with independently configured startup diagnostics.
+
+    API v1 extensions receive their startup plugin section and server-scoped reporter. This
+    configuration and reporter are independent of any subsequent project run. Hook names and
+    legacy extension integration remain provisional until API v1 is released.
+    """
     try:
         from mcp.server.mcpserver import MCPServer
     except ModuleNotFoundError as exc:
@@ -256,10 +317,29 @@ def create_server() -> Any:
             raise
         raise ImportError('MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"') from exc
 
+    startup = RunContext(sink=diagnostic_sink, severity_overrides=severity_overrides)
+    definitions_registered = ensure_plugins_loaded(startup)
+    if not definitions_registered:
+        verify_loaded_v1_plugins(startup)
     instructions = build_server_instructions()
     mcp = MCPServer("simplhdl", instructions=instructions)
 
     mcp.tool()(get_project_info)
+
+    @wraps(_list_files_response)
+    def list_files(*args: Any, **kwargs: Any) -> FileListResponse:
+        from mcp.types import CallToolResult, TextContent
+
+        result = _list_files_response(*args, **kwargs)
+        # MCP passes CallToolResult through and validates its structured content
+        # against the declared response schema. Preserve one text block per file.
+        content = [
+            TextContent(type="text", text=json.dumps(item, ensure_ascii=False, indent=2, default=str))
+            for item in result["result"]
+        ]
+        return cast(FileListResponse, CallToolResult(content=content, structured_content=result))
+
+    list_files.__name__ = "list_files"
     mcp.tool()(list_files)
     mcp.tool()(get_fileset_tree)
     mcp.tool()(list_targets)
@@ -273,7 +353,7 @@ def create_server() -> Any:
 
     mcp.resource("simplhdl://skills/project-spec")(project_spec_skill_resource)
 
-    register_external_mcp_extensions(mcp)
+    register_external_mcp_extensions(mcp, startup, definitions_registered=definitions_registered)
     return mcp
 
 
@@ -293,14 +373,43 @@ def parse_mcp_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="stdio",
         help="MCP transport protocol (default: stdio)",
     )
+    parser.add_argument(
+        "--diagnostic-severity",
+        action="append",
+        default=[],
+        metavar="IDENTIFIER=SEVERITY",
+        help="Provisional server-startup diagnostic severity override; namespace patterns end in .*",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_mcp_args(argv)
+    diagnostics: list[Diagnostic] = []
+
+    def display(item: Diagnostic) -> None:
+        diagnostics.append(item)
+        print(f"{item.severity}: {item.identifier}: {item.message}", file=sys.stderr)
+
     try:
-        server = create_server()
+        overrides = {}
+        for setting in args.diagnostic_severity:
+            identifier, separator, severity = setting.partition("=")
+            if not separator:
+                raise ValueError(f"Invalid diagnostic severity setting: {setting}")
+            overrides[identifier] = severity
+        server = create_server(
+            diagnostic_sink=display,
+            severity_overrides=overrides,
+        )
+    except DiagnosticFailure as exc:
+        if exc.__cause__ is not None and any(item.cause is exc.__cause__ for item in diagnostics):
+            traceback.print_exception(type(exc.__cause__), exc.__cause__, exc.__cause__.__traceback__, file=sys.stderr)
+        return 1
     except ImportError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
