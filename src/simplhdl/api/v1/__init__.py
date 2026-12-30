@@ -1,0 +1,1370 @@
+"""Draft plugin API v1.
+
+This module describes a proposed interface for documentation and review. It is not connected to the existing
+SimplHDL project model or plugin system; its classes and operations are not implemented. Names and signatures can
+change before API v1 is released. Plugins select an API version through their imports and declare compatible SimplHDL
+package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
+separate plugin API-version field is not required.
+"""
+
+from __future__ import annotations
+
+from argparse import ArgumentParser, Namespace
+from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Sequence, Set
+from contextlib import AbstractContextManager
+from pathlib import Path
+from typing import Generic, TypeVar
+
+__all__ = [
+    "CliArguments",
+    "Diagnostic",
+    "DiagnosticLocation",
+    "DiagnosticReporter",
+    "DiagnosticRegistry",
+    "EditSession",
+    "FileReference",
+    "FileType",
+    "FileTypeRegistry",
+    "Fileset",
+    "Flow",
+    "FlowInfo",
+    "Generator",
+    "InvalidOptionValue",
+    "InvalidPluginDefaultError",
+    "OptionResolution",
+    "OptionResolver",
+    "OptionSourceLabels",
+    "Parser",
+    "Project",
+    "RunContext",
+    "SourceLocation",
+    "UNSET",
+    "ValidationResult",
+]
+
+_OptionValue = TypeVar("_OptionValue")
+
+UNSET = object()
+"""Marker for an option candidate that was not supplied."""
+
+
+class CliArguments:
+    """Core-provided access to parsed and explicitly supplied command-line options.
+
+    Instances are available through the run context. Options are identified by their argument-parser destination
+    name; aliases for the same destination refer to the same option. CLI parse errors are reported through the core
+    diagnostic reporter, while retaining usage text and a nonzero exit status. A help request is normal output, not a
+    diagnostic. Flow plugins declare command-line arguments using Python argparse objects supplied by the core;
+    parser- and generator-specific CLI options are not supported in API v1. Exact hook signatures are still under
+    review.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def args(self) -> Namespace:
+        """Parsed CLI namespace, including argument-parser defaults.
+
+        For options also supplied by environment or configuration, use explicit() when applying source precedence:
+        an argument-parser default is not an explicitly supplied CLI value. How non-CLI runs provide this namespace
+        remains under review.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def explicit(self, name: str) -> object:
+        """Return a CLI option's explicitly supplied value, or UNSET when it was not supplied.
+
+        Explicit values such as zero, False, an empty string, and None remain values; an argument-parser default is not
+        an explicitly supplied value. Repeated options return the argument parser's final parsed value, respecting its
+        action, such as append or count. Asking for an unknown destination name is a plugin error, not an absent
+        candidate.
+
+        Args:
+            name: Argument-parser destination name identifying the CLI option.
+
+        Returns:
+            The explicitly supplied value, or UNSET when the option was not supplied.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class OptionResolution(Generic[_OptionValue]):
+    """The result of resolving one configuration option.
+
+    Diagnostics are reported through the core reporter. An optional option may be unset without preventing continuation;
+    an invalid explicit command-line value prevents continuation without falling back. The is_set flag distinguishes an
+    absent option from an explicitly supplied value, including None when accepted by the plugin.
+
+    Attributes:
+        value: Selected value, or None when no value is set.
+        source: Source of the selected value: CLI, environment, TOML, or default; None when unset.
+        is_set: Whether a value was selected.
+        can_continue: Whether this resolution permits execution to continue.
+    """
+
+    value: _OptionValue | None
+    source: str | None
+    is_set: bool
+    can_continue: bool
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class InvalidOptionValue(ValueError):
+    """Signal expected invalid input from a configuration converter or validator.
+
+    The optional configuration helper catches this exception for user-supplied candidates and applies the
+    source-specific invalid-value policy. If a plugin-supplied default is evaluated and rejected, the helper raises a
+    plugin error instead of silently falling back. Other exceptions, including an unwrapped ValueError from a
+    converter, also surface as plugin failures rather than triggering fallback.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """Describe why an option value is invalid.
+
+        Args:
+            reason: Explanation suitable for a diagnostic.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class InvalidPluginDefaultError(RuntimeError):
+    """A plugin-supplied default failed validation.
+
+    The helper raises this plugin error when it evaluates and rejects a default, chaining the original
+    InvalidOptionValue as its cause. The chained traceback identifies the calling plugin code; a registered plugin
+    identifier is not required in the exception.
+
+    Attributes:
+        option: Name of the option with the invalid default.
+    """
+
+    option: str
+
+    def __init__(self, option: str) -> None:
+        """Identify the option with an invalid plugin default.
+
+        Args:
+            option: Name of the option with the invalid default.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class OptionSourceLabels:
+    """Optional source labels for configuration diagnostics.
+
+    TOML paths use separate key segments so that keys containing dots remain unambiguous. A missing label causes the
+    helper to report the option name and source category instead.
+
+    Attributes:
+        cli: Command-line option label, if available.
+        env: Environment-variable name, if available.
+        toml: TOML key path as separate segments, if available.
+    """
+
+    cli: str | None
+    env: str | None
+    toml: Sequence[str] | None
+
+    def __init__(
+        self,
+        *,
+        cli: str | None = None,
+        env: str | None = None,
+        toml: Sequence[str] | None = None,
+    ) -> None:
+        """Describe source labels for an option.
+
+        Args:
+            cli: Command-line option label, if available.
+            env: Environment-variable name, if available.
+            toml: TOML key path as separate segments, if available.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class OptionResolver:
+    """Optional core helper for resolving one plugin option at a time.
+
+    Instances are provided through the run context. The helper applies source precedence, source-specific invalid
+    value handling, and diagnostic configuration. Its interface is a draft and is not connected to the plugin system.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def resolve(
+        self,
+        name: str,
+        *,
+        cli: object = UNSET,
+        env: object = UNSET,
+        toml: object = UNSET,
+        default: object = UNSET,
+        labels: OptionSourceLabels | None = None,
+        convert: Callable[[object], _OptionValue] | None = None,
+        validate: Callable[[_OptionValue], None] | None = None,
+        required: bool = False,
+    ) -> OptionResolution[_OptionValue]:
+        """Resolve an option from plugin-supplied candidates.
+
+        Candidates are considered in order: explicit CLI, environment, TOML, then default. Use UNSET for a source
+        that did not supply the option; falsey values and None remain present candidates. A converter runs before the
+        validator for CLI, environment, and TOML candidates when supplied. The plugin default is already in its final
+        type and is validated without conversion. Signal expected invalid input by raising InvalidOptionValue; other
+        exceptions surface as plugin failures. Resolution stops at the first valid candidate; unused lower-priority
+        values and defaults are not validated.
+
+        An invalid explicit CLI value is an error and does not fall back. Invalid environment or TOML values produce
+        a warning and cause the next lower-priority source to be tried. If no valid candidate remains, a required
+        option produces a fatal diagnostic; an optional option may remain unset. Diagnostics go through the run's
+        reporter. If the plugin-supplied default is evaluated and rejected, the helper raises InvalidPluginDefaultError
+        rather than silently falling back or leaving the option unset. The diagnostic identifiers and detailed callable
+        types remain under review. Plugins can provide optional source labels so diagnostics identify the exact CLI
+        option, environment variable, or TOML key. Without a label, the helper reports the option name and source
+        category.
+
+        Args:
+            name: Option name used to identify the setting in diagnostics.
+            cli: Explicit CLI candidate, or UNSET if the option was not supplied on the command line.
+            env: Environment candidate, or UNSET if absent.
+            toml: Plugin TOML candidate, or UNSET if absent.
+            default: Already-converted plugin default, or UNSET if there is no default.
+            labels: Optional labels identifying the CLI option, environment variable, or TOML key.
+            convert: Optional plugin-supplied conversion function.
+            validate: Optional plugin-supplied validator; raise InvalidOptionValue for invalid input.
+            required: Whether the absence of a valid value is fatal.
+
+        Returns:
+            The selected value and source, presence flag, and whether execution can continue.
+
+        Raises:
+            InvalidPluginDefaultError: If an evaluated plugin default fails validation.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def check_unknown_keys(
+        self,
+        config: Mapping[str, object],
+        *,
+        known_keys: Collection[str],
+        section_path: Sequence[str] = (),
+    ) -> ValidationResult:
+        """Check a plugin configuration section for unrecognized keys.
+
+        Plugins opt in by calling this operation and supplying their supported keys. Unknown keys produce diagnostics
+        that are warnings by default; configured severity overrides still apply. The result indicates whether execution
+        can continue. The operation checks only the supplied section; a plugin calls it separately for nested sections.
+        A section path can identify the table in diagnostics; keeping path segments separate permits TOML keys that
+        contain dots. Diagnostic identifiers are still under review.
+
+        Args:
+            config: Plugin configuration section to check.
+            known_keys: Keys recognized by the plugin in this section.
+            section_path: TOML section keys used to identify unknown options in diagnostics.
+
+        Returns:
+            Diagnostics and whether the plugin can continue after the check.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class SourceLocation:
+    """An optional location of a declaration in a source document.
+
+    Parsers can provide a source document path and, when available, a line and column. The model remains usable when
+    a parser or its specification format cannot provide line or column information.
+
+    Attributes:
+        path: Path of the source document containing the declaration.
+        line: Line number, if available.
+        column: Column number, if available.
+    """
+
+    path: Path
+    line: int | None
+    column: int | None
+
+    def __init__(self, path: str | Path, *, line: int | None = None, column: int | None = None) -> None:
+        """Describe a declaration location.
+
+        Args:
+            path: Path of the source document.
+            line: Line number, if available.
+            column: Column number, if available.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Diagnostic:
+    """A structured message produced by core or plugin validation.
+
+    Users can configure severities by stable, namespaced identifier. A diagnostic can have multiple locations or none.
+    Plugin-specific requirements use the same configurable message system as core diagnostics. Diagnostics are
+    registered with the core before emission. An error can be demoted only when its emitter marks that occurrence as
+    safe to demote. Namespace allocation is still under review.
+
+    Attributes:
+        identifier: Stable identifier for configuring this diagnostic.
+        severity: Effective severity: info, warning, error, or fatal.
+        message: Human-readable explanation.
+        locations: Relevant model objects and source locations, when available.
+    """
+
+    identifier: str
+    severity: str
+    message: str
+    locations: Sequence[DiagnosticLocation]
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class DiagnosticLocation:
+    """A model object and its optional source location associated with a diagnostic.
+
+    Either the model object or source location may be unavailable. A duplicate warning can include one location for
+    each declaration, preserving model context even when a parser cannot provide a source line or column.
+
+    Attributes:
+        model_object: Relevant model object, such as a file reference or fileset, if available.
+        source_location: Location of the declaration in a source document, if available.
+    """
+
+    model_object: object | None
+    source_location: SourceLocation | None
+
+    def __init__(
+        self,
+        *,
+        model_object: object | None = None,
+        source_location: SourceLocation | None = None,
+    ) -> None:
+        """Describe a location associated with a diagnostic.
+
+        Args:
+            model_object: Relevant model object, such as a file reference or fileset, if available.
+            source_location: Location of the declaration, if available.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class DiagnosticReporter:
+    """Core-provided reporter for structured plugin diagnostics.
+
+    The reporter applies user severity configuration and collects diagnostics for presentation through the active
+    interface, such as the CLI or MCP. The CLI displays each diagnostic as it is reported, without printing it again
+    when the validation result is returned. The same diagnostics remain available in structured results. Ordinary
+    progress and debug logging can continue to use Python logging. The reporter belongs to a run context that exists
+    before the project. The core passes the context explicitly to plugin hooks, including registration hooks. Severity
+    configuration can target a namespace, such as vivado.*, or a complete identifier. The most specific matching
+    namespace takes precedence over broader namespaces, and the complete identifier takes precedence over all
+    namespaces. Fatal and error-demotion rules still apply.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def emit(
+        self,
+        identifier: str,
+        *,
+        message: str,
+        locations: Sequence[DiagnosticLocation] = (),
+        severity: str | None = None,
+        allow_error_demotion: bool = False,
+    ) -> Diagnostic:
+        """Report a registered diagnostic.
+
+        Emitting an unregistered identifier is a plugin error. The core applies configured severity overrides and
+        collects the resulting structured diagnostic. Fatal diagnostics cannot be demoted. Errors may be demoted
+        only when the emitter marks the occurrence as safe to demote. If a requested demotion cannot be applied, the
+        error remains an error and the core explains why. This control does not restrict demotion of warnings.
+
+        Args:
+            identifier: Registered, stable diagnostic identifier.
+            message: Human-readable explanation for this occurrence.
+            locations: Relevant model objects or source locations, if available.
+            severity: Severity for this occurrence before user configuration, or None for the registered default.
+            allow_error_demotion: Mark an error occurrence as safe to demote when continuation is possible.
+
+        Returns:
+            The structured diagnostic after applying severity configuration.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class DiagnosticRegistry:
+    """Core-managed registration of stable diagnostic identifiers.
+
+    Core and plugin diagnostics are registered before emission with their default severities. The core detects
+    duplicate identifiers, applies user severity configuration, and makes registered diagnostics discoverable.
+    A plugin defines each identifier and default severity once; the core registers those definitions separately in
+    the server and run scopes, which retain independent configuration. Plugins provide a scope-neutral
+    register_diagnostics(registry) hook; it receives the target registry directly and does not require an MCP server
+    or a per-run context.
+    User severity overrides are core configuration because they can apply across plugins.
+    Emitting an unregistered identifier is a plugin error; the core does not silently register it or invent a
+    severity. An override for an unregistered identifier or an unmatched namespace pattern instead produces a warning
+    by default. Like other warnings, it can be promoted by user configuration. Related plugins may share a namespace,
+    but each complete identifier is registered only once; multiple plugins may emit that registered diagnostic.
+    Namespace allocation is still under review.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def register(self, identifier: str, *, default_severity: str) -> None:
+        """Register a diagnostic identifier and its default severity.
+
+        Args:
+            identifier: Stable, namespaced identifier, such as vivado.unsupported_library.
+            default_severity: Default severity: info, warning, error, or fatal.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class RunContext:
+    """State shared for one SimplHDL run, independent of the Project Model.
+
+    The core creates the run context before loading plugins, so diagnostics can be reported before a project exists.
+    It is run-scoped rather than a global singleton. The core passes it explicitly to each run-scoped plugin hook,
+    including registration hooks. MCP extension registration is a separate server-startup hook and does not receive a
+    per-run context. The core loads TOML configuration and explicitly passes each plugin's section to its run-scoped
+    hooks alongside the run context. A missing section is an empty mapping; the plugin interprets and validates its own
+    options. When a setting is available from multiple sources, precedence is an explicit command-line option,
+    environment variable, TOML configuration, then plugin default. A command-line parser's default is not an explicit
+    option. An invalid explicit command-line value is an error and does not automatically fall back. Each plugin decides
+    how to validate its options; warning about unknown keys is recommended. For invalid environment or TOML values,
+    warning and trying the next lower-priority source is recommended. If a required option has no valid value from any
+    source, a fatal diagnostic is recommended; an optional option may remain unset. Using a deprecated but supported
+    setting with a warning is recommended, while removed or invalid settings can fall back. The plugin maintainer
+    decides the deprecation policy. The core provides an optional helper that resolves one option at a time using
+    plugin-supplied candidate values, validation, and defaults. It distinguishes missing candidates from explicit
+    falsey values such as zero, False, or an empty string, which can be used when the plugin accepts them. Its
+    plugin-supplied converter is optional; conversion failures follow the same source-specific rules as invalid values.
+    Plugins signal expected invalid input with InvalidOptionValue; other converter or validator exceptions surface as
+    plugin failures instead of triggering a silent fallback. Plugins access the helper through context.options.resolve;
+    the core provides a way to distinguish explicitly supplied CLI options from argument-parser defaults. Detailed
+    callable types, helper diagnostic identifiers, and exact hook signatures are still under review.
+
+    Attributes:
+        cli: Access to parsed and explicitly supplied command-line option values.
+        diagnostics: Core-provided reporter for structured diagnostics in this run.
+        diagnostic_registry: Core-managed diagnostic registry for plugin registration.
+        file_types: Core-managed file-type registry for plugin registration and discovery.
+        options: Optional helper for resolving plugin configuration options.
+    """
+
+    cli: CliArguments
+    diagnostics: DiagnosticReporter
+    diagnostic_registry: DiagnosticRegistry
+    file_types: FileTypeRegistry
+    options: OptionResolver
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class ValidationResult:
+    """Structured diagnostics and whether validation permits execution to continue.
+
+    Effective error and fatal severities prevent execution from continuing to the next stage. A fatal diagnostic cannot
+    be demoted; an error may be demoted when the emitter marks that occurrence as safe to demote. Validation collects
+    other diagnostics it can safely detect before returning; checking stops immediately when continuing would be unsafe
+    or impossible.
+
+    Attributes:
+        diagnostics: Diagnostics produced by validation.
+        can_continue: Whether execution can continue after validation.
+    """
+
+    diagnostics: Sequence[Diagnostic]
+    can_continue: bool
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class EditSession:
+    """The result of a grouped Project Model edit.
+
+    The result becomes available after the outermost edit block exits when validation is enabled. It is None while
+    validation has not yet run or when full validation is deferred to the end of generation. A failed result marks the
+    run failed whether or not a plugin inspects it.
+
+    Attributes:
+        result: Validation result for the completed edit, or None when not yet available or deferred.
+    """
+
+    result: ValidationResult | None
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class FileReference:
+    """A use of a filesystem file or directory in a design.
+
+    Directory references can represent search paths, such as directories for Verilog includes or memory files. The
+    reference's type tells consuming plugins how to use it; a directory is not itself an HDL file to compile. Two
+    references may use the same path with different properties, such as different VHDL libraries.
+    A reference that is replaced or removed retains its last path and properties for inspection; it does not redirect
+    to a replacement. Operations requiring an active reference reject it. Properties are read-only to callers; changes
+    use explicit model operations inside project.edit(). Instances are provided by the project model; direct
+    construction is not implemented.
+
+    Attributes:
+        path: Absolute path for this reference in its selected view, used for diagnostics and tool invocation.
+        fileset: Fileset containing this reference.
+        library: Effective HDL library, if applicable.
+        usage: Non-empty effective usages for this reference.
+        file_type: Registered type identifier, or None when unknown.
+        declared_file_type: Explicitly declared type identifier, if any, including an unregistered identifier.
+        properties: Read-only effective type-defined properties, including inherited defaults.
+        generated: Whether this reference represents a generated file.
+        inputs: Known source references for a generated file, or None when provenance is unknown.
+        inputs_complete: Whether the known input list is complete.
+        is_active: Whether this reference is currently active in the Project Model.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def path(self) -> Path:
+        """Absolute path for this reference in its selected view."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def fileset(self) -> Fileset:
+        """Fileset containing this reference."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def library(self) -> str | None:
+        """Effective HDL library, if applicable."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def usage(self) -> Collection[str]:
+        """Non-empty effective usages for this reference."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def file_type(self) -> str | None:
+        """Effective registered type identifier, or None when unknown."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def declared_file_type(self) -> str | None:
+        """Explicitly declared type identifier, if any, including an unregistered identifier."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def properties(self) -> Mapping[str, object]:
+        """Read-only effective type-defined properties, including inherited defaults.
+
+        Change values through the project's update_file operation inside an edit block; plugins must not mutate the
+        model through returned values. Plugins may provide typed helpers, but the mapping remains generally accessible.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def generated(self) -> bool:
+        """Whether this reference represents a generated file."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def inputs(self) -> Sequence[FileReference] | None:
+        """Known source references for a generated file, or None when provenance is unknown."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def inputs_complete(self) -> bool:
+        """Whether the known input list is complete."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def is_active(self) -> bool:
+        """Whether this reference is currently active in the Project Model.
+
+        Check inside the same project edit block as an active-reference mutation to prevent another plugin from
+        changing the reference between the check and the operation.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Fileset:
+    """A reusable group of file references that may depend on other filesets.
+
+    Names can reflect a source specification path, but are not required to be unique. Reuse means referring to the
+    same fileset, not merging separate filesets solely because their names match. A shared fileset is visited once
+    during traversal, even when multiple filesets depend on it. A dependency cycle is a validation error. Separately
+    declaring the same file with equivalent properties in one or more filesets is a structural issue; validation warns
+    by default, and users may promote that warning to an error. Reuse a shared fileset instead of repeating declarations
+    across filesets. Instances are created by the project model. The core will provide lookup for reuse by an optional
+    parser-supplied source identifier. That identifier can include context such as the effective library, allowing one
+    specification to produce distinct filesets in different contexts. Reusing one identifier for incompatible fileset
+    configurations is an error; the core must not silently reuse one of them. The detailed compatibility rules are
+    still under review.
+
+    Attributes:
+        name: Fileset name.
+        library: Default HDL library for references in this fileset, if specified.
+    """
+
+    name: str
+    library: str | None
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def depends_on(self, other: Fileset, *, source_location: SourceLocation | None = None) -> None:
+        """Add a dependency on another fileset.
+
+        Plugin mutations must occur inside the project's edit context.
+
+        Args:
+            other: Fileset that this fileset depends on.
+            source_location: Location of the dependency declaration, if available.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def add_file(
+        self,
+        path: str | Path,
+        *,
+        library: str | None = None,
+        file_type: str | None = None,
+        usage: Sequence[str] | None = None,
+        source_location: SourceLocation | None = None,
+    ) -> FileReference:
+        """Add a file reference to this fileset.
+
+        Any plugin may use this operation. Plugin mutations must occur inside the project's edit context.
+
+        The user-specified file order is sequential compile order. A reference may override the fileset's default
+        library. For project-specification declarations, an explicit type takes precedence over the extension mapping.
+        The mapping is used only when no type is declared; files identified by neither are retained as unknown.
+        If an explicitly declared type is not registered, the core warns by default and retains the file as unknown,
+        without falling back to an extension mapping. The declared type identifier remains available on the reference
+        for inspection even though its effective file type is unknown.
+        Extension mappings do not automatically override or validate types declared by generators for their outputs;
+        a generator may explicitly use the mapping when it suits its inputs.
+        Each file type, including the unknown type, has a default usage, and a file added to the model must have a
+        non-empty usage. A parser decides how to interpret an empty usage in the user's specification.
+
+        Args:
+            path: Absolute file or directory path. A parser resolves declarations according to its specification format.
+            library: HDL library override, or None to use the fileset default.
+            file_type: Explicit type identifier from the project specification, if supplied.
+            usage: Intended usages, such as simulation or implementation; file types provide defaults.
+            source_location: Location of the file declaration, if available.
+
+        Returns:
+            The reference created for this declaration.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class FileType:
+    """A file type identified by a registered name.
+
+    Specialized types can be defined outside the core, while registration and detection are managed by the core.
+    Each file type, including the unknown type, has a non-empty default usage. A specialization inherits its parent's
+    default usage unless it specifies another; a type with no parent defaults to simulation and implementation. An
+    unknown effective type is represented by None on a file reference. A type may identify more general parent types so
+    plugins can recognize specializations without naming every concrete type. Specializations inherit parent properties
+    and their defaults and can override those defaults. Plugins identify which properties affect compilation so the core
+    can compare file references without treating descriptive metadata as a compilation difference. The declaration
+    mechanism and resolution of conflicts from multiple parents remain under review.
+
+    Attributes:
+        name: Registered type identifier.
+        parents: More general registered type identifiers.
+        default_usage: Default usages for files of this type.
+    """
+
+    name: str
+    parents: Collection[str]
+    default_usage: Collection[str]
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        parents: Collection[str] = (),
+        default_usage: Collection[str] | None = None,
+    ) -> None:
+        """Define a draft file type.
+
+        Args:
+            name: Type identifier to register.
+            parents: More general type identifiers, if any.
+            default_usage: Non-empty override, or None to inherit the parent default or use the base default.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class FileTypeRegistry:
+    """Core-managed registration and discovery of file types.
+
+    User configuration can alter default extension mappings and resolve competing default claims before mappings are
+    activated. Each effective extension maps to one canonical type; unresolved conflicts are errors. Different-length
+    suffixes can coexist, with the longest match used for discovery. The configuration format and plugin registration
+    hook are still under review. A user mapping to an unregistered type produces a warning by default. Files relying on
+    that mapping remain unknown when the type is unavailable; the core does not silently substitute another plugin's
+    type. User mappings are core configuration because the effective mapping is shared across plugins.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def register(self, file_type: FileType, *, extensions: Sequence[str]) -> None:
+        """Register a file type and its default extensions.
+
+        Args:
+            file_type: Type to register.
+            extensions: Default filename suffixes associated with the type.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def detect(self, path: str | Path) -> str | None:
+        """Find a registered type using the effective user-configured extension mapping.
+
+        The longest matching suffix is used. Return None if no mapping identifies a registered type. A plugin may call
+        this explicitly when extension-based detection suits its inputs, such as a user-supplied template. This does
+        not automatically override or validate a generator's declared output type. The generator decides how to respond
+        to the result, including when it is unknown.
+
+        Args:
+            path: Filename or path to classify.
+
+        Returns:
+            Registered type identifier, or None when unknown.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def is_kind_of(self, file_type: str, parent: str) -> bool:
+        """Check whether a registered type is the specified type or a specialization of it.
+
+        Indirect specializations also match. Behavior for unregistered identifiers remains under review.
+
+        Args:
+            file_type: Registered type identifier to check.
+            parent: Registered type identifier to match.
+
+        Returns:
+            Whether the type is the specified type or a specialization of it.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class FlowInfo:
+    """Description of the target flow provided to generators.
+
+    Categories describe the purposes prepared for this run, such as simulation, implementation, or both. A flow that
+    prepares a project for both purposes can report both even when only one is immediately executed. Tool identifiers
+    distinguish tools when generated inputs genuinely depend on them. Tool identifiers are extensible by plugins rather
+    than fixed in a core enum. A generator uses the flow description and its own knowledge of supported tools to decide
+    whether and how to generate files and how to report unsupported tools. The core calls each enabled generator's run
+    hook according to priority; sequential execution is the default, and generators at the same priority may run in
+    parallel when configured. A generator with no work returns without making changes. The core does not skip generators
+    based on declared input file types. A flow need not know about individual IP generators. The core cannot predict or
+    resolve every vendor-specific dependency. If a generator
+    does not identify an incompatibility, the downstream flow or tool may fail. The core provides each generator with
+    its own default directory under the flow build directory and makes the shared flow directory available. Other
+    generated files remain accessible through the Project Model; this is not a filesystem sandbox. All generators at
+    one priority finish before the next priority begins, and the core serializes plugin mutations of the shared model.
+    Other plugins' model reads do not observe a half-finished edit; separate reads may see different completed edits.
+    Validation uses one stable model state. Category values and the exact generator hook signature remain under review.
+
+    Attributes:
+        categories: Purposes prepared for the current run.
+        tools: Identifiers for the tools used by the flow.
+        build_dir: Shared build directory for the target flow.
+    """
+
+    categories: Set[str]
+    tools: Set[str]
+    build_dir: Path
+
+    def __init__(
+        self,
+        *,
+        categories: Set[str],
+        build_dir: Path,
+        tools: Set[str] = frozenset(),
+    ) -> None:
+        """Describe a flow for this run.
+
+        Args:
+            categories: Purposes prepared for the run, such as simulation or implementation.
+            build_dir: Shared build directory supplied by the core.
+            tools: Identifiers for the tools used by the flow.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Project:
+    """The Project Model shared by parsers, generators, and flows.
+
+    The core creates the project and passes it to plugins. Plugin roles are guidelines rather than enforced
+    permissions; structural changes use public model operations. Plugin mutations, including changes to project
+    attributes, must occur inside project.edit(); mutations outside an edit block are rejected. Read-only queries do
+    not require an edit block. The core can select a parser automatically using
+    recognition hooks in priority order. If no specification is supplied, each parser can discover one using its own
+    rules. A successful recognition identifies the discovered specification, and the core passes that same result to
+    the parser rather than requiring it to discover the specification again. A parser populates the core-created
+    project directly and returns no root fileset. The core prepares and validates the model after parsing. By default,
+    validation at edit exit counts as that generator's validation; a generator without an edit block is validated at
+    completion. A faster mode defers generator validation until all generators finish. Generators at the same priority
+    may run in parallel. The core serializes plugin mutations of the shared model, prevents other plugins' reads from
+    observing half-finished edits, and validates against one stable model state. The core provides a reusable check for
+    a flow's final compile plan and returns structured diagnostics. Flows remain responsible for tool-specific checks.
+    Passing a reference that is no longer active to an operation requiring an active reference is a plugin error: the
+    operation raises an exception and the run fails even if the plugin catches it inside an edit block. The core prevents
+    further model edits and safely stops or awaits other workers. Historical references remain usable where explicitly
+    supported, such as provenance. Instances are created by the core.
+
+    Parsers interpret project specifications and populate the model. Generators normally add their own outputs and
+    decide those outputs' types and properties, without changing existing files or their properties. A generator handles
+    the IP staging workaround, which can relocate an existing active reference to a copy. Flows consume the model for
+    tool-specific work; the core coordinates plugins and maintains the model's consistency.
+
+    Attributes:
+        name: Project name.
+        part: Target device part, if specified.
+        top_levels: Design top levels.
+        defines: Verilog-style preprocessor defines by name.
+        parameters: Verilog and SystemVerilog parameters by name.
+        generics: VHDL generics by name.
+        plusargs: Simulation runtime plusargs by name.
+    """
+
+    name: str
+    part: str | None
+    top_levels: Sequence[str]
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def defines(self) -> MutableMapping[str, object]:
+        """Managed Verilog-style preprocessor defines; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def parameters(self) -> MutableMapping[str, object]:
+        """Managed Verilog and SystemVerilog parameters; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def generics(self) -> MutableMapping[str, object]:
+        """Managed VHDL generics; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def plusargs(self) -> MutableMapping[str, object]:
+        """Managed simulation runtime plusargs; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def edit(self) -> AbstractContextManager[EditSession]:
+        """Group model edits under exclusive access.
+
+        Plugins must use this context for model mutations; the core rejects plugin mutations outside an edit block.
+        Read-only queries do not require one. This is a model-safety rule, not a restriction on plugin roles.
+
+        In the default validation mode, the core prepares and validates the model when the edit block exits. The faster
+        mode defers full validation until after all generators. A generator may use at most one outermost edit block
+        per run; its exit validation counts as that generator's validation, without repeating it on return. A generator
+        with no edits may omit the block, and the core still validates at completion in the default mode. Validation
+        uses one stable model state, waiting for an active edit or using a consistent snapshot as needed.
+        Nested edit blocks in the same plugin execution share the lock, count as the same edit, and validate only when
+        the outermost block exits. After the outermost exit, the edit session exposes its ValidationResult; when full
+        validation is deferred, the result is None. Normal validation outcomes do not raise exceptions.
+
+        Other plugins' model reads do not observe a half-finished edit. The core can block reads or provide consistent
+        snapshots; plugins do not manage read locks themselves. Separate reads may see different completed edits.
+        The editing plugin can query its own changes inside the block. Queries that require a valid dependency order
+        may fail if the graph is temporarily invalid.
+
+        An exception escaping any edit block, including a nested block, fails the run even if a plugin catches it later.
+        The core prevents further model edits, safely stops or awaits other workers, and retains the traceback. The
+        failed run's model is discarded; rollback is not required, and files already written are not automatically
+        rolled back. If validation on edit exit reports an effective error or fatal diagnostic, the core similarly
+        stops accepting further edits and abandons the run, safely stopping or awaiting parallel workers. Diagnostics
+        demoted to warnings follow the configured continuation rules.
+
+        Returns:
+            A context manager yielding an edit session for grouped, exclusive model edits.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def add_fileset(
+        self,
+        name: str,
+        *,
+        library: str | None = None,
+        source_location: SourceLocation | None = None,
+    ) -> Fileset:
+        """Add a fileset to the project.
+
+        A new fileset is not merged with another solely because their names match. Plugin mutations must occur inside
+        the project's edit context.
+
+        Args:
+            name: Fileset name.
+            library: Default HDL library for files in the fileset, if specified.
+            source_location: Location of the fileset declaration, if available.
+
+        Returns:
+            The fileset created for the project.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def get_or_create_fileset(
+        self,
+        *,
+        source_id: Hashable,
+        name: str,
+        library: str | None = None,
+        source_location: SourceLocation | None = None,
+    ) -> tuple[Fileset, bool]:
+        """Find or create a fileset using a parser-supplied source identifier.
+
+        The identifier is scoped to the project and may include context such as a specification path and library.
+        When a compatible fileset already exists, return it without populating it again. Reusing an identifier for
+        incompatible configurations is an error, and the diagnostic identifies both declarations. The detailed
+        compatibility rules are still under review.
+
+        A parser must link the returned fileset to each parent, whether newly created or reused. It should populate the
+        fileset only when created is True. Use add_fileset for a new fileset that has no source identifier. Plugin
+        mutations must occur inside the project's edit context.
+
+        Args:
+            source_id: Hashable parser-supplied identifier for the source and its relevant context.
+            name: Display name for the fileset.
+            library: Default HDL library for files in the fileset, if specified.
+            source_location: Location of the fileset declaration, if available.
+
+        Returns:
+            A pair containing the fileset and True if it was created, or False if an existing fileset was reused.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def validate_compile_plan(self, files: Sequence[FileReference]) -> ValidationResult:
+        """Check shared ordering rules for a flow's final file selection.
+
+        A missing after predecessor that is unavailable to the flow is reported before execution; exploratory file
+        queries may omit predecessors without failing. The flow remains responsible for tool-specific checks. How
+        precompiled dependencies are represented is still under review.
+
+        Normal validation outcomes are returned as structured diagnostics rather than raised as exceptions. The
+        result indicates whether execution can continue after applying diagnostic configuration. Exceptions are
+        reserved for misuse or unexpected failures. Validation collects other problems it can safely detect before
+        returning and stops checking immediately when continuing would be unsafe or impossible.
+
+        Args:
+            files: Final file references selected by the flow for compilation.
+
+        Returns:
+            Diagnostics and whether the flow can continue.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def files(
+        self,
+        *,
+        view: str = "active",
+        usage: str | Collection[str] | None = None,
+        file_type: str | None = None,
+        library: str | None = None,
+        generated: bool | None = None,
+        order: str = "compile",
+    ) -> Sequence[FileReference]:
+        """Select file references from the project.
+
+        Separate duplicate declarations with equivalent properties normally result in one active use. References
+        with different meaningful properties can remain distinct. The exact equivalence rules are still under review.
+
+        When a usage is selected, two declarations that differ only in applicability but have identical effective
+        compilation properties are normally used once. Both declarations remain inspectable. References to the same
+        path and library with conflicting effective compilation properties remain distinct; the flow decides whether
+        its tool can handle them.
+
+        Validation reports duplicate and conflicting declarations with overlapping usages, even when they do not apply
+        to the selected flow. Declarations with disjoint usages do not produce a duplicate warning solely because
+        they name the same file. File queries do not repeat those warnings. Contradictory declared orders that cannot
+        be satisfied after de-duplication are validation errors unless an explicit user override resolves them; an
+        override produces a warning.
+
+        For duplicate comparison, symbolic links are resolved when possible without rewriting the supplied path used
+        for diagnostics or tool invocation. Missing generated files must not be required to exist for this comparison.
+        A query can select multiple usages as an ordered union: a reference applicable to more than one selected usage
+        appears once, while distinct references remain distinct. A file-type filter includes the requested type and
+        its specializations, including indirect specializations. For example, an HDL type can include Verilog,
+        SystemVerilog, and VHDL references.
+
+        The result's membership is a snapshot of the selection at query time. Its active references remain live, so a
+        reference can reflect later completed edits, such as relocation. Query again to see changes to the selection,
+        including added or removed files or references that no longer match the filters.
+
+        Args:
+            view: Select the active files or the originally declared inputs.
+            usage: Select one or more usages, such as simulation or implementation, if specified.
+            file_type: Select a registered type and its specializations, if specified.
+            library: Select an HDL library, if specified.
+            generated: Select generated or non-generated files, if specified.
+            order: Requested traversal order; compile order respects the user's sequential file order.
+
+        Returns:
+            The selected file references. Complete ordering semantics are still under review.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def update_file(
+        self,
+        reference: FileReference,
+        *,
+        properties: Mapping[str, object] | None = None,
+        **fields: object,
+    ) -> None:
+        """Update supplied ordinary properties of an active file reference.
+
+        Omitted fields and type-defined property keys remain unchanged. Supply type-defined values through properties;
+        their effective values are readable through FileReference.properties. For example, a plugin may supply library
+        or usage as fields. Setting library to
+        None removes the file's override so it uses the fileset default; omitting library leaves it unchanged. A supplied
+        usage collection replaces the existing usages rather than being merged. File references must have a non-empty
+        usage. Supported property names, value types, and other clearing semantics remain under review. Path relocation
+        and ordering changes use separate operations.
+        Plugin mutations must occur inside the project's edit context. Passing an inactive reference is a plugin error
+        and fails the run, even if the exception is caught inside the edit block.
+
+        Args:
+            reference: Active file reference to update.
+            properties: Type-defined property values to update; omitted keys remain unchanged.
+            **fields: Ordinary fields to update; omitted fields remain unchanged.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def relocate_file(self, reference: FileReference, *, path: str | Path) -> None:
+        """Change the active path of a file reference.
+
+        This operation changes the Project Model only; it does not copy, move, or delete files on disk. A generator
+        staging an IP file first copies it to its output directory, then relocates the active reference to that copy.
+        This operation changes the path only; existing properties and ordering relationships are retained. The generator
+        can choose to change them using separate model-edit operations in the same edit block. Those operations remain
+        under review. The originally declared path remains inspectable in the source view. Later generators and flows see
+        the new path in default active-file queries. A previously obtained active reference shows the new path after the
+        edit completes; a path value read before relocation remains unchanged. Only the specified reference is relocated;
+        other distinct references to the same physical path are unchanged. A dependent generator must run at a lower
+        priority; equal-priority peers
+        cannot depend on seeing each other's changes. Plugin mutations must occur inside the project's edit context.
+
+        Passing a reference that is no longer active, for example because it was replaced or removed, is a plugin
+        error: the operation raises an exception and the run fails even if the plugin catches it inside the edit block.
+        A reference remains active when it is relocated.
+
+        Relocation is distinct from adding a generated output or replacing an input with a transformed file. Detailed
+        model-collision and validation behavior remains under review. The generator is responsible for any format-specific
+        staging or path adjustments needed for related files. If it cannot stage safely without risking changes to
+        source files, it reports an error rather than proceeding; the core does not interpret vendor formats. If
+        different inputs would collide at the same staging path, the generator reports an error rather than overwriting
+        one with the other. On a later run, the generator can reuse its own staged path for the same input and refreshes
+        the copy when it differs from the source. If an existing staging path cannot be identified as belonging to the
+        same input, the generator reports an error instead of overwriting it. When a copy is refreshed, the vendor-specific
+        generator or flow decides how to handle existing tool-generated outputs; the core does not automatically delete
+        them.
+
+        Args:
+            reference: Active file reference to relocate.
+            path: New active physical path for the reference.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def add_generated_file(
+        self,
+        path: str | Path,
+        *,
+        inputs: Sequence[FileReference] | None = None,
+        inputs_complete: bool = False,
+        fileset: Fileset,
+        file_type: str | None,
+        replaces: FileReference | None = None,
+        after: Sequence[FileReference] = (),
+        source_location: SourceLocation | None = None,
+    ) -> FileReference:
+        """Record a generated file and its input references.
+
+        Any plugin may use this operation; generated describes the file, not the role of the caller.
+        A generated output can be added alongside its input or replace an input in the active view. Replacement changes
+        only the Project Model; it does not modify or delete the original input file on disk, which remains inspectable.
+        Later generators and flows see the replacement rather than the original in default active-file queries. A
+        generator whose replacement must be seen by another must run at a higher priority; equal-priority peers cannot
+        depend on seeing each other's changes. Use relocate_file instead when staging the same file at another path.
+        The caller supplies the output's registered file type or explicitly uses None for an unknown type. User extension
+        mappings do not automatically override or validate that declaration. A plugin may explicitly consult the mapping
+        when appropriate, as Jinja2 can for user-supplied templates. Declaring an unregistered type identifier is a
+        plugin error; the core does not automatically fall back to an extension mapping.
+        For a transformed output, the generator decides its usage, library, and ordering relationships, including
+        whether to use those of an input. How the generator specifies these choices remains under review.
+        Multiple inputs can contribute to one output, and one input can contribute to multiple outputs. The after
+        argument specifies compile-order constraints separately from provenance: each listed file must be compiled
+        first, but need not be immediately adjacent. Provenance supports inspection by clients such as MCP; it does
+        not by itself provide line-level source mapping or define rebuild rules. A generator may include source-line
+        directives where supported. The generator decides what input information it can report; the core does not
+        discover every format-specific dependency or independently verify completeness. Inputs set to None mean
+        unknown provenance; a supplied input list is partial by default and can be marked complete. The draft input
+        list accepts model file references; representation of other contributing files is still under review. The
+        detailed operations for choosing output properties and ordering relationships remain under review. Recording
+        provenance does not automatically
+        consume or replace an input: it remains available to other generators and may remain a source for the flow,
+        including when that input was itself generated. A generator may produce final artifacts without registering them
+        in the Project Model. Plugin mutations must occur inside the project's edit context.
+
+        If an after predecessor is absent from the final compile plan and unavailable to the flow, the flow reports
+        an error before execution rather than silently ignoring the constraint or automatically adding the file.
+        Exploratory file queries may omit predecessors without failing. How precompiled dependencies are represented
+        is still under review.
+
+        Args:
+            path: Physical path of the generated file or directory.
+            inputs: Known contributing file references, or None when provenance is unknown.
+            inputs_complete: Whether the supplied input list is complete; defaults to False.
+            fileset: Fileset receiving the output.
+            file_type: Caller-declared registered output type, or None to explicitly mark it unknown.
+            replaces: Active input to replace, or None to add the output alongside its input.
+            after: File references that must be compiled before this output.
+            source_location: Location of the output declaration, if available.
+
+        Returns:
+            A reference to the generated file.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Parser:
+    """Draft interface for a project-specification parser plugin.
+
+    The core probes parsers in priority order. It probes all parsers at the highest matching priority and reports an
+    ambiguity if more than one matches at that priority, rather than choosing by registration order. A successful
+    recognition returns the absolute specification path, which the core passes to the same parser's parse hook. If no
+    parser at a higher priority matches, lower-priority parsers are probed. Priority expresses preference, not a
+    requirement to use the first parser. If no path was explicitly requested, each parser can discover a specification
+    using its own rules. The core assigns equal default priority to third-party parsers above an equal lower priority
+    for bundled parsers, including the built-in SimplHDL parser. Plugins do not declare their own default priority;
+    users can change priorities in core configuration using an ordered list of parser names. Listed parsers are probed
+    in that order before unlisted parsers, which retain their core-assigned default groups. A listed parser that is not
+    installed produces a warning by default; selection continues with the remaining parsers. Parser-specific CLI
+    options are not supported in API v1.
+
+    A parser may optionally define a classmethod or staticmethod register_mcp hook receiving the MCP server, its
+    startup configuration section, and a server-scoped diagnostic reporter. This server-startup hook does not receive a
+    per-run context. Diagnostic definitions are supplied through the scope-neutral register_diagnostics(registry) hook.
+    An unhandled exception in the MCP hook fails server startup by default, with the traceback retained.
+
+    API versions share the simplhdl.plugins entry-point group. A plugin selects its API version through its imports and
+    declares compatible SimplHDL package versions in its packaging metadata; no separate API-version field is required.
+    This class is a non-functional documentation draft. Priority configuration syntax and error handling are still under
+    review.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def recognize(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        requested: Path | None,
+    ) -> Path | None:
+        """Recognize or discover a specification for this parser.
+
+        If requested is None, the parser can discover a specification using its own rules. The core passes a
+        successful result unchanged to parse, so the parser need not repeat discovery. None means this parser has no
+        match; unexpected failures must be reported rather than silently treated as a mismatch. Recognition should
+        be read-only and lightweight by convention, avoiding generated files and builds; this is not enforced as a
+        sandbox. If discovery finds multiple equally valid specifications, report an ambiguity error rather than
+        selecting one arbitrarily. A parser may use a documented rule that unambiguously prefers a candidate.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            requested: Explicit specification path, or None when no path was supplied.
+
+        Returns:
+            The absolute path of a recognized specification, or None when this parser has no match.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def parse(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        project: Project,
+        spec_path: Path,
+    ) -> None:
+        """Populate the core-created project from the recognized specification.
+
+        The parser updates the project through its public model operations and returns no root fileset. The core
+        prepares and validates the model after parsing. Supporting targets is optional and depends on the parser's
+        project format; a project without targets can still invoke flows directly.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            project: Project created by the core to populate.
+            spec_path: Absolute path returned by this parser's recognize hook.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Generator:
+    """Draft interface for a project generator plugin.
+
+    The core calls each enabled generator according to priority; sequential execution is the default, and generators at
+    the same priority may run in parallel when configured. A generator inspects the current model and target flow, then
+    decides whether it has work; no separate applicability
+    hook or input-type declaration is required. Equal-priority generators must not rely on seeing each other's outputs
+    during a run; dependent generators need an earlier priority or a user-configured order. All generators at one
+    priority finish before the next priority begins. The core serializes plugin mutations of the shared model;
+    other plugins' model reads do not observe half-finished edits, but separate reads may see different completed edits.
+    A generator may use at most one outermost edit block per run; nested blocks in the same plugin execution count as
+    the same edit, and a generator with no edits may omit it. Generator-specific CLI options are not supported in API
+    v1.
+
+    A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
+    default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is
+    the default. In parallel mode, users can set a maximum number of concurrent generators within a priority group;
+    this does not limit processes started by an individual tool. Without a configured limit, the detected available CPU
+    count is the upper bound, with at least one worker. An explicit limit must be a positive integer; zero and negative
+    values are invalid rather than special meanings. In sequential mode, equal-priority generators are ordered
+    deterministically by registered name; this order does not establish a dependency. Core configuration can map
+    generator names to priority overrides; unlisted generators keep their declared defaults. API versions share
+    the simplhdl.plugins entry-point group. A plugin selects its API version through its imports and declares compatible
+    SimplHDL package versions in its packaging metadata; no separate API-version field is required. Error handling is
+    still under review.
+
+    Generators produce new files in their dedicated output directories and do not modify original source files. A
+    generator may produce a final artifact without registering it in the Project Model; its inputs do not have to be
+    replaced. How the generator communicates such an output is its decision; a message is one option, and no separate
+    core artifact registry is required. MCP integration remains optional and plugin-defined, without requiring the MCP
+    SDK in the core. A generator may optionally define a classmethod or staticmethod register_mcp server-startup hook
+    receiving the server, the plugin's startup TOML section, and a server-scoped diagnostic reporter; a request using
+    another project or configuration uses its own run-specific configuration. An unhandled exception in the hook fails
+    MCP server startup by default, with the traceback retained. Diagnostic definitions are supplied through the
+    scope-neutral register_diagnostics(registry) hook. Existing extension mechanisms can be reused where practical;
+    their integration with API v1 remains under review. The output directories are a contract, not a filesystem sandbox.
+
+    An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The
+    handling of partial model changes and parallel workers remains under review.
+
+    This class is a non-functional documentation draft.
+
+    Attributes:
+        priority: Default numeric priority; higher values run earlier, with 50 as the base default.
+    """
+
+    priority: int = 50
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def run(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        project: Project,
+        flow: FlowInfo,
+        generator_dir: Path,
+    ) -> None:
+        """Inspect the project and generate files when needed.
+
+        A generator with no work returns without making changes. The core provides a generator-specific directory and
+        a shared flow build directory through flow.build_dir. These directories are not a filesystem sandbox. The core
+        prepares the model for later priorities and validates according to the selected validation mode. Concurrent
+        preparation and validation details remain under review.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            project: Current project model; visibility of concurrent generator changes is still under review.
+            flow: Description of the target flow.
+            generator_dir: Generator-specific default output directory.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+
+class Flow:
+    """Draft interface for a flow plugin.
+
+    The core creates the flow's CLI subcommand from its registered name and supplies its argparse parser to the
+    optional add_arguments hook. The flow describes its categories and tools before generators run, then carries out
+    its workflow after generation. The same flow instance receives describe and run. Like other plugins, a flow may
+    query or edit the Project Model; edits use project.edit(). Parsed arguments are available through context.cli.args;
+    context.cli.explicit() distinguishes user-supplied values from argument-parser defaults when resolving settings.
+
+    API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
+    Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is
+    a non-functional documentation draft.
+    """
+
+    def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @classmethod
+    def add_arguments(cls, parser: ArgumentParser) -> None:
+        """Optionally declare flow-specific arguments on the parser created by the core.
+
+        The implemented base hook will add no arguments. Use standard argparse operations; the core owns creation of
+        the subcommand and its registered name.
+
+        Args:
+            parser: Argument parser for this flow's subcommand.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def describe(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        project: Project,
+        build_dir: Path,
+    ) -> FlowInfo:
+        """Describe the flow for generators before they run.
+
+        Report the purposes prepared for this run and the tools used. Use the build directory supplied by the core in
+        the returned FlowInfo. The same description is supplied to generators and to this flow's run hook.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            project: Current project model.
+            build_dir: Shared build directory for this flow, supplied by the core.
+
+        Returns:
+            The description of the flow for this run.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def run(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        project: Project,
+        info: FlowInfo,
+    ) -> None:
+        """Carry out the flow's workflow after generators have run.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            project: Current project model.
+            info: The flow description supplied to generators.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")

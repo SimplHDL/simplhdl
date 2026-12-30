@@ -185,6 +185,35 @@ third-party generators must use these APIs or set provenance themselves for it t
 Flows define CLI subparser arguments in `@classmethod def parse_args(cls, subparsers)` and implement
 `run(self) -> None`:
 
+```python
+from simplhdl.plugin import FlowBase
+
+
+class MyFlow(FlowBase):
+    @classmethod
+    def parse_args(cls, subparsers) -> None:
+        parser = subparsers.add_parser("my_flow", help="Run my flow")
+        parser.add_argument("--step", choices=("prepare", "run"), default="run")
+        parser.add_argument("--report", action="store_true", help="Print a report")
+
+    def run(self) -> None:
+        print(f"Project: {self.project.name}; step: {self.args.step}; report: {self.args.report}")
+```
+
+SimplHDL calls `parse_args()` while building the CLI. The flow creates its subcommand with `subparsers.add_parser()` and
+declares options using the standard Python `argparse` interface. The subcommand name must match the flow's registered
+entry-point name: the example uses `my_flow`, as in the registration example above. The parsed `argparse.Namespace` is
+available as `self.args` when the flow runs; the project and build directory are available as `self.project` and
+`self.builddir`.
+
+```sh
+simpl my_flow --help
+simpl --projectspec project.yml my_flow --step prepare --report
+```
+
+Core options such as `--projectspec` come before the flow subcommand; flow-specific options come after it. See
+`src/simplhdl_vivado/vivadoflow.py` for a bundled example.
+
 - Subclass `SimulationFlow` for HDL simulators (provides Makefile/dependency generation, Cocotb integration, plusarg and
   seed handling).
 - Subclass `ImplementationFlow` (or `FlowBase`) for synthesis/FPGA implementation or utility flows.
