@@ -269,7 +269,8 @@ class VcsFlow(SimulationFlowV1):
             if shutil.which(tool) is None:
                 raise FlowError("Vcs is not setup correctly")
         self.copy_memory_files()
-        libraries = {"work": ("work", False)}
+        libraries = {library.name: (library.path, library.external) for library in project.libraries}
+        libraries.setdefault("work", ("work", False))
         for file in files:
             libraries.setdefault(file.library or "work", (file.library or "work", False))
         setup = "WORK > work\n" + "".join(f"{name}: {path}\n" for name, (path, _) in libraries.items())

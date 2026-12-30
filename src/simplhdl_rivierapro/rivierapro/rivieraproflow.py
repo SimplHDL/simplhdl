@@ -274,7 +274,8 @@ class RivieraProFlow(SimulationFlowV1):
             if shutil.which(tool) is None:
                 raise FlowError("Riviera PRO is not setup correctly")
         self.copy_memory_files()
-        libraries = {"work": ("work", False)}
+        libraries = {library.name: (library.path, library.external) for library in project.libraries}
+        libraries.setdefault("work", ("work", False))
         for file in files:
             libraries.setdefault(file.library or "work", (file.library or "work", False))
         commands = []
@@ -337,9 +338,13 @@ class RivieraProFlow(SimulationFlowV1):
         if self.cocotb_top is not None:
             write_cocotb_environment(self)
             cocotb_include = "include cocotb.mk\n"
-            top = self.toplevels[0].split(".")[-1]
+            library, separator, top = self.toplevels[0].partition(".")
+            if not separator:
+                top, library = library, "work"
             dut_vhdl = None
             for file in reversed(files):
+                if (file.library or "work") != library:
+                    continue
                 text = file.path.read_text(errors="replace")
                 vhdl = self.is_type(file, "vhdlfile")
                 pattern = rf"\bentity\s+{re.escape(top)}\s+is\b" if vhdl else rf"\bmodule\s+{re.escape(top)}\b"

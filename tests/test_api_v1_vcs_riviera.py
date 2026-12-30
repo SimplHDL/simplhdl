@@ -407,7 +407,7 @@ def test_simulators_keep_legacy_precompiled_library_mapping(tmp_path, monkeypatc
         monkeypatch.setattr(factory, "registry", {})
     monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
-        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "compile"]
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "elaborate"]
     )
 
     assert main() is None
@@ -417,6 +417,7 @@ def test_simulators_keep_legacy_precompiled_library_mapping(tmp_path, monkeypatc
     else:
         assert f"vendor\n{precompiled}\n" in (build / "vmap.args").read_text()
         assert "vendor" not in (build / "vlib.args").read_text()
+        assert "-L\nvendor\n" in (build / "vsim.args").read_text()
 
 
 def test_vcs_does_not_accumulate_compiler_options_between_sources(tmp_path, monkeypatch):
@@ -459,3 +460,106 @@ def test_vcs_does_not_accumulate_compiler_options_between_sources(tmp_path, monk
     assert args.count("+define+FEATURE=1") == 2
     assert args.count("-extra") == 2
     assert args.count("-q") == 2
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_missing_external_library_stops_before_simulator_tools(tmp_path, monkeypatch, capsys, flow, flow_class):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    top = tmp_path / "top.sv"
+    top.write_text("module top; endmodule\n")
+    precompiled = tmp_path / "missing-vendorlib"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs", "vlib", "vmap", "vlog", "vcom", "vsim"):
+        tool = bindir / name
+        tool.write_text(f"#!/bin/sh\ntouch {tmp_path / 'tool-called'}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.defaultDesign.add_library(Library("vendor", path=precompiled, external=True))
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(top))
+            return fileset
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() == 1
+    error = capsys.readouterr().err
+    assert "External library vendor" in error
+    assert str(precompiled) in error
+    assert not (tmp_path / "tool-called").exists()
+
+
+def test_riviera_cocotb_selects_the_qualified_top_library(tmp_path, monkeypatch):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: libv\nfiles: [top.vhd]\n")
+    (tmp_path / "top.vhd").write_text("entity top is end;\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: libv.top test_top\nlibrary: libother\n"
+        "dependencies: [child.yml]\nfiles: [top.sv, test_top.py]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {name}.args\n')
+        tool.chmod(0o755)
+    config = bindir / "cocotb-config"
+    config.write_text('#!/bin/sh\nprintf "%s\\n" /dev/null\n')
+    config.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
+
+    assert main() is None
+    args = (tmp_path / "build/rivierapro/vsim.args").read_text()
+    assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in args
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_default_output_directory_supports_generated_inputs(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs", "vlib", "vmap", "vlog", "vcom", "vsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), flow, "--step", "compile"])
+
+    assert main() is None
+    build = tmp_path / "_build" / flow
+    assert str(build / "jinja2/top.sv") in (build / "input-0.f").read_text()
