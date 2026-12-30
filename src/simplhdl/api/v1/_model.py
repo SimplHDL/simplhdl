@@ -378,11 +378,34 @@ class ProjectView(Project):
             raise ProjectError("Library path must be text, a path, or None")
         if external is not UNSET and not isinstance(external, bool):
             raise ProjectError("Library external flag must be a boolean")
-        library = self._resolve_library(name)
-        if path is not UNSET:
-            library._path = None if path is None else Path(path)
-        if external is not UNSET:
-            library._external = external
+        name = str.__str__(name)
+        new_path = None if path is None or path is UNSET else Path(path)
+        design = self._core.defaultDesign
+        files = list(design._files)
+        files.extend(source._reference._file for source in getattr(self._core, "_v1_source_references", ()))
+        filesets = list(design._filesets)
+        filesets.extend(file.parent for file in files if file.parent is not None)
+        candidates = [*design.libraries, design.defaultLibrary]
+        candidates.extend(getattr(fileset, "_library", None) for fileset in filesets)
+        candidates.extend(getattr(file, "_library", None) for file in files)
+        libraries = {
+            id(library): library for library in candidates if isinstance(library, Library) and library.name == name
+        }
+        if libraries:
+            reference = next(iter(libraries.values()))
+            expected = (Path(reference.path), reference.external)
+            if any((Path(library.path), library.external) != expected for library in libraries.values()):
+                raise ProjectError(f"Conflicting metadata for library '{name}'; refusing to update")
+            if not any(library.name == name for library in design.libraries):
+                design.add_library(reference)
+        else:
+            library = self._resolve_library(name)
+            libraries[id(library)] = library
+        for library in libraries.values():
+            if path is not UNSET:
+                library._path = new_path
+            if external is not UNSET:
+                library._external = external
 
     @property
     def hooks(self):

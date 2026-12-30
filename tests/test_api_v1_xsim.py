@@ -512,3 +512,133 @@ def test_xsim_checks_legacy_external_library_before_tools(tmp_path, monkeypatch,
         error = capsys.readouterr().err
         assert "External library extlib" in error and str(external) in error
         assert not (build / "compiled").exists()
+
+
+def test_library_update_reaches_equivalent_legacy_fileset_and_file_libraries(tmp_path, monkeypatch):
+    from simplhdl.plugin.flow import FlowBase
+
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    other_source = tmp_path / "other.sv"
+    other_source.write_text("module other; endmodule\n")
+    before_path, after_path = tmp_path / "old", tmp_path / "new"
+    observed = []
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_library(Library("extlib", before_path, external=True))
+            project.defaultDesign.defaultLibrary = Library("extlib", before_path, external=True)
+            fileset = Fileset("inputs", library=Library("extlib", before_path, external=True))
+            fileset.add_file(SystemVerilogFile(source))
+            fileset.add_file(SystemVerilogFile(other_source, library=Library("extlib", before_path, external=True)))
+            project.defaultDesign.add_library(Library("unrelated", tmp_path / "keep", external=True))
+            return fileset
+
+    class Update(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            snapshot = next(lib for lib in project.libraries if lib.name == "extlib")
+            with project.edit():
+                project.set_library("extlib", path=after_path, external=False)
+                current = next(lib for lib in project.libraries if lib.name == "extlib")
+                assert (current.path, current.external) == (after_path, False)
+                assert (snapshot.path, snapshot.external) == (before_path, True)
+                assert all(file.library == "extlib" for file in project.files())
+
+    class Inspect(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            design = self.project.defaultDesign
+            files = {file.path: file for file in design.files()}
+            for library in (
+                design.defaultLibrary,
+                files[source].parent.library,
+                files[source].library,
+                files[other_source].library,
+            ):
+                assert (library.name, library.path, library.external) == ("extlib", after_path, False)
+            other = next(lib for lib in design.libraries if lib.name == "unrelated")
+            assert (other.path, other.external) == (tmp_path / "keep", True)
+            observed.append(True)
+
+    classes = {"parser": Inputs, "update": Update, "legacy": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy"])
+
+    assert main() is None
+    assert observed == [True]
+
+
+@pytest.mark.parametrize("conflict", ["path", "external", "file"])
+def test_library_update_rejects_conflicting_legacy_metadata_without_partial_changes(
+    tmp_path, monkeypatch, capsys, conflict
+):
+    from simplhdl.plugin.flow import FlowBase
+
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    before_path, other_path = tmp_path / "old", tmp_path / "different"
+    objects = []
+    ran = []
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            registered = Library("extlib", before_path, external=True)
+            fileset_library = Library(
+                "extlib", other_path if conflict == "path" else before_path, external=conflict != "external"
+            )
+            file_library = Library("extlib", other_path if conflict == "file" else before_path, external=True)
+            objects.extend([registered, fileset_library, file_library])
+            project.defaultDesign.add_library(registered)
+            fileset = Fileset("inputs", library=fileset_library)
+            fileset.add_file(SystemVerilogFile(source, library=file_library))
+            return fileset
+
+    class Update(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit():
+                project.set_library("extlib", path=tmp_path / "new", external=False)
+
+    class Inspect(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            ran.append(True)
+
+    classes = {"parser": Inputs, "update": Update, "legacy": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy"])
+
+    assert main() == 1
+    assert "Conflicting metadata for library 'extlib'" in capsys.readouterr().err
+    assert (objects[0].path, objects[0].external) == (before_path, True)
+    assert (objects[1].path, objects[1].external) == (
+        other_path if conflict == "path" else before_path,
+        conflict != "external",
+    )
+    assert (objects[2].path, objects[2].external) == (other_path if conflict == "file" else before_path, True)
+    assert not ran
