@@ -266,6 +266,60 @@ def test_implicit_v1_target_stops_before_flow_or_generator_side_effects(tmp_path
     assert not (tmp_path / "build" / "run").exists()
 
 
+def test_missing_target_stops_before_flow_or_generator_side_effects(tmp_path, monkeypatch, caplog):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            observed.append("generator constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append("generate")
+
+    classes = {"parser": TestParser, "generator": TestGenerator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run"])
+
+    assert main() == 1
+    assert "No target defined" in caplog.text
+    assert not observed
+    assert not (tmp_path / "build" / "run").exists()
+
+
+def test_empty_target_list_remains_available(tmp_path, monkeypatch, capsys):
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run", "-l"])
+
+    assert main() is None
+    assert "TARGETS:" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("generate, forwarded", [(False, False), (True, False), (True, True)])
 def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeypatch, capsys, generate, forwarded):
     spec = tmp_path / "project.spec"

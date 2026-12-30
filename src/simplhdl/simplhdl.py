@@ -67,6 +67,8 @@ class Simplhdl:
                 self.run_target(target, project)
                 return
         if self.args.flow == "run" and not getattr(self.args, "list", None) and not getattr(self.args, "target", None):
+            if not project.targets:
+                raise ProjectError("No target defined")
             if isinstance(next(iter(project.targets.values()), None), V1Target):
                 raise FlowError("Select a v1 Target explicitly with -t; default Target selection is not decided")
         if self.args.flow == "run" and getattr(self.args, "flow_args", ()):
