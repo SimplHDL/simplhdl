@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 import networkx as nx
 
-from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
+from . import DiagnosticLocation, EditSession, FileReference, Fileset, LibraryInfo, Project, ValidationResult
 from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
@@ -362,6 +362,13 @@ class ProjectView(Project):
     @property
     def plusargs(self):
         return _Settings(self, self._core.plusargs)
+
+    @property
+    def libraries(self):
+        return tuple(
+            LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
+            for library in self._core.defaultDesign.libraries
+        )
 
     @property
     def hooks(self):

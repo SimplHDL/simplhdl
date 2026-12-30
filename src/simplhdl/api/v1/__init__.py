@@ -13,6 +13,7 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Sequence, Set
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Generic, TypeVar, cast
@@ -38,6 +39,7 @@ __all__ = [
     "Generator",
     "InvalidOptionValue",
     "InvalidPluginDefaultError",
+    "LibraryInfo",
     "OptionResolution",
     "OptionResolver",
     "OptionSourceLabels",
@@ -1192,6 +1194,20 @@ class FlowInfo:
         self.build_dir = build_dir
 
 
+@dataclass(frozen=True)
+class LibraryInfo:
+    """Provisional immutable snapshot of an existing shared-model library.
+
+    ``path`` is the effective library path: a declared path is resolved as in the
+    existing model, while a library without one uses its name as a relative path.
+    This read-only representation does not declare precompiled dependencies.
+    """
+
+    name: str
+    path: Path
+    external: bool
+
+
 class Project:
     """The Project Model shared by parsers, generators, and flows.
 
@@ -1275,6 +1291,15 @@ class Project:
     @property
     def plusargs(self) -> MutableMapping[str, object]:
         """Managed simulation runtime plusargs; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def libraries(self) -> Sequence[LibraryInfo]:
+        """Snapshot of default-design libraries, including legacy declarations.
+
+        Returned records and membership are detached from subsequent model edits.
+        The representation and its name remain provisional.
+        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
