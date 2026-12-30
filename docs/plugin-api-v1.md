@@ -842,5 +842,6 @@ def inspect_simulation(project, output_dir):
 `Inspector.ordering()` returns selected dependent/predecessor pairs with equivalent declarations accounted for; it is an
 exploratory view, not a substitute for validating a final compile plan. Selections have snapshot membership, while active
 references remain live. Rendering shared Filesets visits each once, and plotting builds local graphs without mutating the
-Project Model. The `info` command shows all source declarations alongside selected active files when generation runs or
-the views differ; an inspected v1 Flow supplies its normal description but is not executed.
+Project Model. The `info` command shows all source declarations alongside selected active files when generation runs,
+the views differ, or their detached properties cannot be compared safely; an inspected v1 Flow supplies its normal
+description but is not executed.

@@ -41,7 +41,12 @@ class Info(Flow):
 
         source = self.model.files(view="source")
         active = self.model.files(view="active")
-        if self.args.generate or [fields(file) for file in source] != [fields(file) for file in active]:
+        try:
+            differs = [fields(file) for file in source] != [fields(file) for file in active]
+        except RecursionError:
+            # Detached type properties may contain cycles; retain both views rather than guessing equality.
+            differs = True
+        if self.args.generate or differs:
             self.console.print("SOURCE FILES:")
             Inspector(self.model, console=self.console).print_source_files()
             self.console.print("ACTIVE FILES:")

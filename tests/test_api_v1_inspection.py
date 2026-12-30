@@ -547,3 +547,34 @@ def test_info_preserves_legacy_hooks_and_library_metadata(tmp_path, monkeypatch,
         assert "vendor" in output
     if option is None:
         assert str(resource) in output
+
+
+def test_inspection_accepts_cyclic_type_properties(tmp_path, monkeypatch, capsys):
+    from simplhdl.api.v1 import FileProperty, FileType
+
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "source.custom"
+    cycle = []
+    cycle.append(cycle)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("custom", properties={"metadata": FileProperty(cycle)}))
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="custom")
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--files"]
+    )
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out
