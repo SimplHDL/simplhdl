@@ -473,6 +473,43 @@ def test_info_flow_encrypt_ignores_unselected_alias(tmp_path, monkeypatch, capsy
     assert str(alias) not in output and str(simulation) not in output
 
 
+def test_info_flow_encrypt_includes_unknown_generator_inputs_conservatively(tmp_path, monkeypatch, capsys, caplog):
+    simulation, implementation = tmp_path / "sim.sv", tmp_path / "impl.sv"
+    simulation.write_text("simulation")
+    implementation.write_text("implementation")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(simulation, file_type="systemverilogfile", usage=["simulation"])
+                fileset.add_file(implementation, file_type="systemverilogfile", usage=["implementation"])
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            raise AssertionError("inspection must not construct Generators")
+
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            "encrypt",
+            EncryptFlow,
+            ["--flow", "encrypt", "--files"],
+            TestGenerator,
+            cli_flow="info",
+        )
+        is None
+    )
+    output = capsys.readouterr().out
+    assert str(implementation) in output and str(simulation) in output
+    assert "conservative view" in caplog.text
+
+
 def test_info_flow_lint_lists_project_files(tmp_path, monkeypatch, capsys):
     vhdl, python = tmp_path / "design.vhd", tmp_path / "test.py"
     for source in (vhdl, python):
