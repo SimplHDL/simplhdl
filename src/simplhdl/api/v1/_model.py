@@ -173,9 +173,22 @@ class _Reference(FileReference):
 
     @property
     def properties(self):
-        values = dict(getattr(self._file, "_v1_properties", self._project._context.file_types.defaults(self.file_type)))
         registry = self._project._context.file_types
-        if self.file_type is not None and registry.is_kind_of(self.file_type, "file"):
+        effective_type = self.file_type
+        if (
+            effective_type is None
+            and not hasattr(self._file, "_v1_file_type")
+            and not isinstance(self._file, UnknownFile)
+        ):
+            # A legacy subclass may not have a v1 type identifier. Its known core
+            # ancestors still define properties that must retain their actual values.
+            for base in type(self._file).__mro__:
+                name = base.__name__.lower()
+                if registry._core_classes.get(name) is base:
+                    effective_type = name
+                    break
+        values = dict(getattr(self._file, "_v1_properties", registry.defaults(effective_type)))
+        if effective_type is not None and registry.is_kind_of(effective_type, "file"):
             for name in ("encrypt", "scope"):
                 if name in values and hasattr(self._file, name):
                     values[name] = getattr(self._file, name)

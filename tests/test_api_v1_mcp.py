@@ -14,7 +14,7 @@ from simplhdl.api.v1 import DiagnosticFailure, FileType, Flow, FlowInfo, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
-from simplhdl.project.files import File, FileFactory
+from simplhdl.project.files import File, FileFactory, SdcFile
 from simplhdl.project.fileset import Fileset
 from simplhdl_mcp.server import create_server, list_flows, main as server_main
 
@@ -359,6 +359,55 @@ def test_public_file_inspection_retains_legacy_custom_type_filter(tmp_path, monk
     assert [item["path"] for item in result.structured_content["result"]] == [str(source)]
 
 
+def test_public_file_inspection_preserves_legacy_constraint_scope(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "constraints.sdc"
+    source.write_text("# constraints")
+
+    class ScopedSdc(SdcFile):
+        pass
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            fs = Fileset("constraints")
+            fs.add_file(FileFactory.create(source, type="ScopedSdc", scope="tb.dut"))
+            return fs
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            pass
+
+    classes = {"parser": LegacyParser, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setitem(FileFactory._registered_types, "scopedsdc", ScopedSdc)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+
+    async def inspect(**options):
+        result = await server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), **options}
+        )
+        assert not result.is_error
+        return result.structured_content["result"]
+
+    assert asyncio.run(inspect(flow="legacy"))[0]["scope"] == "tb.dut"
+    assert asyncio.run(inspect())[0]["scope"] == "tb.dut"
+    assert asyncio.run(inspect(view="source"))[0]["scope"] == "tb.dut"
+
+
 @pytest.mark.parametrize("unexpected", [False, True])
 def test_startup_failures_are_reported_and_stop_the_server(monkeypatch, capsys, unexpected):
     pytest.importorskip("mcp.server.mcpserver")
@@ -391,6 +440,41 @@ def test_startup_failures_are_reported_and_stop_the_server(monkeypatch, capsys, 
     assert server_main([]) == 1
     output = capsys.readouterr().err
     assert ("hook crashed" if unexpected else "invalid startup") in output
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_server_cli_reports_traceback_for_diagnostic_registration_failure(monkeypatch, capsys, preloaded):
+    pytest.importorskip("mcp.server.mcpserver")
+
+    class Broken(Flow):
+        @staticmethod
+        def register_diagnostics(registry):
+            raise RuntimeError("diagnostic hook crashed")
+
+    entry = EntryPoint(name="broken", value="tests:broken", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: Broken)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    if preloaded:
+        list_flows()
+
+    diagnostics = []
+    with pytest.raises(DiagnosticFailure) as failure:
+        create_server(diagnostic_sink=diagnostics.append)
+    assert isinstance(failure.value.__cause__, RuntimeError)
+    assert diagnostics[-1].cause is failure.value.__cause__
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    if preloaded:
+        list_flows()
+    assert server_main([]) == 1
+    output = capsys.readouterr().err
+    assert output.count("fatal: simplhdl.") == 1
+    assert "Traceback (most recent call last)" in output
+    assert "register_diagnostics" in output
+    assert "RuntimeError: diagnostic hook crashed" in output
 
 
 def test_server_cli_can_promote_startup_warning(monkeypatch, capsys):

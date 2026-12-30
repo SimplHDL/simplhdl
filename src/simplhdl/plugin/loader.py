@@ -99,7 +99,10 @@ def load_external_plugins(context: RunContext | None = None) -> None:
                     message=f"Failed to load or register plugin {plugin.name}: {e}",
                     cause=e,
                 )
-                context.check_diagnostics()
+                try:
+                    context.check_diagnostics()
+                except DiagnosticFailure as failure:
+                    raise failure from e
 
 
 def load_plugins(context: RunContext | None = None) -> None:
