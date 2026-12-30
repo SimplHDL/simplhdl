@@ -34,6 +34,10 @@ class File:
     _path_relative_to: Path | None = None
 
     def __new__(cls, file: Path | str, **attributes) -> File:
+        # A v1 declaration is a distinct use, even when another declaration
+        # names the same physical path. Legacy construction keeps its cache.
+        if attributes.get("_distinct_reference", False):
+            return super().__new__(cls)
         file = Path(file) if isinstance(file, str) else file
         if file.resolve() in cls._cache:
             return cls._cache[file.resolve()]

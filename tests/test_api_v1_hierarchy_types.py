@@ -3,15 +3,12 @@ from __future__ import annotations
 import sys
 from importlib.metadata import EntryPoint
 
-import pytest
-
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import FileProperty, FileType, Flow, FlowInfo, Parser, SourceLocation
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
-from simplhdl.project.project import ProjectError
 
 
 def install_plugins(monkeypatch, tmp_path, classes):
@@ -53,8 +50,6 @@ def test_typed_files_in_shared_hierarchy_keep_order_locations_and_supplied_paths
                     order=90,
                     source_location=SourceLocation(spec_path, line=1),
                 )
-                with pytest.raises(ProjectError, match="Cannot faithfully represent another file reference"):
-                    shared.add_file(real_dir / "first", file_type="plugin.child")
                 shared.add_file(
                     alias_dir / "second",
                     file_type="plugin.child",
