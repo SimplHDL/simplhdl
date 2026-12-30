@@ -245,6 +245,200 @@ def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incom
     assert not marker.exists()
 
 
+def test_v1_flow_inspection_reports_unhinted_generators_as_incomplete(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    marker = tmp_path / "generator-constructed"
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "timing.xdc").write_text("")
+    described = []
+
+    class ProbeFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--count", type=int, default=7)
+
+        def describe(self, context, config, project, build_dir):
+            described.append((context.cli.args.flow, context.cli.args.count, context.cli.explicit("count"), build_dir))
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    class UnhintedGenerator(Generator):
+        def __init__(self):
+            marker.write_text("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection must not run Generators")
+
+    monkeypatch.setitem(FlowFactory.registry, "selection_probe", ProbeFlow)
+    monkeypatch.setitem(GeneratorFactory.registry, "unhinted_probe", UnhintedGenerator)
+
+    files = list_files(project_dir=str(tmp_path), flow="selection_probe")
+    tree = get_fileset_tree(project_dir=str(tmp_path), flow="selection_probe")
+
+    assert {Path(file["path"]).name for file in files} == {"top.sv", "timing.xdc"}
+    assert files and all(file["selection_declared"] is False for file in files)
+    assert tree["selection_declared"] is False
+    assert {Path(path).name for fs in tree["filesets"] for path in fs["files"]} == {"top.sv", "timing.xdc"}
+    assert not marker.exists()
+    assert described == [("selection_probe", 7, UNSET, tmp_path / "_build/info/selection_probe")] * 2
+
+
+def test_v1_flow_mcp_inspection_passes_description_to_static_generator_hint(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Flow, FlowInfo, Generator
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    marker = tmp_path / "generator-constructed"
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "timing.xdc").write_text("")
+    seen = []
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"example-tool"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    class HintedGenerator(Generator):
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self):
+            marker.write_text("constructed")
+
+        @staticmethod
+        def inspection_applies(flow):
+            assert isinstance(flow, FlowInfo)
+            seen.append((flow.categories, flow.tools, flow.build_dir, Path.cwd()))
+            return False
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection must not run Generators")
+
+    monkeypatch.setitem(FlowFactory.registry, "selection_probe", ProbeFlow)
+    monkeypatch.setattr(GeneratorFactory, "registry", {"hinted": HintedGenerator})
+
+    files = list_files(project_dir=str(tmp_path), flow="selection_probe")
+
+    assert {Path(file["path"]).name for file in files} == {"top.sv", "timing.xdc"}
+    assert all(file["selection_declared"] is False for file in files)
+    assert seen == [
+        (frozenset({"simulation"}), frozenset({"example-tool"}), tmp_path / "_build/info/selection_probe", tmp_path)
+    ]
+    assert not marker.exists()
+
+
+def test_v1_flow_mcp_inspection_preserves_declared_symlink_path(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Flow, FlowInfo
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    source = tmp_path / "actual.sv"
+    declared = tmp_path / "declared.sv"
+    source.write_text("module top; endmodule\n")
+    declared.symlink_to(source)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [declared.sv]\n")
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    monkeypatch.setitem(FlowFactory.registry, "selection_probe", ProbeFlow)
+    files = list_files(project_dir=str(tmp_path), flow="selection_probe")
+    tree = get_fileset_tree(project_dir=str(tmp_path), flow="selection_probe")
+
+    assert [file["path"] for file in files] == [str(declared)]
+    assert [path for fileset in tree["filesets"] for path in fileset["files"]] == [str(declared)]
+
+
+def test_generated_mcp_inspection_preserves_declared_symlink_source(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    source = tmp_path / "actual.sv.j2"
+    declared = tmp_path / "declared.sv.j2"
+    source.write_text("module top; endmodule\n")
+    declared.symlink_to(source)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [declared.sv.j2]\n")
+
+    files = list_files(project_dir=str(tmp_path), flow="icarus", generate=True)
+
+    assert len(files) == 1
+    assert Path(files[0]["path"]).name == "declared.sv"
+    assert files[0]["parent_file"] == str(declared)
+
+
+def test_v1_flow_mcp_inspection_uses_active_equivalent_reference_once(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Flow, FlowInfo
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    source = tmp_path / "actual.sv"
+    source.write_text("module top; endmodule\n")
+    aliases = [tmp_path / "first.sv", tmp_path / "second.sv"]
+    for alias in aliases:
+        alias.symlink_to(source)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [first.sv, second.sv]\n")
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    monkeypatch.setitem(FlowFactory.registry, "selection_probe", ProbeFlow)
+    files = list_files(project_dir=str(tmp_path), flow="selection_probe")
+    tree = get_fileset_tree(project_dir=str(tmp_path), flow="selection_probe")
+
+    assert len(files) == 1
+    assert files[0]["path"] in {str(path) for path in aliases}
+    assert [path for fileset in tree["filesets"] for path in fileset["files"]] == [files[0]["path"]]
+
+
+def test_v1_flow_mcp_generation_does_not_consult_inspection_hints(tmp_path, monkeypatch):
+    from simplhdl.api.v1 import Flow, FlowInfo, Generator
+    from simplhdl_mcp.context import ensure_plugins_loaded
+
+    ensure_plugins_loaded()
+    marker = tmp_path / "generator-ran"
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    class TestGenerator(Generator):
+        @staticmethod
+        def inspection_applies(flow):
+            raise AssertionError("Generator execution must not consult inspection hints")
+
+        def run(self, context, config, project, flow, generator_dir):
+            marker.write_text("ran")
+
+    monkeypatch.setitem(FlowFactory.registry, "selection_probe", ProbeFlow)
+    monkeypatch.setattr(GeneratorFactory, "registry", {"generator": TestGenerator})
+
+    project = load_project(project_dir=tmp_path, flow="selection_probe", generate=True)
+    files = serialize_files(project)
+
+    assert marker.read_text() == "ran"
+    assert [Path(file["path"]).name for file in files] == ["top.sv"]
+    assert files[0]["selection_declared"] is False
+
+
 @pytest.mark.parametrize("hint", ["missing", "noncallable", "invalid", "raises"])
 def test_unusable_v1_inspection_hint_is_conservative_and_incomplete(tmp_path, monkeypatch, hint):
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")

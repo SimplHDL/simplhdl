@@ -100,7 +100,8 @@ def inspection_selection(
     ordered = list(target.files(order=FileOrder.COMPILE))
     if flow is None:
         return ordered, True
-    complete = flow.supported_file_types is not None
+    v1_flow = isinstance(flow, FlowInfo)
+    complete = not v1_flow and flow.supported_file_types is not None
 
     def incomplete(generator, reason):
         nonlocal complete
@@ -113,7 +114,14 @@ def inspection_selection(
 
     # Legacy plugins may already use get_files() for an unrelated API.
     # Without a declared contract, retain a conservative project view.
-    if flow.supported_file_types is None:
+    if v1_flow:
+        # A Flow description is not a declaration of the files that Flow consumes.
+        if warn:
+            logging.getLogger(__name__).warning(
+                "V1 Flow file selection is not declared; displaying a conservative view that may be incomplete"
+            )
+        selected = set(ordered)
+    elif flow.supported_file_types is None:
         selected = {file for file in ordered if flow.usedin is None or flow.usedin in file.usedin}
     else:
         selected = set(flow.get_files(fileset))
@@ -129,10 +137,16 @@ def inspection_selection(
                     incomplete(generator, "has an unevaluated inspection hint")
                     continue
                 if has_static_hint:
-                    description = FlowInfo(
-                        categories={category.name.lower() for category in FlowCategory if category in flow.category},
-                        tools={getattr(tool, "name", str(tool)).lower() for tool in flow.tools},
-                        build_dir=flow.builddir,
+                    description = (
+                        flow
+                        if v1_flow
+                        else FlowInfo(
+                            categories={
+                                category.name.lower() for category in FlowCategory if category in flow.category
+                            },
+                            tools={getattr(tool, "name", str(tool)).lower() for tool in flow.tools},
+                            build_dir=flow.builddir,
+                        )
                     )
                     try:
                         applies = generator.inspection_applies(description)
@@ -187,6 +201,9 @@ def inspection_selection(
                 if issubclass(generator, V1Generator):
                     purposes = description.categories & {"simulation", "implementation"}
                     selected.update(file for file in matches if not purposes or purposes.intersection(file.usedin))
+                    continue
+                if v1_flow:
+                    # The Flow itself already keeps every input in this conservative view.
                     continue
                 usage = flow.usedin
                 if usage is None and flow.category == FlowCategory.SIMULATION:

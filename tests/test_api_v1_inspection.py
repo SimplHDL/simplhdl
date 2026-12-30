@@ -749,7 +749,8 @@ def test_static_generator_hints_preserve_legacy_inspection_without_construction(
 
 
 @pytest.mark.parametrize("legacy_generator", [False, True])
-def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch, legacy_generator):
+@pytest.mark.parametrize("flow_name", ["legacy", "v1"])
+def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch, legacy_generator, flow_name):
     spec = tmp_path / "project.spec"
     source = tmp_path / "source.txt"
     marker = tmp_path / "generator-ran"
@@ -794,10 +795,18 @@ def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch
         def run(self, flow):
             marker.write_text("ran despite unmatched inspection hint")
 
+    class V1Flow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the inspected Flow")
+
     classes = {
         "parser": TestParser,
         "generator": LegacyGenerator if legacy_generator else TestGenerator,
         "legacy": LegacyFlow,
+        "v1": V1Flow,
     }
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
@@ -815,7 +824,7 @@ def test_generator_inspection_hint_does_not_skip_execution(tmp_path, monkeypatch
             str(tmp_path / "build"),
             "info",
             "--flow",
-            "legacy",
+            flow_name,
             "--libraries",
             "--generate",
         ],
@@ -1072,3 +1081,61 @@ def test_v1_type_hint_does_not_assume_flow_usage_restricts_generator(tmp_path, m
 
     assert main() is None
     assert str(source) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+def test_v1_flow_cli_inspection_passes_description_to_static_generator_hint(
+    tmp_path, monkeypatch, capsys, named_target
+):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.sv"
+    marker = tmp_path / "generator-constructed"
+    spec.write_text("")
+    source.write_text("")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+                if named_target:
+                    project.add_target("inspect", flow="info", args=["--flow", "probe", "--files"], cwd=tmp_path)
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"example-tool"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    class HintedGenerator(Generator):
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self):
+            marker.write_text("constructed")
+
+        @staticmethod
+        def inspection_applies(flow):
+            seen.append((flow.categories, flow.tools, flow.build_dir, Path.cwd()))
+            return False
+
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection must not run Generators")
+
+    classes = {"parser": TestParser, "generator": HintedGenerator, "probe": ProbeFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    invocation = ["run", "--target", "inspect"] if named_target else ["info", "--flow", "probe", "--files"]
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *invocation])
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out
+    cwd = tmp_path if named_target else Path.cwd()
+    assert seen == [(frozenset({"simulation"}), frozenset({"example-tool"}), tmp_path / "build/info/probe", cwd)]
+    assert not marker.exists()

@@ -856,3 +856,8 @@ inputs. Registered input types include their specializations. A type hint alone 
 selection. An unavailable, invalid, or instance-only hint cannot safely narrow the selection: the inspector includes
 possible inputs conservatively, warns that the selection may be incomplete, and the legacy MCP view reports
 `selection_declared: false`. Hint syntax remains provisional and hints are never execution filters.
+
+A v1 Flow description reports purposes and tools, not its complete file selection. Both CLI and MCP inspection invoke
+the Flow's description and pass it to safe Generator hints, but retain all active files and report the selection as
+incomplete rather than inferring a restriction from Flow purposes. MCP captures this selection in the project working
+context; its membership is a snapshot, and current paths are read from the shared model.

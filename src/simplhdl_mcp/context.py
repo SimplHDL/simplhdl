@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Generator, cast
 
 from simplhdl.api.v1 import Flow as V1Flow
+from simplhdl.api.v1 import FlowInfo
 from simplhdl.api.v1._target import Target as V1Target
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files, inspection_selection
 from simplhdl.plugin.generator import GeneratorFactory
@@ -196,17 +197,18 @@ def load_project(
             else output_path.joinpath(flow_name)
         )
         project = simpl.create_project(builddir)
+        project._inspection_model = simpl.project_view
         project._inspection_file_types = simpl.context.file_types
 
         if flow or run_generators_for_flow:
             flow_class = FlowFactory.get_flows()[flow_name]
             if issubclass(flow_class, V1Flow):
-                # This legacy MCP adapter does not invent a v1 file selector.
-                project._inspection_flow = None
-                project._inspection_generators = []
+                # FlowInfo describes purposes and tools, not a file-selection contract.
+                _, info = simpl.describe_v1_flow(flow_class, builddir)
+                project._inspection_flow = info if flow else None
+                project._inspection_generators = [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
                 project._inspection_generated = should_generate
                 if should_generate:
-                    _, info = simpl.describe_v1_flow(flow_class, builddir)
                     simpl.run_v1_generators(project, builddir, info)
             else:
                 flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
@@ -221,6 +223,15 @@ def load_project(
                 project._inspection_generated = should_generate
                 if should_generate:
                     simpl.run_generators(flow_instance, generators)
+
+            if isinstance(project._inspection_flow, FlowInfo):
+                project._inspection_selection = inspection_selection(
+                    project,
+                    flow=project._inspection_flow,
+                    generators=project._inspection_generators,
+                    include_generator_inputs=not project._inspection_generated,
+                    file_types=project._inspection_file_types,
+                )
 
         return project
 
@@ -299,13 +310,16 @@ def serialize_files(
 
     file_order = _resolve_order_files(order)
     all_files = design.files(order=file_order)
-    selected_files, selection_declared = inspection_selection(
-        project,
-        flow=getattr(project, "_inspection_flow", None),
-        generators=getattr(project, "_inspection_generators", []),
-        include_generator_inputs=not getattr(project, "_inspection_generated", False),
-        file_types=getattr(project, "_inspection_file_types", None),
-    )
+    snapshot = getattr(project, "_inspection_selection", None)
+    if snapshot is None:
+        snapshot = inspection_selection(
+            project,
+            flow=getattr(project, "_inspection_flow", None),
+            generators=getattr(project, "_inspection_generators", []),
+            include_generator_inputs=not getattr(project, "_inspection_generated", False),
+            file_types=getattr(project, "_inspection_file_types", None),
+        )
+    selected_files, selection_declared = snapshot
     selected = set(selected_files)
 
     results: list[dict[str, Any]] = []
@@ -328,7 +342,7 @@ def serialize_files(
             continue
 
         entry: dict[str, Any] = {
-            "path": str(file.path),
+            "path": _inspection_file_path(project, file),
             "type": file_cls_name,
             "library": file_lib_name,
             "fileset": parent_name,
@@ -336,7 +350,7 @@ def serialize_files(
             "encrypt": bool(file.encrypt),
             "order": float(file.order),
             "generated": file.generated,
-            "parent_file": str(file.parent_file.path) if file.parent_file else None,
+            "parent_file": _inspection_file_path(project, file.parent_file) if file.parent_file else None,
             "selection_declared": selection_declared,
         }
         if hasattr(file, "scope") and getattr(file, "scope") is not None:
@@ -348,7 +362,15 @@ def serialize_files(
     return results
 
 
+def _inspection_file_path(project: Project, file: File) -> str:
+    model = getattr(project, "_inspection_model", None)
+    return str(model._reference_for_core_inspection(file).path if model is not None else file.path)
+
+
 def _inspection_selection_declared(project: Project) -> bool:
+    snapshot = getattr(project, "_inspection_selection", None)
+    if snapshot is not None:
+        return snapshot[1]
     _, complete = inspection_selection(
         project,
         flow=getattr(project, "_inspection_flow", None),
@@ -369,13 +391,16 @@ def serialize_fileset_tree(project: Project, order: str = "compile") -> dict[str
     design.validate()
     fileset_order = _resolve_order_filesets(order)
     ordered_filesets = cast(list[Fileset], design.filesets(order=fileset_order))
+    snapshot = getattr(project, "_inspection_selection", None)
+    selected = set(snapshot[0]) if snapshot is not None else None
 
     filesets_data: list[dict[str, Any]] = []
     for fs in ordered_filesets:
         fs_lib = fs.library.name if fs.library is not None else None
-        fs_files = [
-            str(f.path)
-            for f in inspection_files(
+        files = (
+            (file for file in fs.files(order=FileOrder.COMPILE) if file in selected)
+            if selected is not None
+            else inspection_files(
                 project,
                 flow=getattr(project, "_inspection_flow", None),
                 generators=getattr(project, "_inspection_generators", []),
@@ -383,7 +408,8 @@ def serialize_fileset_tree(project: Project, order: str = "compile") -> dict[str
                 include_generator_inputs=not getattr(project, "_inspection_generated", False),
                 file_types=getattr(project, "_inspection_file_types", None),
             )
-        ]
+        )
+        fs_files = [_inspection_file_path(project, f) for f in files]
         parents = [p.name for p in (fs.parents or [])]
         children = [c.name for c in fs.children]
         filesets_data.append(

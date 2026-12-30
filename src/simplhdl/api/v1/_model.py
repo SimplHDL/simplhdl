@@ -759,6 +759,10 @@ class ProjectView(Project):
         selected = set(files)
         return [reference for reference in self.files() if reference._file in selected]
 
+    def _reference_for_core_inspection(self, file):
+        """Adapt a core File for temporary inspection serialization."""
+        return _Reference(self, file)
+
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()
         fileset = _DistinctCoreFileset(name, library=self._resolve_library(library))

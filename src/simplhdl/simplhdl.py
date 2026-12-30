@@ -158,7 +158,16 @@ class Simplhdl:
             target_args._simplhdl_explicit.update(self.args._simplhdl_explicit.intersection(names))
             target_class = FlowFactory.get_flows()[target]
             if issubclass(target_class, V1Flow):
-                self.inspect_v1_flow(target_class, target_args, project, builddir / target, generate)
+                target_info = self.inspect_v1_flow(target_class, target_args, project, builddir / target, generate)
+                generators = [] if generate else [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
+                selected = inspection_files(
+                    project,
+                    flow=target_info,
+                    generators=generators,
+                    include_generator_inputs=not generate,
+                    file_types=self.context.file_types,
+                )
+                flow.selected = self.project_view._references_for_core_selection(selected)
             else:
                 with _legacy_inspection_flow(target, target_args, project, builddir / target) as target_flow:
                     if target_flow.supported_file_types is None:
@@ -271,6 +280,7 @@ class Simplhdl:
             _, info = self.describe_v1_flow(flow_class, builddir)
             if generate:
                 self.run_v1_generators(project, builddir, info)
+            return info
         finally:
             self.args, self.context.cli = original_args, original_cli
 
