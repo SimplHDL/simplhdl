@@ -234,7 +234,10 @@ class _LegacyInspection(SimulationFlow):
         if self.args.info:
             args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
             info = Info(self.name, args, self.project, self.builddir)
-            info.run()
+            try:
+                info.run()
+            finally:
+                info._close_log()
             return
 
         self.run_hooks("pre")
@@ -369,6 +372,10 @@ class _LegacyInspection(SimulationFlow):
             env.get_template("modelsim.tcl.j2"),
             env.get_template("visualizer.tcl.j2"),
         ]
+        self._check_output_destinations(
+            [self.builddir / Path(template.filename).name.removesuffix(".j2") for template in templates],
+            "Simulation output",
+        )
         for template in templates:
             generate_from_template(template, self.builddir, self.get_globals())
         self.copy_memory_files()
