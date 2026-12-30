@@ -288,6 +288,7 @@ class Simplhdl:
                     self.project_view.generator_completed()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
+
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
