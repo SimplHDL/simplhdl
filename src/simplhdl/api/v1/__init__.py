@@ -1527,6 +1527,7 @@ class Project:
         file_type: str | None,
         replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
+        insert_before: FileReference | None = None,
         source_location: SourceLocation | None = None,
         library: str | None = None,
         usage: Sequence[str] | str | None = None,
@@ -1575,6 +1576,8 @@ class Project:
             file_type: Caller-declared registered output type, or None to explicitly mark it unknown.
             replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
+            insert_before: Place the output immediately before this reference in the same Fileset's declared order.
+                This placement does not add a final-plan predecessor requirement. Provisional.
             source_location: Location of the output declaration, if available.
             library: Optional library override; None uses the Fileset default.
             usage: Output usages; None selects the type default.
