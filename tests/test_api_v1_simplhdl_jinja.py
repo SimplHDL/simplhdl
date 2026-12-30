@@ -13,6 +13,7 @@ from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
 from simplhdl.project.files import SystemVerilogFile, UsedIn
+from simplhdl_chisel.chisel import ChiselGenerator
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 
@@ -357,8 +358,11 @@ def test_template_output_cannot_overwrite_a_project_input(tmp_path, monkeypatch)
     assert original.read_text() == "module original; endmodule\n"
 
 
-@pytest.mark.parametrize("parents", [["jinja2file"], ["file", "jinja2file"]])
-def test_flow_inspection_selects_specialized_template_inputs_by_usage(tmp_path, monkeypatch, capsys, parents):
+@pytest.mark.parametrize("generator,base_type", [(Jinja2Generator, "jinja2file"), (ChiselGenerator, "chiselbuildfile")])
+@pytest.mark.parametrize("multiple_parents", [False, True])
+def test_flow_inspection_selects_specialized_generator_inputs_by_usage(
+    tmp_path, monkeypatch, capsys, generator, base_type, multiple_parents
+):
     spec = tmp_path / "project.spec"
     spec.write_text("project")
     for name in ("sim.custom", "impl.custom", "timing.xdc"):
@@ -367,6 +371,7 @@ def test_flow_inspection_selects_specialized_template_inputs_by_usage(tmp_path, 
     class Inputs(Parser):
         @classmethod
         def register_file_types(cls, registry):
+            parents = ["file", base_type] if multiple_parents else [base_type]
             registry.register(FileType("custom.template", parents=parents), extensions=[".custom"])
 
         def recognize(self, context, config, requested):
@@ -394,7 +399,7 @@ def test_flow_inspection_selects_specialized_template_inputs_by_usage(tmp_path, 
         def run(self):
             raise AssertionError("inspection does not execute the inspected Flow")
 
-    classes = {"parser": Inputs, "jinja2": Jinja2Generator, "sim": SimFlow}
+    classes = {"parser": Inputs, "generator": generator, "sim": SimFlow}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
@@ -413,7 +418,7 @@ def test_flow_inspection_selects_specialized_template_inputs_by_usage(tmp_path, 
     assert "impl.custom" not in output and "timing.xdc" not in output
 
 
-@pytest.mark.parametrize("hint", ["missing", "noncallable", "invalid", "raises", "attribute_raises"])
+@pytest.mark.parametrize("hint", ["missing", "type_only", "noncallable", "invalid", "raises", "attribute_raises"])
 def test_unusable_generator_inspection_hint_keeps_conservative_view(tmp_path, monkeypatch, capsys, caplog, hint):
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\nfiles: [source.sv, timing.xdc]\n")
@@ -424,7 +429,9 @@ def test_unusable_generator_inspection_hint_keeps_conservative_view(tmp_path, mo
         def run(self, context, config, project, flow, generator_dir):
             raise AssertionError("inspection without --generate must not execute generators")
 
-    if hint == "noncallable":
+    if hint == "type_only":
+        OtherGenerator.supported_file_types = (SystemVerilogFile,)
+    elif hint == "noncallable":
         OtherGenerator.accepts_inspection_input = "not callable"
     elif hint == "invalid":
         OtherGenerator.accepts_inspection_input = lambda self, file, flow: None
