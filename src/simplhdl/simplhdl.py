@@ -175,7 +175,11 @@ class Simplhdl:
                     else:
                         generators = [cls for _, cls, _ in GeneratorFactory.get_ordered_generators()]
                     selected = inspection_files(
-                        project, flow=target_flow, generators=generators, include_generator_inputs=not generate
+                        project,
+                        flow=target_flow,
+                        generators=generators,
+                        include_generator_inputs=not generate,
+                        file_types=self.context.file_types,
                     )
                     flow.selected = self.project_view._references_for_core_selection(selected)
         elif generate:

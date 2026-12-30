@@ -265,6 +265,8 @@ def _record_output(generator, source_path, output, file_class, *, after=None, de
 
 class PeakRdlGenerator(Generator):
     supported_file_types = (SystemRdlFile,)
+    # Temporary inspection bridge; the core checks specializations in its registry.
+    inspection_input_type = "systemrdlfile"
 
     @staticmethod
     def inspection_applies(flow):
@@ -273,11 +275,6 @@ class PeakRdlGenerator(Generator):
 
     def accepts_inspection_input(self, file, flow):
         """Offer the legacy inspection view a hint without restricting generator execution."""
-        if not isinstance(file, SystemRdlFile):
-            return False
-        usedin = getattr(flow, "usedin", None)
-        if usedin is not None:
-            return usedin in file.usedin
         category = getattr(flow, "category", FlowCategory.DEFAULT)
         if category == FlowCategory.SIMULATION:
             return UsedIn.SIMULATION in file.usedin

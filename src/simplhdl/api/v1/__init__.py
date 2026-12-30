@@ -1735,9 +1735,10 @@ class Generator:
 
     During provisional legacy-Flow inspection, a Generator may offer a side-effect-free static or class method
     ``inspection_applies(flow_info)``. False declares no possible inputs for that Flow; True declares that the static
-    ``supported_file_types`` and normal Flow and Generator usage restrictions cover all possible inputs. An unusable
-    hint falls back to a conservative, incomplete inspection selection. Type-only v1 hints do not imply any Flow usage
-    restriction. Hints are never consulted to decide whether to construct or run a Generator.
+    ``supported_file_types`` or registered ``inspection_input_type``, together with Flow purposes and usage restrictions,
+    cover all possible inputs. The registered input type includes specializations. A type-only or unusable hint falls
+    back to a conservative, incomplete inspection selection. Hints are never consulted to decide whether to construct or
+    run a Generator.
 
     A generator author declares a numeric priority without naming other generators; higher values run earlier, and the
     default is 50. Users can configure priorities and choose sequential or parallel execution; sequential execution is

@@ -12,7 +12,7 @@ from enum import Flag, auto
 from ..api.v1 import Generator as V1Generator
 from ..api.v1 import FlowInfo
 from ..project.project import Project
-from ..project.files import File, UsedIn
+from ..project.files import File, UnknownFile, UsedIn
 from ..project.fileset import FileOrder, Fileset
 
 __all__ = ["FlowBase", "FlowError", "FlowTools", "FlowCategory"]
@@ -90,7 +90,9 @@ class FlowError(Exception):
     pass
 
 
-def inspection_selection(project, flow=None, generators=(), fileset=None, include_generator_inputs=False, *, warn=True):
+def inspection_selection(
+    project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None, *, warn=True
+):
     """Return the selected files and whether all relevant selectors were available."""
     target = fileset if fileset is not None else project.defaultDesign
     if target is None:
@@ -117,6 +119,8 @@ def inspection_selection(project, flow=None, generators=(), fileset=None, includ
         selected = set(flow.get_files(fileset))
     if include_generator_inputs:
         for generator in generators:
+            if not isinstance(generator, type):
+                generator = type(generator)
             if isinstance(generator, type):
                 # Read only class metadata here: inspection must not instantiate Generators.
                 hint = getattr_static(generator, "inspection_applies", None)
@@ -142,6 +146,9 @@ def inspection_selection(project, flow=None, generators=(), fileset=None, includ
                 elif getattr_static(generator, "accepts_inspection_input", None) is not None:
                     incomplete(generator, "has an unevaluated inspection hint")
                     continue
+                elif issubclass(generator, V1Generator):
+                    incomplete(generator, "has no safe static inspection hint")
+                    continue
                 else:
                     # Legacy custom selectors can widen the advertised type set.
                     from .generator import GeneratorBase
@@ -152,58 +159,56 @@ def inspection_selection(project, flow=None, generators=(), fileset=None, includ
                     ):
                         incomplete(generator, "has an unevaluated inspection selector")
                         continue
-                types = getattr(generator, "supported_file_types", None)
-                if isinstance(types, type):
-                    types = (types,)
-                if not isinstance(types, tuple) or not all(isinstance(item, type) for item in types):
-                    incomplete(generator, "has no static inspection hint")
-                    continue
-                if issubclass(generator, V1Generator) and not has_static_hint:
-                    # A v1 Generator can consume any usage even when a Flow has a narrower purpose.
-                    selected.update(file for file in ordered if isinstance(file, types))
+                input_type = getattr_static(generator, "inspection_input_type", None)
+                if input_type is not None:
+                    try:
+                        if file_types is None:
+                            raise ValueError("File type registry is unavailable")
+                        file_types.get(input_type)
+                        matches = []
+                        for file in ordered:
+                            name = getattr(file, "_v1_file_type", type(file).__name__.lower())
+                            if name is None or (isinstance(file, UnknownFile) and name == "unknownfile"):
+                                continue
+                            file_types.get(name)
+                            if file_types.is_kind_of(name, input_type):
+                                matches.append(file)
+                    except Exception:
+                        incomplete(generator, "has an unusable inspection type hint")
+                        continue
+                else:
+                    types = getattr_static(generator, "supported_file_types", None)
+                    if isinstance(types, type):
+                        types = (types,)
+                    if not isinstance(types, tuple) or not all(isinstance(item, type) for item in types):
+                        incomplete(generator, "has no static inspection hint")
+                        continue
+                    matches = [file for file in ordered if isinstance(file, types)]
+                if issubclass(generator, V1Generator):
+                    purposes = description.categories & {"simulation", "implementation"}
+                    selected.update(file for file in matches if not purposes or purposes.intersection(file.usedin))
                     continue
                 usage = flow.usedin
                 if usage is None and flow.category == FlowCategory.SIMULATION:
                     usage = UsedIn.SIMULATION
                 elif usage is None and flow.category == FlowCategory.IMPLEMENTATION:
                     usage = UsedIn.IMPLEMENTATION
-                generator_usage = getattr(generator, "usedin", None)
+                generator_usage = getattr_static(generator, "usedin", None)
+                if generator_usage is not None and not isinstance(generator_usage, str):
+                    incomplete(generator, "has an unusable inspection usage hint")
+                    continue
                 selected.update(
                     file
-                    for file in ordered
-                    if isinstance(file, types)
-                    and (usage is None or usage in file.usedin)
+                    for file in matches
+                    if (usage is None or usage in file.usedin)
                     and (generator_usage is None or generator_usage in file.usedin)
                 )
-            elif isinstance(generator, V1Generator):
-                # Optional migration hints for legacy inspection only; execution is never skipped by these hints.
-                accepts = getattr(generator, "accepts_inspection_input", None)
-                types = getattr(generator, "supported_file_types", None)
-                if accepts is not None:
-                    selected.update(file for file in ordered if accepts(file, flow))
-                elif types is None:
-                    complete = False
-                    selected.update(ordered)
-                else:
-                    usage = flow.usedin
-                    if usage is None and flow.category == FlowCategory.SIMULATION:
-                        usage = UsedIn.SIMULATION
-                    elif usage is None and flow.category == FlowCategory.IMPLEMENTATION:
-                        usage = UsedIn.IMPLEMENTATION
-                    selected.update(
-                        file for file in ordered if isinstance(file, types) and (usage is None or usage in file.usedin)
-                    )
-            elif generator.supported_file_types is not None:
-                selected.update(generator.get_files(flow, fileset))
-            else:
-                complete = False
-                selected.update(ordered)
     return [file for file in ordered if file in selected], complete
 
 
-def inspection_files(project, flow=None, generators=(), fileset=None, include_generator_inputs=False):
+def inspection_files(project, flow=None, generators=(), fileset=None, include_generator_inputs=False, file_types=None):
     """Select an inspection view using the same selectors as flow and generator plugins."""
-    selected, _ = inspection_selection(project, flow, generators, fileset, include_generator_inputs)
+    selected, _ = inspection_selection(project, flow, generators, fileset, include_generator_inputs, file_types)
     return selected
 
 

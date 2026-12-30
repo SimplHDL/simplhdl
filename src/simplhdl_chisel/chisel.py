@@ -8,7 +8,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from simplhdl.api.v1 import Generator
-from simplhdl.project.files import ChiselBuildFile
+from simplhdl.plugin.flow import FlowCategory
+from simplhdl.project.files import ChiselBuildFile, UsedIn
 from simplhdl.utils import sh
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,21 @@ def _file_state(path):
 class ChiselGenerator(Generator):
     # Temporary hint for the legacy inspection interface, not an execution filter.
     supported_file_types = (ChiselBuildFile,)
+    inspection_input_type = "chiselbuildfile"
+
+    @staticmethod
+    def inspection_applies(flow):
+        """The registered build type and Flow purposes cover all possible inputs."""
+        return True
+
+    def accepts_inspection_input(self, file, flow):
+        """Offer a usage hint only; execution queries the shared v1 model."""
+        category = getattr(flow, "category", FlowCategory.DEFAULT)
+        if category == FlowCategory.SIMULATION:
+            return UsedIn.SIMULATION in file.usedin
+        if category == FlowCategory.IMPLEMENTATION:
+            return UsedIn.IMPLEMENTATION in file.usedin
+        return True
 
     def run(self, context, config, project, flow, generator_dir):
         purposes = flow.categories & {"simulation", "implementation"}

@@ -848,10 +848,11 @@ description but is not executed. Without `--generate`, inspection does not const
 Flow-specific selection, static Generator input-type hints can retain relevant source inputs; missing hints produce a
 warning and a conservative view. These hints never determine whether a Generator executes.
 
-For the provisional legacy-Flow inspection bridge, a Generator may also provide a side-effect-free
-`@staticmethod inspection_applies(flow)` receiving a public `FlowInfo`. Returning `False` declares that the Generator
-has no inputs for that Flow. Returning `True` declares that its static `supported_file_types` and the normal Flow and
-Generator usage restrictions cover all possible inputs. A v1 Generator with only a static type hint is not assumed to
-obey Flow usage restrictions. An unavailable, invalid, or instance-only hint cannot safely narrow the selection: the
-inspector includes possible inputs conservatively, warns that the selection may be incomplete, and the legacy MCP view
-reports `selection_declared: false`. Hint syntax remains provisional and hints are never execution filters.
+For the provisional legacy-Flow inspection bridge, a Generator may also provide a side-effect-free static or class
+method `inspection_applies(flow)` receiving a public `FlowInfo`. Returning `False` declares that the Generator
+has no inputs for that Flow. Returning `True` declares that its static `supported_file_types` or registered
+`inspection_input_type`, together with the Flow purposes and the Generator's usage restrictions, cover all possible
+inputs. Registered input types include their specializations. A type hint alone does not establish a safe v1 Generator
+selection. An unavailable, invalid, or instance-only hint cannot safely narrow the selection: the inspector includes
+possible inputs conservatively, warns that the selection may be incomplete, and the legacy MCP view reports
+`selection_declared: false`. Hint syntax remains provisional and hints are never execution filters.

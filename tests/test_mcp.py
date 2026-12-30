@@ -10,15 +10,18 @@ from weakref import WeakValueDictionary
 
 import pytest
 
+from simplhdl.api.v1 import Generator as V1Generator
 from simplhdl.plugin import FlowBase, GeneratorBase, ParserBase
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.files import File, FileFactory, SystemVerilogFile
 from simplhdl.project.fileset import Fileset
+from simplhdl.project.attributes import Target
 from simplhdl_mcp.context import (
     build_flow_cli_args,
     build_server_instructions,
+    ensure_plugins_loaded,
     load_project,
     reset_project_state,
     serialize_files,
@@ -60,6 +63,22 @@ def test_get_project_info_and_state_isolation():
     assert info_sim["part"] is None
     assert info_sim["toplevels"] == ["testbench"]
     assert info_sim["plusargs"] == {"UVM_TESTNAME": "tb_env::test_add"}
+
+
+def test_explicit_symlinked_spec_uses_selected_directory_context(tmp_path):
+    actual = tmp_path / "actual"
+    selected = tmp_path / "selected"
+    actual.mkdir()
+    selected.mkdir()
+    (actual / "project.yml").write_text('#%SimplAPI=1.0\ndependencies: [child.yml]\ntargets: {smoke: "info --files"}\n')
+    (selected / "project.yml").symlink_to(actual / "project.yml")
+    (selected / "child.yml").write_text("#%SimplAPI=1.0\nfiles: [child.sv]\n")
+    (selected / "child.sv").write_text("module child; endmodule")
+
+    files = list_files(project_dir=str(selected), projectspec="project.yml")
+    targets = list_targets(project_dir=str(selected), projectspec="project.yml")
+    assert [file["path"] for file in files] == [str(selected / "child.sv")]
+    assert targets["targets"]["smoke"]["cwd"] == str(selected)
 
 
 def test_list_files_orders_and_filters():
@@ -111,6 +130,8 @@ def test_flow_specific_generated_files(tmp_path, monkeypatch):
 
     source = list_files(project_dir=str(tmp_path), flow="icarus")
     assert [Path(f["path"]).name for f in source] == ["top.sv.j2"]
+    # All bundled Generators now provide usable static hints for this Flow.
+    assert source[0]["selection_declared"] is True
     assert existing_log.read_text() == "previous flow log"
     generated = list_files(project_dir=str(tmp_path), flow="icarus", generate=True)
     assert [Path(f["path"]).name for f in generated] == ["top.sv"]
@@ -169,7 +190,7 @@ def test_implementation_mcp_inspection_excludes_other_vendor_ip(tmp_path, monkey
     assert files[0]["selection_declared"] is True
 
 
-@pytest.mark.parametrize("hint", ["instance", "raises", "invalid", "nonstatic"])
+@pytest.mark.parametrize("hint", ["instance", "raises", "invalid", "nonstatic", "descriptor"])
 def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incomplete(tmp_path, monkeypatch, hint):
     from simplhdl.api.v1 import Generator
     from simplhdl.project.files import UnknownFile
@@ -200,6 +221,15 @@ def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incom
         TestGenerator.inspection_applies = staticmethod(lambda flow: None)
     elif hint == "nonstatic":
         TestGenerator.inspection_applies = lambda self, flow: False
+    elif hint == "descriptor":
+
+        class UnsafeDescriptor:
+            def __get__(self, instance, owner):
+                marker.write_text("descriptor evaluated")
+                raise ValueError("unsafe inspection metadata")
+
+        TestGenerator.inspection_applies = staticmethod(lambda flow: True)
+        TestGenerator.supported_file_types = UnsafeDescriptor()
 
     monkeypatch.setitem(GeneratorFactory.registry, "instance_hint_probe", TestGenerator)
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles:\n  - needed.txt\n")
@@ -213,6 +243,34 @@ def test_mcp_unevaluated_instance_hint_includes_inputs_and_marks_selection_incom
     assert tree["selection_declared"] is False
     assert [Path(path).name for fs in tree["filesets"] for path in fs["files"]] == ["needed.txt"]
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("hint", ["missing", "noncallable", "invalid", "raises"])
+def test_unusable_v1_inspection_hint_is_conservative_and_incomplete(tmp_path, monkeypatch, hint):
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule")
+    (tmp_path / "timing.xdc").write_text("")
+
+    class OtherGenerator(V1Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without generation must not run generators")
+
+    if hint == "noncallable":
+        OtherGenerator.accepts_inspection_input = "not callable"
+    elif hint == "invalid":
+        OtherGenerator.accepts_inspection_input = lambda self, file, flow: None
+    elif hint == "raises":
+
+        def broken(self, file, flow):
+            raise ValueError("bad hint")
+
+        OtherGenerator.accepts_inspection_input = broken
+
+    ensure_plugins_loaded()
+    monkeypatch.setattr(GeneratorFactory, "registry", {"other": OtherGenerator})
+    files = list_files(project_dir=str(tmp_path), flow="icarus")
+    assert {Path(file["path"]).name for file in files} == {"top.sv", "timing.xdc"}
+    assert all(file["selection_declared"] is False for file in files)
 
 
 @pytest.mark.parametrize("flow", ["quartus", "vivado"])
@@ -252,10 +310,33 @@ def test_list_targets(tmp_path):
     )
 
     targets_data = list_targets(project_dir=str(tmp_path))
-    assert targets_data["default_target"] == "sim"
+    assert targets_data["default_target"] is None
     assert set(targets_data["targets"].keys()) == {"sim", "synth"}
     assert targets_data["targets"]["sim"]["flow"] == "questasim"
     assert targets_data["targets"]["synth"]["flow"] == "vivado"
+    assert targets_data["targets"]["sim"]["args"] == ["--step", "compile"]
+    assert targets_data["targets"]["sim"]["cwd"] == str(tmp_path)
+    assert not targets_data["targets"]["sim"]["default"]
+
+
+def test_list_targets_preserves_legacy_default(tmp_path, monkeypatch):
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.add_target(Target(name="first", args=Namespace(flow="info"), cwd=tmp_path))
+            project.add_target(Target(name="second", args=Namespace(flow="info"), cwd=tmp_path))
+            return Fileset("legacy")
+
+    from argparse import Namespace
+
+    ensure_plugins_loaded()
+    monkeypatch.setattr(ParserFactory, "registry", {"legacy": LegacyParser})
+    targets_data = list_targets(project_dir=str(tmp_path))
+    assert targets_data["default_target"] == "first"
+    assert targets_data["targets"]["first"]["default"] is True
+    assert targets_data["targets"]["second"]["default"] is False
 
 
 def test_list_flows_and_plugins():

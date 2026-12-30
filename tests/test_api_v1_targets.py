@@ -10,9 +10,10 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
-from simplhdl.plugin.parser import ParserFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Target
 from simplhdl.project.files import UnknownFile
-from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl.project.fileset import Fileset
 
 
 def test_selected_target_runs_flow_with_parsed_arguments_and_working_context(tmp_path, monkeypatch):
@@ -389,11 +390,20 @@ def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeyp
 
 def test_legacy_implicit_target_selection_remains_available(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
-    (tmp_path / "project.yml").write_text(
-        "#%SimplAPI=1.0\ntargets:\n  first: info --libraries\n  second: info --hooks\n"
-    )
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            from simplhdl.__main__ import parse_arguments
+
+            project.add_target(Target(name="first", args=parse_arguments(["info", "--libraries"]), cwd=tmp_path))
+            project.add_target(Target(name="second", args=parse_arguments(["info", "--hooks"]), cwd=tmp_path))
+            return Fileset("legacy")
+
     entries = [EntryPoint(name="legacy_parser", value="tests:parser", group="simplhdl.plugins")]
-    monkeypatch.setattr(EntryPoint, "load", lambda entry: SimplHdlParser)
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: LegacyParser)
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})

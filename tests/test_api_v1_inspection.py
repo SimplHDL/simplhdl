@@ -717,6 +717,8 @@ def test_static_generator_hints_preserve_legacy_inspection_without_construction(
             raise AssertionError("inspection must not invoke an instance-only hint")
 
         TestGenerator.accepts_inspection_input = instance_hint
+    elif hinted == "type":
+        TestGenerator.inspection_applies = staticmethod(lambda flow: True)
 
     class LegacyFlow(FlowBase):
         supported_file_types = (SystemVerilogFile,)

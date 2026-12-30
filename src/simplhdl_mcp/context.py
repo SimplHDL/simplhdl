@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Generator, cast
 
 from simplhdl.api.v1 import Flow as V1Flow
+from simplhdl.api.v1._target import Target as V1Target
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files, inspection_selection
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
@@ -159,14 +160,14 @@ def load_project(
     for that flow and re-elaborates the project.
     """
     ensure_plugins_loaded()
-    project_dir_path = Path(project_dir).resolve()
+    project_dir_path = Path(project_dir).absolute()
     if not project_dir_path.is_dir():
         raise FileNotFoundError(f"Project directory does not exist: {project_dir_path}")
 
     spec_path: Path | None = None
     if projectspec is not None:
         raw_spec = Path(projectspec)
-        spec_path = raw_spec.resolve() if raw_spec.is_absolute() else (project_dir_path / raw_spec).resolve()
+        spec_path = raw_spec if raw_spec.is_absolute() else (project_dir_path / raw_spec).absolute()
 
     raw_output = Path(outputdir)
     output_path = raw_output.resolve() if raw_output.is_absolute() else (project_dir_path / raw_output).resolve()
@@ -195,6 +196,7 @@ def load_project(
             else output_path.joinpath(flow_name)
         )
         project = simpl.create_project(builddir)
+        project._inspection_file_types = simpl.context.file_types
 
         if flow or run_generators_for_flow:
             flow_class = FlowFactory.get_flows()[flow_name]
@@ -245,17 +247,24 @@ def serialize_project_info(project: Project) -> dict[str, Any]:
     targets: dict[str, dict[str, Any]] = {}
     default_target_name: str | None = None
     if project.targets:
-        default_target_name = project.defaultTarget.name
+        first_target = next(iter(project.targets.values()))
+        if not isinstance(first_target, V1Target):
+            default_target_name = first_target.name
         for name, target in project.targets.items():
-            target_args = vars(target.args) if target._args is not None else {}
-            serializable_args = {
-                k: str(v) if isinstance(v, Path) else v for k, v in target_args.items() if not callable(v)
-            }
+            if isinstance(target, V1Target):
+                serializable_args = list(target.args)
+                flow_name = target.flow
+            else:
+                target_args = vars(target.args) if target._args is not None else {}
+                serializable_args = {
+                    k: str(v) if isinstance(v, Path) else v for k, v in target_args.items() if not callable(v)
+                }
+                flow_name = serializable_args.get("flow")
             targets[name] = {
                 "name": name,
                 "default": name == default_target_name,
                 "cwd": str(target.cwd),
-                "flow": serializable_args.get("flow"),
+                "flow": flow_name,
                 "args": serializable_args,
             }
 
@@ -295,6 +304,7 @@ def serialize_files(
         flow=getattr(project, "_inspection_flow", None),
         generators=getattr(project, "_inspection_generators", []),
         include_generator_inputs=not getattr(project, "_inspection_generated", False),
+        file_types=getattr(project, "_inspection_file_types", None),
     )
     selected = set(selected_files)
 
@@ -344,6 +354,7 @@ def _inspection_selection_declared(project: Project) -> bool:
         flow=getattr(project, "_inspection_flow", None),
         generators=getattr(project, "_inspection_generators", []),
         include_generator_inputs=not getattr(project, "_inspection_generated", False),
+        file_types=getattr(project, "_inspection_file_types", None),
         warn=False,
     )
     return complete
@@ -370,6 +381,7 @@ def serialize_fileset_tree(project: Project, order: str = "compile") -> dict[str
                 generators=getattr(project, "_inspection_generators", []),
                 fileset=fs,
                 include_generator_inputs=not getattr(project, "_inspection_generated", False),
+                file_types=getattr(project, "_inspection_file_types", None),
             )
         ]
         parents = [p.name for p in (fs.parents or [])]
