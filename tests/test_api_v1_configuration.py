@@ -256,7 +256,9 @@ def test_warning_promoted_to_error_prevents_fallback():
     assert result.diagnostics[0].severity == "error"
 
 
-@pytest.mark.parametrize("config_text", ["[plugins]\nparser = 1\n", "[plugins.flow]\ntest = 3\n", "[plugins\n"])
+@pytest.mark.parametrize(
+    "config_text", ["plugins = 1\n", "[plugins]\nparser = 1\n", "[plugins.flow]\ntest = 3\n", "[plugins\n"]
+)
 def test_bad_configuration_is_a_structured_fatal_before_plugin_hooks(tmp_path, monkeypatch, capsys, config_text):
     calls = []
 

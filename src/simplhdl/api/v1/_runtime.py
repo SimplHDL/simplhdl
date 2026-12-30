@@ -26,14 +26,14 @@ def plugin_config(context: RunContext, role: str, name: str) -> dict[str, object
                 config = {}
             plugins = config.get("plugins", {})
             if not isinstance(plugins, dict):
-                raise ValueError("[plugins] must be a table")
+                raise TypeError("[plugins] must be a table")
             for plugin_role, group in plugins.items():
                 if plugin_role not in ("parser", "generator", "flow") or not isinstance(group, dict):
                     raise ValueError(f"Invalid plugins role table: {plugin_role}")
                 if any(not isinstance(section, dict) for section in group.values()):
                     raise ValueError(f"Plugin sections in plugins.{plugin_role} must be tables")
             context._plugin_config = plugins
-        except (OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             context.diagnostics.emit(
                 "simplhdl.invalid_plugin_config", message=f"Cannot load plugin configuration: {exc}"
             )

@@ -21,9 +21,9 @@ def _track_actions(parser: argparse.ArgumentParser, explicit: set[str], destinat
                 _track_actions(subparser, explicit, destinations)
         original_class = type(action)
 
-        def call(self, parser, namespace, values, option_string=None, *, original=original_class):
+        def call(self, parser, namespace, values, option_string=None, *, original_call=original_class.__call__):
             explicit.add(self.dest)
-            return original.__call__(self, parser, namespace, values, option_string)
+            return original_call(self, parser, namespace, values, option_string)
 
         action.__class__ = type(f"Tracked{original_class.__name__}", (original_class,), {"__call__": call})
 
