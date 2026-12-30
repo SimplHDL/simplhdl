@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from importlib.metadata import EntryPoint
+from pathlib import Path
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import Flow, FlowInfo, Generator
+from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserFactory
+from simplhdl.project.files import File
+from simplhdl.project.fileset import Fileset
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
+from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
+from simplhdl_quartus.spd import QuartusGenerator
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_simulation_tool_does_not_overwrite_unowned_working_directory_file(tmp_path, monkeypatch, declared):
+    source = tmp_path / "core.ip"
+    source.write_text("first")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "working-directories"
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nbase="${2%.ip}"\n/bin/mkdir -p "$base"\n'
+        f'pwd >> "{calls}"\n'
+        'if [ -e unrelated.txt ]; then printf "overwritten" > unrelated.txt; fi\n'
+        "printf '<sim></sim>' > \"$base/core.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+
+    def run():
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        File._cache.clear()
+        Fileset._cache.clear()
+        return main()
+
+    assert run() is None
+    unrelated = tmp_path / "build/simulation/quartus_generator/ips/unrelated.txt"
+    unrelated.write_text("user data")
+    source.write_text("changed")
+    assert run() is None
+    assert unrelated.read_text() == "user data"
+    assert source.read_text() == "changed"
+    working_directory = Path(calls.read_text().splitlines()[0])
+    assert len(calls.read_text().splitlines()) == 2
+    unowned_work_file = working_directory / "unrelated.txt"
+    unowned_work_file.write_text("work user data")
+    if declared:
+        spec.write_text(f"#%SimplAPI=1.0\nfiles:\n  - core.ip\n  - {unowned_work_file}\n")
+    source.write_text("changed again")
+    assert run() == 1
+    assert unowned_work_file.read_text() == "work user data"
+    assert len(calls.read_text().splitlines()) == 2
+
+
+def test_simulation_working_directory_preserves_relative_ip_inputs(tmp_path, monkeypatch):
+    (tmp_path / "core.ip").write_text("source IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("related input")
+    (tmp_path / "source.txt").write_text("other source")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip, source.txt]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nbase="${2%.ip}"\n'
+        '[ "$(/bin/cat core/input.hex)" = "related input" ] || exit 1\n'
+        '/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/core.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+
+    assert main() is None
+    assert (tmp_path / "core/input.hex").read_text() == "related input"
+    assert (tmp_path / "source.txt").read_text() == "other source"
+
+
+def test_simulation_accepts_generated_spd_in_tool_working_directory(tmp_path, monkeypatch):
+    (tmp_path / "core.ip").write_text("source IP")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "calls"
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        "#!/bin/sh\n/bin/mkdir -p core\n"
+        f'printf "run\\n" >> "{log}"\n'
+        'printf "generated" > core/hdl.sv\n'
+        'printf \'<sim><file path="hdl.sv" type="SYSTEM_VERILOG" library="work"/></sim>\' > core/core.spd\n'
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    observed = []
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(ref.path.read_text() for ref in project.files(file_type="systemverilogfile"))
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+
+    def run():
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        File._cache.clear()
+        Fileset._cache.clear()
+        return main()
+
+    assert run() is None
+    assert observed == ["generated"]
+    assert run() is None
+    assert observed == ["generated", "generated"]
+    assert log.read_text().splitlines() == ["run"]
+
+
+def test_qsys_and_nested_ip_workdirs_preserve_relative_inputs(tmp_path, monkeypatch):
+    (tmp_path / "system.qsys").write_text('<parameter name="logicalView">sub/core.ip</parameter>')
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub/core.ip").write_text("source IP")
+    (tmp_path / "sub/input.hex").write_text("related input")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [system.qsys]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'case "$input" in *.qsys) [ -f sub/input.hex ] || exit 1;; *.ip) [ -f input.hex ] || exit 1;; esac\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "simulation"])
+
+    assert main() is None
+    assert (tmp_path / "sub/input.hex").read_text() == "related input"
+
+
+@pytest.mark.parametrize("flow, options", [("quartus-dse", []), ("quartus-dse", ["--gui"]), ("quartus-export", [])])
+def test_legacy_quartus_flows_record_vendor_outputs_between_runs(tmp_path, flow, options):
+    (tmp_path / "core.ip").write_text("source IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("source input")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, core.ip]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    stage = tmp_path / "build" / flow / "quartus_generator/ips/core"
+    for name in ("quartus", "quartus_dse", "quartus_dsew"):
+        tool = bindir / name
+        if name.startswith("quartus_dse"):
+            tool.write_text(f'#!/bin/sh\nprintf "dse output" > "{stage}/dse.generated"\n')
+        else:
+            tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    tool = bindir / "quartus_sh"
+    tool.write_text(f'#!/bin/sh\nprintf "vendor output" > "{stage}/vendor.generated"\n')
+    tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(tmp_path / "build"),
+        flow,
+        *options,
+    ]
+
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    assert (stage / "vendor.generated").read_text() == "vendor output"
+    second = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert second.returncode == 0, second.stderr
+    assert (stage / "vendor.generated").read_text() == "vendor output"
+    if flow == "quartus-dse":
+        assert (stage / "dse.generated").read_text() == "dse output"
+    assert (tmp_path / "core.ip").read_text() == "source IP"
+    assert (tmp_path / "core/input.hex").read_text() == "source input"
+
+
+@pytest.mark.parametrize("flow, flow_class", [("quartus-dse", QuartusDseFlow), ("quartus-export", QuartusExportFlow)])
+def test_legacy_quartus_flows_refuse_unowned_data_before_tools(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "core.ip").write_text("source IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("source input")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, core.ip]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus", "quartus_sh", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    unrelated = tmp_path / "build" / flow / "quartus_generator/ips/core/unrelated.txt"
+
+    class OtherGenerator(Generator):
+        priority = 1
+
+        def run(self, context, config, project, flow, generator_dir):
+            unrelated.write_text("user data")
+
+    classes = {
+        "parser": SimplHdlParser,
+        "quartus_generator": QuartusGenerator,
+        "other": OtherGenerator,
+        flow: flow_class,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() == 1
+    assert unrelated.read_text() == "user data"
+    assert not calls.exists()

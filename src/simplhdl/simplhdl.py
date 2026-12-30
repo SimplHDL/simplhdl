@@ -82,6 +82,10 @@ class Simplhdl:
             self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
+        # Temporary opt-in bridge for legacy Flows needing the same v1 model view.
+        attach_model = getattr(flow, "_attach_v1_project_view", None)
+        if attach_model is not None:
+            attach_model(self.project_view)
         try:
             if self.args.flow == "info":
                 target = getattr(self.args, "infoflow", None)

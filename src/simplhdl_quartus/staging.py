@@ -39,6 +39,8 @@ def _read_owner(owner: Path, source: Path) -> dict:
         for key in ("file_hashes", "file_ids", "tool_hashes", "tool_ids", "dir_ids"):
             if not isinstance(recorded.get(key, {}), dict):
                 raise ValueError("Invalid ownership verification data")
+        if recorded.get("simulation_spd") not in (None, "staged", "workdir"):
+            raise ValueError("Invalid simulation output location")
         return recorded
     except (OSError, ValueError, TypeError) as exc:
         raise GeneratorError(f"Unknown ownership of {owner}") from exc
@@ -159,6 +161,18 @@ def check_tool_workspaces(records, forbidden=()) -> None:
         recorded = _read_owner(owner, source)
         _check_owned_inputs(recorded, owner.parent, forbidden)
         _check_workspace(owner.parent / recorded["workspace"], owner, source, forbidden)
+
+
+def simulation_spd_choice(owner: Path, source: Path) -> str | None:
+    return _read_owner(owner, source).get("simulation_spd")
+
+
+def record_simulation_spd_choice(owner: Path, source: Path, choice: str) -> None:
+    if choice not in ("staged", "workdir"):
+        raise GeneratorError(f"Invalid simulation output location: {choice}")
+    recorded = _read_owner(owner, source)
+    recorded["simulation_spd"] = choice
+    owner.write_text(json.dumps(recorded))
 
 
 def _file_id(path: Path) -> list[int]:
@@ -332,6 +346,7 @@ def _stage(source: Path, directory: Path, contents: dict[str, bytes], *, workspa
                 "tool_ids": {
                     name: value for name, value in recorded.get("tool_ids", {}).items() if name not in obsolete
                 },
+                "simulation_spd": recorded.get("simulation_spd"),
             }
         )
     )
@@ -406,3 +421,25 @@ def stage_zip(source: Path, directory: Path, *, forbidden=()) -> tuple[Path, boo
         raise GeneratorError(f"Archive does not contain {name}")
     changed = _stage(source, directory, contents, workspace=workspace, forbidden=forbidden)
     return (directory / name).absolute(), changed
+
+
+def prepare_tool_workdir(
+    source: Path, ip: Path, staging_owner: Path, generator_dir: Path, *, forbidden=()
+) -> tuple[Path, Path]:
+    """Prepare a dedicated, checked working directory for one qsys invocation."""
+    identity = sha256(os.fsencode(str(ip.absolute()))).hexdigest()
+    directory = (generator_dir / "qsys-work" / identity).absolute()
+    owner = directory / f".{source.name}.owner.json"
+    if directory.exists() and not owner.exists():
+        raise GeneratorError(f"Unknown ownership of {directory}")
+    _check_workspace(directory, owner, source, forbidden)
+    recorded = _read_owner(staging_owner, source)
+    stage_root = staging_owner.parent
+    _check_owned_inputs(recorded, stage_root, forbidden)
+    contents = {}
+    for name in recorded["files"]:
+        path = _owned_path(stage_root, name)
+        if path.is_file() and path.is_relative_to(ip.parent):
+            contents[str(path.relative_to(ip.parent))] = path.read_bytes()
+    _stage(source, directory, contents, workspace=directory, forbidden=forbidden)
+    return directory, owner

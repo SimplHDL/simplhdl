@@ -61,6 +61,9 @@ class QuartusExportFlow(ImplementationFlow):
         self.tools.add(FlowTools.QUARTUS)
         self.rootdir = self.directory_root()
 
+    def _attach_v1_project_view(self, project_view):
+        self._quartus_project_view = project_view
+
     def directory_root(self):
         files = []
         for file in [f for f in self.project.defaultDesign.files(usedin=UsedIn.IMPLEMENTATION)]:
@@ -123,6 +126,8 @@ class QuartusExportFlow(ImplementationFlow):
     def create_project(self) -> None:
         args = Namespace(step="project", archive=False, gui=False)
         quartus = QuartusFlow("quartus", args, self.project, self.builddir)
+        if hasattr(self, "_quartus_project_view"):
+            quartus._attach_v1_project_view(self._quartus_project_view)
         quartus.run()
         try:
             shutil.rmtree(self.builddir.joinpath("dni"))

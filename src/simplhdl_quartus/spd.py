@@ -254,6 +254,13 @@ def _qsys_related(source):
     return related
 
 
+def _spd_state(path):
+    if not path.is_file():
+        return None
+    info = path.stat()
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, path.read_bytes()
+
+
 class QuartusGenerator(V1Generator):
     # Used only by the temporary legacy inspection/MCP adapters, never to gate v1 execution.
     supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
@@ -285,7 +292,15 @@ class QuartusGenerator(V1Generator):
                 references.append((reference, kind))
         if not references:
             return
-        from .staging import record_tool_outputs, stage_ip, stage_qsys, stage_zip
+        from .staging import (
+            prepare_tool_workdir,
+            record_simulation_spd_choice,
+            record_tool_outputs,
+            simulation_spd_choice,
+            stage_ip,
+            stage_qsys,
+            stage_zip,
+        )
 
         source_paths = {reference.path.resolve() for reference in project.files(view="source")}
         staged = []
@@ -315,13 +330,35 @@ class QuartusGenerator(V1Generator):
             if simulate_reference:
                 owner = path.parent / f".{reference.path.name}.owner.json"
                 for ip in [path, *(path.parent / relative for relative in related)]:
-                    spd_file = ip.parent / ip.stem / f"{ip.stem}.spd"
-                    if changed or not spd_file.exists():
+                    workdir, work_owner = prepare_tool_workdir(
+                        reference.path, ip, owner, generator_dir, forbidden=source_paths
+                    )
+                    locations = {
+                        "staged": ip.parent / ip.stem / f"{ip.stem}.spd",
+                        "workdir": workdir / ip.stem / f"{ip.stem}.spd",
+                    }
+                    preferred = simulation_spd_choice(work_owner, reference.path) or "staged"
+                    spd_file = locations[preferred]
+                    if not spd_file.is_file():
+                        preferred = "workdir" if preferred == "staged" else "staged"
+                        spd_file = locations[preferred]
+                    if changed or not spd_file.is_file():
+                        before = {name: _spd_state(location) for name, location in locations.items()}
                         command = ["qsys-generate", "--simulation=VERILOG"]
                         if related:
                             command.append(f"--search-path={path.parent},$")
-                        sh([*command, str(ip)], cwd=ip.parent)
+                        sh([*command, str(ip)], cwd=workdir)
+                        record_tool_outputs(work_owner, reference.path, source_paths)
                         record_tool_outputs(owner, reference.path, source_paths)
+                        updated = [
+                            name
+                            for name, location in locations.items()
+                            if _spd_state(location) is not None and _spd_state(location) != before[name]
+                        ]
+                        if updated:
+                            preferred = updated[0]
+                            spd_file = locations[preferred]
+                        record_simulation_spd_choice(work_owner, reference.path, preferred)
                     declared_simulators = set()
                     compatible_simulator = False
                     names = {
