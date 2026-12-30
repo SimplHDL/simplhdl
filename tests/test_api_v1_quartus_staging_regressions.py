@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from importlib.metadata import EntryPoint
 from zipfile import ZipFile
@@ -364,3 +365,29 @@ def test_tool_replaced_staged_copy_is_refreshed_on_later_run(tmp_path, monkeypat
     assert run() is None
     assert log.read_text().splitlines() == ["source IP", "tool modified", "source IP"]
     assert source.read_text() == "source IP"
+
+
+@pytest.mark.parametrize("flow, ip_expected", [("quartus", True), ("vivado", False)])
+def test_inspection_combines_quartus_peakrdl_and_chisel_hints(tmp_path, monkeypatch, flow, ip_expected):
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nfiles: [core.ip, registers.rdl, build.sbt, timing.xdc, top.sv]\n"
+    )
+    for name in ("core.ip", "registers.rdl", "build.sbt", "timing.xdc", "top.sv"):
+        (tmp_path / name).write_text("")
+    env = os.environ.copy()
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "info", "--flow", flow, "--files"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert ("core.ip" in result.stdout) is ip_expected
+    assert "registers.rdl" in result.stdout
+    assert "build.sbt" in result.stdout
+    assert ("timing.xdc" in result.stdout) is (flow == "vivado")
+    assert "top.sv" in result.stdout
