@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
@@ -8,9 +9,10 @@ import pytest
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
-from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
+from simplhdl.project.files import UnknownFile
 
 
 def test_selected_target_runs_flow_with_parsed_arguments_and_working_context(tmp_path, monkeypatch):
@@ -181,7 +183,7 @@ def test_invalid_cli_override_does_not_fall_back_to_target_value(tmp_path, monke
     assert Path.cwd() == before
 
 
-def test_target_flow_parser_keeps_normal_subcommand_destination_precedence(tmp_path, monkeypatch):
+def test_target_flow_destination_collision_behavior_is_provisional(tmp_path, monkeypatch):
     observed = []
 
     class TestParser(Parser):
@@ -217,3 +219,128 @@ def test_target_flow_parser_keeps_normal_subcommand_destination_precedence(tmp_p
     )
     assert main() is None
     assert observed == [(tmp_path / "inner", tmp_path / "inner", tmp_path / "inner/test")]
+
+
+def test_implicit_v1_target_stops_before_flow_or_generator_side_effects(tmp_path, monkeypatch, caplog):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_target("smoke", flow="test", cwd=tmp_path)
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            observed.append("generator constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append("generate")
+
+    class TestFlow(Flow):
+        def __init__(self):
+            observed.append("flow constructed")
+
+        def describe(self, context, config, project, build_dir):
+            observed.append("describe")
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append("flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run"])
+
+    assert main() == 1
+    assert not observed
+    assert "select" in caplog.text.lower() and "-t" in caplog.text
+    assert not (tmp_path / "build" / "run").exists()
+
+
+@pytest.mark.parametrize("generate, forwarded", [(False, False), (True, False), (True, True)])
+def test_selected_info_target_uses_normal_inspection_lifecycle(tmp_path, monkeypatch, capsys, generate, forwarded):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.txt"
+    spec.write_text("")
+    source.write_text("source")
+    work = tmp_path / "work"
+    work.mkdir()
+    output = tmp_path / "build"
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            seen.append(("parse", project))
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+                arguments = ["--flow", "legacy"] + ([] if forwarded else ["--files"] + (["-g"] if generate else []))
+                project.add_target("inspect", flow="info", args=arguments, cwd=work)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            seen.append(("generate", project, Path.cwd()))
+            assert context.cli.args.flow == "info"
+            assert context.cli.explicit("infoflow") == "legacy"
+            assert context.cli.explicit("generate") is True
+            assert context.cli.explicit("files") is True
+            assert context.cli.explicit("libraries") is UNSET
+            assert generator_dir == output / "info" / "legacy" / "generator"
+            generated = generator_dir / "generated.txt"
+            generated.write_text("generated")
+            with project.edit():
+                project.add_generated_file(generated, fileset=project.files()[0].fileset, file_type=None)
+
+    class LegacyFlow(FlowBase):
+        supported_file_types = (UnknownFile,)
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    argv = ["simpl", "--projectspec", str(spec), "-o", str(output), "run", "-t", "inspect"]
+    if forwarded:
+        argv.extend(["--", "--files", "-g"])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert main() is None
+    expected = [("parse", seen[0][1])]
+    if generate:
+        expected.append(("generate", seen[0][1], work))
+    assert seen == expected
+    printed = capsys.readouterr().out.replace("\n", "")
+    assert str(source) in printed
+    assert (str(output / "info" / "legacy" / "generator" / "generated.txt") in printed) == generate
+
+
+def test_legacy_implicit_target_selection_remains_available(tmp_path, monkeypatch):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\ntargets:\n  first: info --libraries\n  second: info --hooks\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "run"], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LIBRARIES:" in result.stdout
+    assert "HOOKS:" not in result.stdout

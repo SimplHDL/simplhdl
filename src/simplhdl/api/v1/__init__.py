@@ -1217,8 +1217,8 @@ class Project:
         absolute and is the working directory during Flow description, generation, and execution. The invocation
         inherits the outer command's global options. Additional Flow tokens following ``run -t NAME --`` are parsed
         after the Target tokens, so ordinary argparse action behavior applies (for example, later store options win).
-        The representation and default-Target policy are provisional;
-        implicit selection remains legacy behavior and is not defined for these declarations.
+        The representation and default-Target policy are provisional. When legacy implicit selection would choose a
+        v1 Target, the runner currently requires explicit selection instead, before running any Generator or Flow.
         """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 

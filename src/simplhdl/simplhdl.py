@@ -66,8 +66,15 @@ class Simplhdl:
             if isinstance(target, V1Target):
                 self.run_target(target, project)
                 return
+        if self.args.flow == "run" and not getattr(self.args, "list", None) and not getattr(self.args, "target", None):
+            if isinstance(next(iter(project.targets.values()), None), V1Target):
+                raise FlowError("Select a v1 Target explicitly with -t; default Target selection is not decided")
         if self.args.flow == "run" and getattr(self.args, "flow_args", ()):
             raise FlowError("Additional flow arguments require an explicitly selected v1 Target")
+        self.run_prepared_flow(project, builddir)
+
+    def run_prepared_flow(self, project, builddir):
+        """Dispatch a Flow against the project already prepared for this run."""
         flow_class = FlowFactory.get_flows()[self.args.flow]
         if issubclass(flow_class, V1Flow):
             self.run_v1_flow(flow_class, project, builddir)
@@ -112,8 +119,10 @@ class Simplhdl:
     def run_target(self, target, project):
         from .cli.arguments import parse_arguments
 
-        if target.flow not in FlowFactory.get_flows() or target.flow in ("run", "info"):
+        if target.flow not in FlowFactory.get_flows():
             raise FlowError(f"Unknown target flow '{target.flow}'")
+        if target.flow == "run":
+            raise FlowError("Recursive Target invocation through 'run' is not supported")
         with chdir(target.cwd):
             flow_args = self.args.flow_args
             if flow_args and flow_args[0] == "--":
@@ -128,13 +137,7 @@ class Simplhdl:
             self.context.cli = CliArguments(args)
             builddir = args.outputdir / args.flow
             project.buildDir = builddir
-            flow_class = FlowFactory.get_flows()[args.flow]
-            if issubclass(flow_class, V1Flow):
-                self.run_v1_flow(flow_class, project, builddir)
-            else:
-                flow = FlowFactory.get_flow(args.flow, args, project, builddir)
-                self.run_generators(flow)
-                flow.run()
+            self.run_prepared_flow(project, builddir)
 
     def run_generators(self, flow, generators=None):
         if generators is None:
