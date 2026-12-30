@@ -14,7 +14,8 @@ from tests.test_api_v1_diagnostics import install_plugins
 
 
 @pytest.mark.parametrize("debug", [False, True])
-def test_full_validation_stops_at_the_selected_generator_boundary(tmp_path, monkeypatch, debug):
+@pytest.mark.parametrize("inspection", [False, True])
+def test_full_validation_stops_at_the_selected_generator_boundary(tmp_path, monkeypatch, debug, inspection):
     events = []
     contexts = []
 
@@ -56,6 +57,8 @@ def test_full_validation_stops_at_the_selected_generator_boundary(tmp_path, monk
         tmp_path,
         {"parser": TestParser, "first": InvalidGenerator, "noop": NoopGenerator, "test": TestFlow},
     )
+    if inspection:
+        monkeypatch.setattr(sys, "argv", sys.argv[:-1] + ["info", "--flow", "test", "--files", "-g"])
     if debug:
         monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--validate-after-each-generator"] + sys.argv[1:])
     assert main() == 1

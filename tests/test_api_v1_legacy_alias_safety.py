@@ -1529,6 +1529,33 @@ def test_v1_file_query_rejects_non_boolean_legacy_generated_value(tmp_path, monk
     assert "generated" in capsys.readouterr().err.lower()
 
 
+def test_legacy_parser_model_is_validated_before_flow_description(tmp_path, monkeypatch, capsys):
+    events = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            fileset = Fileset("legacy-validation")
+            file = UnknownFile(tmp_path / "source.txt")
+            fileset.add_file(file)
+            file.generated = ["not-a-boolean"]
+            return fileset
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            events.append("describe")
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": LegacyParser, "test": TestFlow})
+    assert main() == 1
+    assert not events
+    diagnostics = capsys.readouterr().err
+    assert "simplhdl.model_validation" in diagnostics
+    assert "generated" in diagnostics.lower()
+
+
 def test_v1_file_validation_reports_unrepresentable_legacy_usage(tmp_path, monkeypatch, capsys):
     events = []
 

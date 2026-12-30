@@ -224,3 +224,43 @@ def test_info_flow_with_no_matching_files(tmp_path, monkeypatch):
     )
     assert result.returncode == 0, result.stderr
     assert "timing.xdc" not in result.stdout
+
+
+@pytest.mark.parametrize(("flow", "unrelated"), [("vivado", "unrelated.ip"), ("quartus", "unrelated.xci")])
+def test_implementation_inspection_excludes_other_vendor_ip(tmp_path, monkeypatch, flow, unrelated):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text(f"#%SimplAPI=1.0\nfiles:\n  - top.sv\n  - {unrelated}\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / unrelated).write_text("")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", flow, "--files"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(tmp_path / "top.sv") in result.stdout
+    assert unrelated not in result.stdout
+
+
+@pytest.mark.parametrize("flow", ["vcs", "rivierapro"])
+def test_v1_vendor_simulator_inspection_excludes_implementation_only_files(tmp_path, monkeypatch, flow):
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv, timing.xdc]\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "timing.xdc").write_text("")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", flow, "--files"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(tmp_path / "top.sv") in result.stdout
+    assert "timing.xdc" not in result.stdout

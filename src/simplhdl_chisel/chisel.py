@@ -33,6 +33,11 @@ class ChiselGenerator(Generator):
     supported_file_types = (ChiselBuildFile,)
     inspection_input_type = "chiselbuildfile"
 
+    @staticmethod
+    def inspection_applies(flow):
+        """The registered build type and Flow purposes cover all possible inputs."""
+        return True
+
     def accepts_inspection_input(self, file, flow):
         """Offer a usage hint only; execution queries the shared v1 model."""
         category = getattr(flow, "category", FlowCategory.DEFAULT)
