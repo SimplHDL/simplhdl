@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import wraps
 from pathlib import Path
 import subprocess
 import sys
 import traceback
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, TypedDict, cast
 
 from simplhdl import __version__
 from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
@@ -59,7 +60,14 @@ def get_project_info(
     return serialize_project_info(project)
 
 
-def list_files(
+class FileListResponse(TypedDict):
+    """MCP list-files result and request-level inspection completeness."""
+
+    result: list[dict[str, Any]]
+    selection_declared: bool
+
+
+def _list_files_response(
     project_dir: str = ".",
     projectspec: str | None = None,
     order: str = "compile",
@@ -72,7 +80,7 @@ def list_files(
     flow: str | None = None,
     generate: bool = False,
     view: str = "active",
-) -> list[dict[str, Any]]:
+) -> FileListResponse:
     """
     List files in the SimplHDL project in 'compile' or 'hierarchy' order.
 
@@ -96,11 +104,45 @@ def list_files(
     )
     file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset, view=view)
     if generate or run_generators_for_flow:
-        return _generated_inspection("files", project_options, file_options)
+        return cast(FileListResponse, _generated_inspection("files", project_options, file_options))
     project, inspector, declared = load_project(**project_options, return_inspection=True)
-    return serialize_model_files(
-        project, inspector.project, **file_options, selected=inspector.files, selection_declared=declared
-    )
+    return {
+        "result": serialize_model_files(
+            project, inspector.project, **file_options, selected=inspector.files, selection_declared=declared
+        ),
+        "selection_declared": declared,
+    }
+
+
+def list_files(
+    project_dir: str = ".",
+    projectspec: str | None = None,
+    order: str = "compile",
+    usedin: str | None = None,
+    file_type: str | None = None,
+    library: str | None = None,
+    fileset: str | None = None,
+    run_generators_for_flow: str | None = None,
+    outputdir: str = "_build",
+    flow: str | None = None,
+    generate: bool = False,
+    view: str = "active",
+) -> list[dict[str, Any]]:
+    """Return file entries; the MCP tool additionally reports request-level completeness."""
+    return _list_files_response(
+        project_dir,
+        projectspec,
+        order,
+        usedin,
+        file_type,
+        library,
+        fileset,
+        run_generators_for_flow,
+        outputdir,
+        flow,
+        generate,
+        view,
+    )["result"]
 
 
 def get_fileset_tree(
@@ -283,6 +325,21 @@ def create_server(
     mcp = MCPServer("simplhdl", instructions=instructions)
 
     mcp.tool()(get_project_info)
+
+    @wraps(_list_files_response)
+    def list_files(*args: Any, **kwargs: Any) -> FileListResponse:
+        from mcp.types import CallToolResult, TextContent
+
+        result = _list_files_response(*args, **kwargs)
+        # MCP passes CallToolResult through and validates its structured content
+        # against the declared response schema. Preserve one text block per file.
+        content = [
+            TextContent(type="text", text=json.dumps(item, ensure_ascii=False, indent=2, default=str))
+            for item in result["result"]
+        ]
+        return cast(FileListResponse, CallToolResult(content=content, structured_content=result))
+
+    list_files.__name__ = "list_files"
     mcp.tool()(list_files)
     mcp.tool()(get_fileset_tree)
     mcp.tool()(list_targets)

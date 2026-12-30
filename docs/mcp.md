@@ -111,7 +111,10 @@ specializations. The `type` field retains legacy class names where applicable. T
 
 `selection_declared` is false when a flow or generator has not declared its selection contract. In that case the view is
 a fallback, not an exact list of tool inputs. Even for declared plugins, vendor tools or scripts can introduce
-additional files outside the SimplHDL project model.
+additional files outside the SimplHDL project model. The MCP `list_files` structured response contains the existing
+`result` list and a request-level `selection_declared` boolean, including when filtering yields no files. The per-file
+flag and one text content block per file remain available. Direct Python calls to `list_files()` still return a list.
+The additional structured-response field can require an update for clients that reject unrecognized fields.
 
 ## Provided MCP Resources & Server Instructions
 

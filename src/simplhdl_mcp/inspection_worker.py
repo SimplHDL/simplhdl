@@ -15,9 +15,12 @@ def main() -> None:
     request = json.loads(sys.argv[1])
     project, inspector, declared = load_project(**request["project"], return_inspection=True)
     if request["operation"] == "files":
-        result = serialize_model_files(
-            project, inspector.project, **request["options"], selected=inspector.files, selection_declared=declared
-        )
+        result = {
+            "result": serialize_model_files(
+                project, inspector.project, **request["options"], selected=inspector.files, selection_declared=declared
+            ),
+            "selection_declared": declared,
+        }
     elif request["operation"] == "filesets":
         result = serialize_model_fileset_tree(inspector, **request["options"], selection_declared=declared)
     else:

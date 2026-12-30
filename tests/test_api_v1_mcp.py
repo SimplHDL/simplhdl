@@ -17,7 +17,7 @@ from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.files import File, FileFactory, SdcFile
 from simplhdl.project.fileset import Fileset
-from simplhdl_mcp.server import create_server, list_flows, main as server_main
+from simplhdl_mcp.server import create_server, list_files, list_flows, main as server_main
 
 
 def test_v1_extension_registers_on_public_server_with_startup_configuration(tmp_path, monkeypatch):
@@ -356,6 +356,65 @@ def test_public_flow_inspection_reports_incomplete_hints_without_constructing_ge
     assert all(item["selection_declared"] is False for item in files)
     assert tree["selection_declared"] is False
     assert {Path(path).name for fs in tree["filesets"] for path in fs["files"]} == {"design.sv", "other.txt"}
+
+
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("view", ["active", "source"])
+def test_mcp_list_files_reports_request_completeness_even_when_filtered_empty(
+    tmp_path, monkeypatch, complete, empty, view
+):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(tmp_path / "design.sv", library="work")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return project.files()
+
+    class UnhintedGenerator(Generator):
+        def __init__(self):
+            raise AssertionError("inspection without generation must not construct Generators")
+
+    classes = {"parser": TestParser, "test": TestFlow}
+    if not complete:
+        classes["generator"] = UnhintedGenerator
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+    arguments = {"project_dir": str(tmp_path), "projectspec": str(spec), "flow": "test", "view": view}
+    if empty:
+        arguments["library"] = "no-such-library"
+    result = asyncio.run(server.call_tool("list_files", arguments))
+    assert not result.is_error
+    assert result.structured_content["selection_declared"] is complete
+    assert len(result.structured_content["result"]) == (0 if empty else 1)
+    assert all(item["selection_declared"] is complete for item in result.structured_content["result"])
+    assert list_files(**arguments) == result.structured_content["result"]
+    assert [json.loads(item.text) for item in result.content] == result.structured_content["result"]
+    schema = next(tool.output_schema for tool in asyncio.run(server.list_tools()) if tool.name == "list_files")
+    assert {"result", "selection_declared"} <= set(schema["properties"])
+    assert {"result", "selection_declared"} <= set(schema["required"])
+    tree = asyncio.run(
+        server.call_tool("get_fileset_tree", {key: value for key, value in arguments.items() if key != "library"})
+    )
+    assert tree.structured_content["selection_declared"] is complete
 
 
 def test_public_file_inspection_preserves_source_and_provenance(tmp_path, monkeypatch):
@@ -772,6 +831,8 @@ class SampleFlow(Flow):
         return FlowInfo(categories={'simulation'}, build_dir=build_dir)
     @staticmethod
     def inspection_files(context, config, project, info):
+        if os.getenv('INCOMPLETE'):
+            return None
         return project.files()
 class SampleGenerator(Generator):
     @staticmethod
@@ -802,8 +863,10 @@ class SampleGenerator(Generator):
 import asyncio, json, os
 from simplhdl_mcp.server import create_server
 server = create_server()
-result = asyncio.run(server.call_tool('list_files', {'projectspec': 'project.sample', 'flow': 'flow_probe',
-                                                     'generate': bool(os.getenv('FAIL_IF_HINT'))}))
+arguments = {'projectspec': 'project.sample', 'flow': 'flow_probe', 'generate': bool(os.getenv('FAIL_IF_HINT'))}
+if os.getenv('FILTER_MISSING'):
+    arguments['library'] = 'no-such-library'
+result = asyncio.run(server.call_tool('list_files', arguments))
 assert not result.is_error
 print(json.dumps(result.structured_content))
 """
@@ -824,6 +887,14 @@ print(json.dumps(result.structured_content))
     assert json.loads((tmp_path / "observed").read_text()) == ["flow_probe", 7]
     assert not (tmp_path / "hint-used").exists()
     files = json.loads(after.stdout)["result"]
+    assert json.loads(after.stdout)["selection_declared"] is True
     output = next(item for item in files if Path(item["path"]).name == "generated.sv")
     assert output["inputs_complete"] is True
     assert [Path(item["path"]).name for item in output["inputs"]] == ["input.sv"]
+
+    env["INCOMPLETE"] = "1"
+    env["FILTER_MISSING"] = "1"
+    empty = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert empty.returncode == 0, empty.stderr
+    assert json.loads(empty.stdout) == {"result": [], "selection_declared": False}
+    assert not (tmp_path / "hint-used").exists()
