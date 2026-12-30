@@ -1,7 +1,8 @@
 """Draft plugin API v1.
 
-This module describes a proposed interface under incremental implementation. Only the lifecycle slice is connected;
-other operations still raise NotImplementedError. Names and signatures can change before API v1 is released.
+This module describes a proposed interface under incremental implementation. The lifecycle slice and managed project
+settings are connected; other operations may still raise NotImplementedError. Names and signatures can change before
+API v1 is released.
 Plugins select an API version through their imports and declare compatible SimplHDL
 package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
 separate plugin API-version field is not required.
@@ -836,6 +837,11 @@ class Project:
     decide those outputs' types and properties, without changing existing files or their properties. A generator handles
     the IP staging workaround, which can relocate an existing active reference to a copy. Flows consume the model for
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
+
+    The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
+    of plugin role. Supported value types and exact operations remain provisional. In-place changes to mutable values
+    are not tracked by the mapping; use immutable values and replace entries inside an edit until value semantics are
+    specified. Legacy plugins continue to access the same underlying settings during migration.
 
     Attributes:
         name: Project name.

@@ -5,6 +5,7 @@ Unsupported operations fail explicitly; this is not a second model or a legacy A
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -21,6 +22,31 @@ class _EditSession(EditSession):
     @property
     def result(self):
         raise NotImplementedError("v1 structured validation results are not implemented")
+
+
+class _Settings(MutableMapping[str, object]):
+    """Edit-guarded view of a setting category in the shared core model."""
+
+    def __init__(self, project, settings):
+        self._project = project
+        self._settings = settings
+
+    def __getitem__(self, key):
+        return self._settings[key]
+
+    def __setitem__(self, key, value):
+        self._project._require_edit()
+        self._settings[key] = value
+
+    def __delitem__(self, key):
+        self._project._require_edit()
+        del self._settings[key]
+
+    def __iter__(self):
+        return iter(self._settings)
+
+    def __len__(self):
+        return len(self._settings)
 
 
 class _Reference(FileReference):
@@ -74,6 +100,22 @@ class ProjectView(Project):
     @property
     def name(self):
         return self._core.name
+
+    @property
+    def defines(self):
+        return _Settings(self, self._core.defines)
+
+    @property
+    def parameters(self):
+        return _Settings(self, self._core.parameters)
+
+    @property
+    def generics(self):
+        return _Settings(self, self._core.generics)
+
+    @property
+    def plusargs(self):
+        return _Settings(self, self._core.plusargs)
 
     def _require_edit(self):
         if self._failed or not self._editing:
