@@ -117,6 +117,7 @@ def test_public_server_inspects_project_from_v1_parser(tmp_path, monkeypatch):
             context.diagnostics.emit("example.parsed", message="parsed")
             with project.edit():
                 project.add_fileset("sources").add_file(source)
+                project.add_target("smoke", flow="test", args=["--check"], cwd=tmp_path)
 
     class TestFlow(Flow):
         pass
@@ -133,6 +134,11 @@ def test_public_server_inspects_project_from_v1_parser(tmp_path, monkeypatch):
     result = asyncio.run(server.call_tool("list_files", {"project_dir": str(tmp_path), "projectspec": str(spec)}))
     assert not result.is_error
     assert str(source) in str(result.structured_content or result.content)
+    targets = asyncio.run(server.call_tool("list_targets", {"project_dir": str(tmp_path), "projectspec": str(spec)}))
+    assert not targets.is_error
+    assert targets.structured_content["default_target"] is None
+    assert targets.structured_content["targets"]["smoke"]["flow"] == "test"
+    assert targets.structured_content["targets"]["smoke"]["args"] == ["--check"]
 
 
 @pytest.mark.parametrize("unexpected", [False, True])

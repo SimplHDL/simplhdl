@@ -13,6 +13,7 @@ from typing import Any, Generator, cast
 
 from simplhdl.api.v1 import Flow, Generator as V1Generator, Parser, RunContext
 from simplhdl.api.v1._runtime import plugin_config, plugin_errors
+from simplhdl.api.v1._target import Target as V1Target
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
@@ -245,17 +246,25 @@ def serialize_project_info(project: Project) -> dict[str, Any]:
     targets: dict[str, dict[str, Any]] = {}
     default_target_name: str | None = None
     if project.targets:
-        default_target_name = project.defaultTarget.name
+        first_target = project.defaultTarget
+        if not isinstance(first_target, V1Target):
+            default_target_name = first_target.name
         for name, target in project.targets.items():
-            target_args = vars(target.args) if target._args is not None else {}
-            serializable_args = {
-                k: str(v) if isinstance(v, Path) else v for k, v in target_args.items() if not callable(v)
-            }
+            serializable_args: list[str] | dict[str, Any]
+            if isinstance(target, V1Target):
+                serializable_args = list(target.args)
+                flow_name = target.flow
+            else:
+                target_args = vars(target.args) if target._args is not None else {}
+                serializable_args = {
+                    k: str(v) if isinstance(v, Path) else v for k, v in target_args.items() if not callable(v)
+                }
+                flow_name = serializable_args.get("flow")
             targets[name] = {
                 "name": name,
                 "default": name == default_target_name,
                 "cwd": str(target.cwd),
-                "flow": serializable_args.get("flow"),
+                "flow": flow_name,
                 "args": serializable_args,
             }
 
