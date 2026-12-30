@@ -985,6 +985,7 @@ class ProjectView(Project):
         file_type,
         replaces=None,
         after=(),
+        insert_after=None,
         insert_before=None,
         source_location=None,
         library=None,
@@ -996,7 +997,10 @@ class ProjectView(Project):
         if not isinstance(fileset, _Fileset) or fileset._project is not self:
             raise ProjectError("Fileset does not belong to this project")
         after = tuple(self._active_reference(item) for item in after)
-        anchor = self._active_reference(insert_before) if insert_before is not None else None
+        if insert_after is not None and insert_before is not None:
+            raise ProjectError("Cannot insert an output both before and after a reference")
+        placement = insert_after if insert_after is not None else insert_before
+        anchor = self._active_reference(placement) if placement is not None else None
         if anchor is not None and (replaces is not None or anchor.parent is not fileset._fileset):
             raise ProjectError("Insertion anchor must belong to the output Fileset and cannot accompany replacement")
         registry = self._context.file_types
@@ -1045,7 +1049,19 @@ class ProjectView(Project):
         )
         file._v1_inputs_complete = inputs_complete
         file._source_location = source_location
-        if anchor is not None:
+        if anchor is not None and insert_after is not None:
+            graph = fileset._fileset._files
+            incoming = list(graph.in_edges(anchor, data=True))
+            graph.add_node(file)
+            file._parent = fileset._fileset
+            if order is None:
+                file.order = anchor.order
+            for predecessor, _, data in incoming:
+                graph.remove_edge(predecessor, anchor)
+                graph.add_edge(predecessor, file, **dict(data))
+            graph.add_edge(file, anchor)
+            fileset._fileset._roots = [file if item is anchor else item for item in fileset._fileset._roots]
+        elif anchor is not None:
             fileset._fileset.insert_file_after(anchor, file)
         elif replaces is None:
             fileset._fileset.add_file(file)
