@@ -654,3 +654,237 @@ def test_qsys_keeps_related_input_in_selected_output_root(tmp_path, monkeypatch,
     stage = output / "simulation/quartus_generator/qsys/system"
     assert (stage / "build/core.ip").read_text() == "related source"
     assert source.read_text() == "related source"
+
+
+@pytest.mark.parametrize("relative_output", [False, True])
+@pytest.mark.parametrize("root_kind", ["direct", "parent"])
+@pytest.mark.parametrize("declare_related", [False, True])
+def test_qsys_stages_related_input_under_selected_root_symlink_ancestor(
+    tmp_path, relative_output, root_kind, declare_related
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    output = external / "build"
+    output.mkdir(parents=True)
+    (project / "link").symlink_to(external, target_is_directory=True)
+    selected_relative = "link/build" if root_kind == "direct" else "link/build/../build"
+    selected = project / selected_relative
+    source = output / "core.ip"
+    source.write_text("related IP")
+    (output / "core").mkdir()
+    (output / "core/input.hex").write_text("related memory")
+    (output / "core/alias.hex").symlink_to("input.hex")
+    os.link(output / "core/input.hex", output / "core/hard.hex")
+    (output / "quartus").mkdir()
+    other = output / "quartus/user.txt"
+    other.write_text("keep this input")
+    (project / "system.qsys").write_text('<parameter name="logicalView">link/build/core.ip</parameter>')
+    spec = project / "project.yml"
+    files = f"[system.qsys, {source}, {other}]" if declare_related else "[system.qsys]"
+    spec.write_text(f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: {files}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    selected_argument = selected_relative if relative_output else str(selected)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", selected_argument, "quartus"]
+
+    result = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    stage = output / "quartus/quartus_generator/qsys/system/link/build"
+    assert (stage / "core.ip").read_text() == "related IP"
+    assert (stage / "core/input.hex").read_text() == "related memory"
+    assert (stage / "core/alias.hex").read_text() == "related memory"
+    assert not (stage / "core/alias.hex").is_symlink()
+    assert (stage / "core/hard.hex").read_text() == "related memory"
+    assert not os.path.samefile(stage / "core/hard.hex", output / "core/input.hex")
+    assert (stage / "quartus/user.txt").read_text() == "keep this input"
+    assert not (stage / "quartus/quartus_generator").exists()
+    assert source.read_text() == "related IP"
+    assert (output / "core/input.hex").read_text() == "related memory"
+    assert (output / "core/alias.hex").is_symlink()
+    assert other.read_text() == "keep this input"
+    assert (project / "link").is_symlink()
+    generator_alias = output / "generator-alias"
+    generator_alias.symlink_to(output / "quartus/quartus_generator", target_is_directory=True)
+    again = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert again.returncode == 0, again.stderr
+    assert not (stage / "quartus/quartus_generator").exists()
+    assert not (stage / "generator-alias").exists()
+    assert generator_alias.is_symlink()
+    assert source.read_text() == "related IP"
+
+
+def test_qsys_source_inside_generator_directory_does_not_copy_its_outputs(tmp_path):
+    output = tmp_path / "build"
+    generator_dir = output / "quartus/quartus_generator"
+    generator_dir.mkdir(parents=True)
+    source = generator_dir / "system.qsys"
+    source.write_text("source Qsys")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [{source}]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(output), "quartus"]
+
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    second = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert second.returncode == 0, second.stderr
+    stage = generator_dir / "qsys/system"
+    assert (stage / "system.qsys").read_text() == "source Qsys"
+    assert not (stage / "qsys/system/system.qsys").exists()
+    assert source.read_text() == "source Qsys"
+
+
+def test_qsys_related_ancestor_link_reaches_icarus_without_recursive_staging(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    output = external / "build"
+    output.mkdir(parents=True)
+    (project / "link").symlink_to(external, target_is_directory=True)
+    source = output / "core.ip"
+    source.write_text("related IP")
+    (output / "core").mkdir()
+    (output / "core/input.hex").write_text("related memory")
+    (project / "system.qsys").write_text('<parameter name="logicalView">link/build/core.ip</parameter>')
+    spec = project / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\ntop: top\nfiles: [system.qsys]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(project / "link/build"),
+        "icarus",
+        "--step",
+        "generate",
+    ]
+
+    result = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    stage = output / "icarus/quartus_generator/qsys/system/link/build"
+    assert (stage / "core.ip").read_text() == "related IP"
+    assert (stage / "core/input.hex").read_text() == "related memory"
+    assert not (stage / "icarus/quartus_generator").exists()
+    assert source.read_text() == "related IP"
+
+
+def test_qsys_rejects_related_input_escaping_selected_root_through_ancestor_link(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    output = external / "build"
+    output.mkdir(parents=True)
+    (project / "link").symlink_to(external, target_is_directory=True)
+    secret = tmp_path / "outside.ip"
+    secret.write_text("unrelated source")
+    (output / "core.ip").symlink_to(secret)
+    (project / "system.qsys").write_text('<parameter name="logicalView">link/build/core.ip</parameter>')
+    spec = project / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [system.qsys]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(project / "link/build"),
+        "quartus",
+    ]
+
+    result = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert secret.read_text() == "unrelated source"
+    assert (output / "core.ip").is_symlink()
+    assert not calls.exists()
+
+
+def test_qsys_rejects_related_input_inside_its_generator_output(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "external"
+    output = external / "build"
+    generator_dir = output / "quartus/quartus_generator"
+    generator_dir.mkdir(parents=True)
+    (project / "link").symlink_to(external, target_is_directory=True)
+    source = generator_dir / "core.ip"
+    source.write_text("protected source")
+    (project / "system.qsys").write_text(
+        '<parameter name="logicalView">link/build/quartus/quartus_generator/core.ip</parameter>'
+    )
+    spec = project / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [system.qsys]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(project / "link/build"),
+        "quartus",
+    ]
+
+    result = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert source.read_text() == "protected source"
+    assert not (generator_dir / "qsys/system/system.qsys").exists()
+    assert not calls.exists()

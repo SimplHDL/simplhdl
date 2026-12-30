@@ -414,17 +414,53 @@ def stage_ip(source: Path, directory: Path, *, forbidden=()) -> tuple[Path, bool
     return destination.absolute(), changed
 
 
-def stage_qsys(source: Path, directory: Path, *, build_dir: Path, excluded_roots=(), forbidden=()) -> tuple[Path, bool]:
+def stage_qsys(source: Path, directory: Path, *, selected_roots=(), related=(), forbidden=()) -> tuple[Path, bool]:
     target_dir = directory / source.stem
     if target_dir.is_symlink() or (target_dir.exists() and not (target_dir / f".{source.name}.owner.json").exists()):
         raise GeneratorError(f"Unknown ownership of {target_dir}")
     owner = target_dir / f".{source.name}.owner.json"
     _check_workspace(target_dir, owner, source, forbidden)
     source_dir = source.parent.resolve()
-    # Exclude this Flow's generated area, not unrelated source files under the selected root.
-    candidates = (build_dir, directory)
+    # The whole Generator directory is owned output, including qsys-work and other staged IP.
+    generator_dir = directory.parent.resolve()
+    candidates = (generator_dir, directory.resolve(), generator_dir / "ips", generator_dir / "qsys-work", target_dir)
     excluded = tuple(path.resolve() for path in candidates if not source_dir.is_relative_to(path.resolve()))
-    contents = _source_files(source_dir, excluded=excluded, selected_aliases=_selected_root_aliases(excluded_roots))
+    aliases = _selected_root_aliases(selected_roots)
+    contents = _source_files(source_dir, excluded=excluded, selected_aliases=aliases)
+    for selected_root in selected_roots:
+        selected = Path(selected_root).absolute()
+        actual = selected.resolve(strict=True)
+        anchors = set()
+        for item in related:
+            if str(item) in contents:
+                continue
+            declared = source_dir / item
+            target = declared.resolve(strict=True)
+            if not target.is_relative_to(actual):
+                continue
+            if target.is_relative_to(generator_dir):
+                raise GeneratorError(f"Unsafe Qsys related input: {item}")
+            for candidate in declared.parents:
+                if candidate == source_dir:
+                    break
+                if candidate.resolve() != actual:
+                    continue
+                prefix = candidate.relative_to(source_dir)
+                probe = source_dir
+                for part in prefix.parts:
+                    probe = probe / part
+                    if probe.is_symlink() and aliases.get(probe.parent.resolve() / probe.name) == actual:
+                        anchors.add((candidate, prefix))
+                        break
+                break
+        for anchor, prefix in sorted(anchors):
+            # Materialize a selected root reached through an ancestor link at
+            # the path used by the Qsys declaration, without copying our outputs.
+            for name, data in _source_files(anchor, excluded=(generator_dir,)).items():
+                destination = str(prefix / name)
+                if destination in contents and contents[destination] != data:
+                    raise GeneratorError(f"Conflicting Qsys related input: {destination}")
+                contents[destination] = data
     changed = _stage(source, target_dir, contents, workspace=target_dir, forbidden=forbidden)
     return (target_dir / source.name).absolute(), changed
 

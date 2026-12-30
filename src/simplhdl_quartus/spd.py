@@ -333,8 +333,8 @@ class QuartusGenerator(V1Generator):
                 path, changed = stage_qsys(
                     source,
                     generator_dir / "qsys",
-                    build_dir=flow.build_dir,
-                    excluded_roots=() if selected_root is None else (Path(selected_root),),
+                    selected_roots=() if selected_root is None else (Path(selected_root),),
+                    related=related,
                     forbidden=source_paths,
                 )
                 for relative in related:
