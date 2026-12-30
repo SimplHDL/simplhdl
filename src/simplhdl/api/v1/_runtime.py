@@ -46,6 +46,10 @@ def plugin_config(context: RunContext, role: str, name: str) -> dict[str, object
                     raise ValueError(f"Invalid plugins role table: {plugin_role}")
                 if any(not isinstance(section, dict) for section in group.values()):
                     raise ValueError(f"Plugin sections in plugins.{plugin_role} must be tables")
+            file_types = config.get("file_types", {})
+            if not isinstance(file_types, dict) or not isinstance(file_types.get("extensions", {}), dict):
+                raise ValueError("[file_types.extensions] must be a table")
+            context.file_types._configure_extensions(file_types.get("extensions", {}))
             context._plugin_config = plugins
         except (OSError, TypeError, ValueError) as exc:
             context.diagnostics.emit(
