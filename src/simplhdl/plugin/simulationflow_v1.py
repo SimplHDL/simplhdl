@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import os
+import random
+import shutil
+
+from ..api.v1 import Flow, FlowInfo
+from .flow import FlowError
+
+
+class SimulationFlowV1(Flow):
+    """Shared simulation preparation against the API v1 Project Model.
+
+    The legacy SimulationFlow remains available to flows not yet migrated.
+    """
+
+    tools: frozenset[str] = frozenset()
+
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"simulation"}, tools=self.tools, build_dir=build_dir)
+
+    def prepare(self, context, project, info):
+        self.context = context
+        self.project = project
+        self.builddir = info.build_dir
+        self.args = context.cli.args
+        self.seed = random.SystemRandom().randrange(1, 2**31) if self.args.random_seed else self.args.seed
+        self.files = project.files(usage="simulation")
+        self.toplevels = list(project.top_levels)
+        if not self.toplevels:
+            raise FlowError("Simulation top level is not defined")
+        for file in self.files:
+            if not file.path.exists():
+                raise FileNotFoundError(f"{file.path}: doesn't exist")
+
+        self.python_files = [file for file in self.files if self.is_type(file, "cocotbpythonfile")]
+        self.cocotb_top = None
+        if self.python_files:
+            modules = {file.path.stem for file in self.python_files} & set(self.toplevels)
+            if len(modules) != 1:
+                raise FlowError("Specify exactly one Cocotb module in the simulation top levels")
+            self.cocotb_top = next(iter(modules))
+            self.toplevels.remove(self.cocotb_top)
+        if not self.toplevels:
+            raise FlowError("Simulation HDL top level is not defined")
+
+    def is_type(self, file, kind):
+        return file.file_type is not None and self.context.file_types.is_kind_of(file.file_type, kind)
+
+    def compile_plan(self, *types):
+        files = [file for file in self.files if any(self.is_type(file, kind) for kind in types)]
+        result = self.project.validate_compile_plan(files)
+        if not result.can_continue:
+            self.context.check_diagnostics()
+        return files
+
+    def include_dirs(self):
+        paths = []
+        for file in self.files:
+            if self.is_type(file, "hdlsearchpath"):
+                path = file.path
+            elif self.is_type(file, "verilogincludefile"):
+                path = file.path.parent
+            else:
+                continue
+            if path not in paths:
+                paths.append(path)
+        return paths
+
+    def copy_memory_files(self):
+        for file in self.files:
+            if self.is_type(file, "memoryfile"):
+                destination = self.builddir / file.path.name
+                if file.path.resolve() != destination.resolve():
+                    shutil.copy(file.path, destination)
+
+    def environment(self):
+        env = os.environ.copy()
+        env["RANDOM_SEED"] = env["COCOTB_RANDOM_SEED"] = str(self.seed)
+        return env
