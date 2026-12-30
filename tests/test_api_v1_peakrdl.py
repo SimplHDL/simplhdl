@@ -232,8 +232,9 @@ def test_peakrdl_with_legacy_parser_and_inspection_flow(tmp_path, monkeypatch):
         capture_output=True,
         check=True,
     )
-    assert "registers_pkg.sv (generated)" in result.stdout
-    assert "registers_legacy.sv (generated)" in result.stdout
+    assert "registers_pkg.sv" in result.stdout
+    assert "registers_legacy.sv" in result.stdout
+    assert result.stdout.count("(generated)") == 2
     assert source.read_text() == text
 
 
