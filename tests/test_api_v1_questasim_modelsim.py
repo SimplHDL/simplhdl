@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import os
+import sys
+from importlib.metadata import EntryPoint
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import Generator
+from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Library
+from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.fileset import Fileset
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_jinja2.jinja2 import Jinja2Generator
+from simplhdl_modelsim.modelsim.modelsimflow import ModelSimFlow
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_questasim.questasim.questasimflow import QuestaSimFlow
+
+
+def test_questasim_cli_uses_generated_inputs_and_shared_simulation_model(tmp_path, monkeypatch):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nfiles: [child.v]\n")
+    (tmp_path / "child.v").write_text("module child; endmodule\n")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "defs.vh").write_text("`define LOCAL 1\n")
+    (tmp_path / "image.hex").write_text("01\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: top\ndependencies: [child.yml]\nfiles: [defs.vh, top.sv.j2, image.hex]\n"
+        "defines: {FEATURE: 1}\nparameters: {WIDTH: 8}\ngenerics: {DEPTH: 4}\nplusargs: {TEST: smoke}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text(
+        '#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; else printf "%s\\n" "$@" > qrun.args; fi\n'
+    )
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+
+    class CheckFlow(Generator):
+        inspection_input_type = "vhdlfile"
+
+        def accepts_inspection_input(self, file, flow):
+            return False
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert flow.categories == {"simulation"}
+            assert flow.tools == {"questasim"}
+            child = next(file for file in project.files() if file.path.name == "child.v")
+            output = generator_dir / "extra.sv"
+            output.write_text("module extra; endmodule\n")
+            with project.edit():
+                project.add_generated_file(
+                    output, fileset=child.fileset, file_type="systemverilogfile", library="extra", after=[child]
+                )
+
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "check": CheckFlow,
+        "jinja2": Jinja2Generator,
+        "questasim": QuestaSimFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--seed", "42"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build/questasim"
+    command_file = (build / "project.qrun").read_text()
+    assert command_file.index(str(tmp_path / "child.v")) < command_file.index(str(build / "jinja2/top.sv"))
+    assert f"+incdir+{tmp_path}" in command_file
+    for setting in ('+define+FEATURE="1"', '-gWIDTH="8"', '-gDEPTH="4"', '+TEST="smoke"', "-sv_seed 42"):
+        assert setting in command_file
+    assert '-makelib extra:"extra"' in command_file
+    assert str(build / "check/extra.sv") in command_file
+    assert (build / "qrun.args").is_file()
+    assert (build / "image.hex").read_text() == "01\n"
+
+
+def test_questasim_info_prints_the_prepared_project(tmp_path, monkeypatch, capsys):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: smoke\ntop: top\nfiles: [top.sv]\ndefines: {FEATURE: 1}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "questasim": QuestaSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--info"]
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out
+    assert "smoke" in output
+    assert "top" in output
+    assert "FEATURE" in output
+
+
+def test_modelsim_cli_compiles_ordered_generated_inputs_and_settings(tmp_path, monkeypatch):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: first\nfiles: [child.vhd]\n")
+    (tmp_path / "child.vhd").write_text("entity child is end;\n")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "defs.vh").write_text("`define LOCAL 1\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: top\nlibrary: second\ndependencies: [child.yml]\nfiles: [defs.vh, top.sv.j2]\n"
+        "defines: {FEATURE: 1}\nparameters: {WIDTH: 8}\ngenerics: {DEPTH: 4}\nplusargs: {TEST: smoke}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = '#!/bin/sh\nprintf "%s %s\\n" "$(basename "$0")" "$*" >> events\nwhile [ "$#" -gt 0 ]; do if [ "$1" = -f ]; then shift; cat "$1" >> events; fi; shift; done\n'
+    for name in ("vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "vdir"):
+        tool = bindir / name
+        tool.write_text(script)
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--seed", "42"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build/modelsim"
+    events = (build / "events").read_text()
+    assert events.index(str(tmp_path / "child.vhd")) < events.index(str(build / "jinja2/top.sv"))
+    for setting in (
+        "-work first",
+        "-work second",
+        f"+incdir+{tmp_path}",
+        "FEATURE",
+        "WIDTH",
+        "DEPTH",
+        "+TEST=",
+        "-sv_seed 42",
+    ):
+        assert setting in events
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_named_target_uses_parsed_simulation_options(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\ntargets:\n  smoke: {flow} --step generate --seed 23\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run", "-t", "smoke"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    artifact = (build / ("project.qrun" if flow == "questasim" else "Makefile")).read_text()
+    assert "-sv_seed 23" in artifact
+    assert str(tmp_path / "top.sv") in artifact
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_external_library_mappings_survive_legacy_parser_with_v1_flow(tmp_path, monkeypatch, flow, flow_class):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    external = tmp_path / "precompiled"
+    external.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "vdir"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.defaultDesign.add_library(Library("vendor", external, external=True))
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "generate"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    artifact = (build / ("project.qrun" if flow == "questasim" else "Makefile")).read_text()
+    assert str(external) in artifact
+    assert "vendor" in artifact
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_missing_external_library_is_reported_before_simulator_runs(tmp_path, monkeypatch, capsys, flow, flow_class):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    missing = tmp_path / "missing-library"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\ntouch simulator-invoked\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.defaultDesign.add_library(Library("vendor", missing, external=True))
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() == 1
+    error = capsys.readouterr().err
+    assert "vendor" in error
+    assert str(missing) in error
+    assert not (tmp_path / "build" / flow / "simulator-invoked").exists()
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+@pytest.mark.parametrize("language", ["verilog", "vhdl"])
+def test_cocotb_environment_reaches_fake_simulator(tmp_path, monkeypatch, flow, flow_class, language):
+    hdl = "top.sv" if language == "verilog" else "top.vhd"
+    (tmp_path / hdl).write_text("module top; endmodule\n" if language == "verilog" else "entity top is end;\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top test_top\nfiles: [{hdl}, test_top.py]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    lib = tmp_path / "libcocotb.so"
+    lib.touch()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "vdir", "cocotb-config"):
+        tool = bindir / name
+        if name == "cocotb-config":
+            script = f'case "$1" in --lib-name-path|--libpython) echo "{lib}";; --python-bin) echo "{sys.executable}";; --pygpi-entry-point) echo entry;; esac'
+        elif name == "qrun":
+            script = 'if [ "$1" = "-version" ]; then echo "qrun 2024.1"; else printf "%s\\n" "$COCOTB_TEST_MODULES" "$COCOTB_TOPLEVEL" "$COCOTB_RANDOM_SEED" > cocotb.env; fi'
+        elif name == "vsim":
+            script = 'printf "%s\\n" "$COCOTB_TEST_MODULES" "$COCOTB_TOPLEVEL" "$COCOTB_RANDOM_SEED" > cocotb.env; printf "%s\\n" "$@" > simulator.args'
+        else:
+            script = ":"
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--seed", "42"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    assert (build / "cocotb.env").read_text().splitlines() == ["test_top", "top", "42"]
+    simulator_options = (build / ("project.qrun" if flow == "questasim" else "simulator.args")).read_text()
+    assert ("-pli" if language == "verilog" else "-foreign") in simulator_options
+    assert str(lib) in simulator_options
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_memory_staging_does_not_overwrite_declared_inputs(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "input").mkdir()
+    (tmp_path / "input/image.hex").write_text("source\n")
+    build = tmp_path / "build" / flow
+    build.mkdir(parents=True)
+    protected = build / "image.hex"
+    protected.write_text("protected\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, input/image.hex, build/{flow}/image.hex]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "generate"]
+    )
+
+    assert main() == 1
+    assert protected.read_text() == "protected\n"
+
+
+def test_modelsim_recompiles_after_project_settings_change(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\ndefines: {FEATURE: 1}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$(basename "$0")" = vlog ]; then printf "%s\\n" "$*" >> compiles; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--step", "compile"],
+    )
+
+    for value in (1, 2):
+        spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\ndefines: {{FEATURE: {value}}}\n")
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        assert main() is None
+    lines = (tmp_path / "build/modelsim/compiles").read_text().splitlines()
+    assert len(lines) == 2
+    assert "FEATURE=1" in lines[0]
+    assert "FEATURE=2" in lines[1]
+
+
+def test_modelsim_compiles_inputs_with_spaces_in_paths(tmp_path, monkeypatch):
+    project_dir = tmp_path / "design with spaces"
+    project_dir.mkdir()
+    (project_dir / "top file.sv").write_text("module top; endmodule\n")
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top file.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$(basename "$0")" = vlog ]; then printf "%s\\n" "$@" > compile.args; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--step", "compile"],
+    )
+
+    assert main() is None
+    assert str(project_dir / "top file.sv") in (tmp_path / "build/modelsim/compile.args").read_text().splitlines()
+
+
+def test_questasim_quotes_include_paths_with_spaces(tmp_path, monkeypatch):
+    project_dir = tmp_path / "design with spaces"
+    project_dir.mkdir()
+    (project_dir / "top.sv").write_text("module top; endmodule\n")
+    (project_dir / "defs.vh").write_text("`define A 1\n")
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [defs.vh, top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    qrun = bindir / "qrun"
+    qrun.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+    qrun.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "questasim": QuestaSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "questasim", "--step", "generate"],
+    )
+
+    assert main() is None
+    command_file = (tmp_path / "build/questasim/project.qrun").read_text()
+    assert f'+incdir+"{project_dir}"' in command_file
+
+
+def test_modelsim_plain_simulation_ignores_stale_legacy_cocotb_makefile(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    build = tmp_path / "build/modelsim"
+    build.mkdir(parents=True)
+    (build / "cocotb.mk").write_text("export COCOTB_TEST_MODULES := stale_test\nCOCOTB_FLAGS := -stale\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vopt", "vsim"):
+        tool = bindir / name
+        tool.write_text(
+            '#!/bin/sh\nif [ "$(basename "$0")" = vsim ]; then '
+            'printf "%s\\n" "${COCOTB_TEST_MODULES-unset}" "$*" > simulator.env; fi\n'
+        )
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.delenv("COCOTB_TEST_MODULES", raising=False)
+    monkeypatch.delenv("COCOTB_FLAGS", raising=False)
+    classes = {"simplhdl_parser": SimplHdlParser, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim"])
+
+    assert main() is None
+    environment = (build / "simulator.env").read_text().splitlines()
+    assert environment[0] == "unset"
+    assert "-stale" not in environment[1]
+
+
+def test_modelsim_updates_external_library_mapping_on_rebuild(tmp_path, monkeypatch):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    paths = [tmp_path / "vendor1", tmp_path / "vendor2"]
+    for path in paths:
+        path.mkdir()
+        (path / "top.sv").write_text("module top; endmodule\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$(basename "$0")" = vmap ]; then printf "%s\\n" "$*" >> maps; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    current = [paths[0]]
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.defaultDesign.add_library(Library("vendor", current[0], external=True))
+            fileset = Fileset(f"inputs-{current[0].name}")
+            fileset.add_file(SystemVerilogFile(current[0] / "top.sv"))
+            return fileset
+
+    classes = {"parser": Inputs, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--step", "compile"],
+    )
+    for path in paths:
+        current[0] = path
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        assert main() is None
+    maps = (tmp_path / "build/modelsim/maps").read_text()
+    assert f"vendor {paths[0]}" in maps
+    assert f"vendor {paths[1]}" in maps
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_elaborate_and_existing_options_reach_fake_tools(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim"):
+        tool = bindir / name
+        tool.write_text(
+            '#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; '
+            'else printf "%s %s\\n" "$(basename "$0")" "$*" >> events; fi\n'
+        )
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            flow,
+            "--step",
+            "elaborate",
+            "--seed",
+            "19",
+            "--wavedump",
+            "vcd",
+            "--timescale",
+            "10ns/10fs",
+            "--debug",
+            "--vlog-args=-custom-vlog",
+            "--vopt-args=-custom-vopt",
+            "--vsim-args=-custom-vsim",
+        ],
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    artifact = (build / ("project.qrun" if flow == "questasim" else "Makefile")).read_text()
+    for value in ("-sv_seed 19", "10ns/10fs", "-t fs", "+acc", "-custom-vlog", "-custom-vopt", "-custom-vsim"):
+        assert value in artifact
+    assert "vcd file vsim.vcd" in (build / ("vsim-run.do" if flow == "questasim" else "run.do")).read_text()
+    events = (build / "events").read_text()
+    if flow == "questasim":
+        assert "-optimize" in events
+    else:
+        assert "vopt " in events
+        assert "vsim " not in events
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_project_hooks_receive_simulation_seed(tmp_path, monkeypatch, flow, flow_class):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "before", "after"):
+        tool = bindir / name
+        tool.write_text(
+            '#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; '
+            'elif [ "$(basename "$0")" = before ] || [ "$(basename "$0")" = after ]; '
+            'then printf "%s %s\\n" "$(basename "$0")" "$RANDOM_SEED" >> hooks; fi\n'
+        )
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.delenv("RANDOM_SEED", raising=False)
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.add_hook("pre", "before")
+            project.add_hook("post", "after")
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(source))
+            return fileset
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--seed", "17"]
+    )
+
+    assert main() is None
+    assert (tmp_path / "build" / flow / "hooks").read_text().splitlines() == ["before 17", "after 17"]

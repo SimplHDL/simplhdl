@@ -1,0 +1,46 @@
+.DEFAULT_GOAL := simulate
+.PHONY: compile elaborate simulate gui clean
+
+VLIB := vlib
+VMAP := vmap
+VCOM := vcom
+VLOG := vlog
+VOPT := vopt
+VSIM := vsim
+VMAP_FLAGS := {{vmap_args|replace('#', '\\#')}}
+VCOM_FLAGS := {{vcom_args|replace('#', '\\#')}}
+VLOG_FLAGS := {{vlog_args|replace('#', '\\#')}}
+VOPT_FLAGS := {{vopt_args|replace('#', '\\#')}}
+VSIM_FLAGS := {{vsim_args|replace('#', '\\#')}} $(COCOTB_FLAGS)
+
+{% for library in libraries %}
+.simplhdl-lib-{{loop.index0}}: Makefile
+{% if not library.external %}
+	@test -d {{shell(library.name)}} || $(VLIB) {{shell(library.name)}}
+{% endif %}
+	$(VMAP) $(VMAP_FLAGS) {{shell(library.name)}} {{shell(library.path)}}
+	@touch $@
+
+{% endfor %}
+{% for file in files %}
+.simplhdl-compile-{{loop.index0}}: Makefile {{make_path(file.path)}} {% if not loop.first %}.simplhdl-compile-{{loop.index0 - 1}}{% endif %} {% for library in libraries %}.simplhdl-lib-{{loop.index0}} {% endfor %}{% if not is_vhdl(file) %}{% for include in include_files %}{{make_path(include)}} {% endfor %}{% endif %}
+{% if is_vhdl(file) %}
+	$(VCOM) $(VCOM_FLAGS) -2008 -work {{shell(file.library or 'work')}} {{shell(file.path)}}
+{% else %}
+	$(VLOG) $(VLOG_FLAGS) {% if is_systemverilog(file) %}-sv {% endif %}-work {{shell(file.library or 'work')}} {% for directory in incdirs %}{{shell('+incdir+' ~ directory)}} {% endfor %}{{shell(file.path)}}
+{% endif %}
+	@touch $@
+
+{% endfor %}
+compile: {% if files %}.simplhdl-compile-{{files|length - 1}}{% endif %}
+
+simvopt: compile
+	$(VOPT) $(VOPT_FLAGS) {{toplevels}} -o $@
+
+elaborate: simvopt
+simulate: simvopt
+	$(VSIM) $(VSIM_FLAGS) $< -c $(if $(DO_CMD),$(DO_CMD),-do run.do)
+gui: simvopt
+	$(VSIM) $(VSIM_FLAGS) $< $(DO_CMD)
+clean:
+	rm -rf -- {% for library in libraries if not library.external %}{{shell(library.name)}} {% endfor %}.simplhdl-lib-* .simplhdl-compile-* transcript *.wlf *.vcd simvopt
