@@ -504,6 +504,95 @@ def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypat
     assert results == [None]
 
 
+@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
+def test_generator_workers_using_parser_captured_project_share_one_edit_allowance(tmp_path, monkeypatch):
+    captured = {}
+    outcomes = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            captured["project"] = project
+            with project.edit():
+                captured["reference"] = project.add_fileset("input").add_file(tmp_path / "input.sv")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            def first():
+                with captured["project"].edit():
+                    project.update_file(captured["reference"], library="work")
+                    assert project.files()[0].library == "work"
+
+            def second():
+                try:
+                    with captured["project"].edit():
+                        captured["project"].defines["late"] = True
+                except ProjectError:
+                    outcomes.append("rejected")
+                else:
+                    outcomes.append("accepted")
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(first).result(timeout=5)
+                pool.submit(second).result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outcomes.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    assert outcomes == ["rejected"]
+
+
+def test_parser_worker_edit_is_not_charged_to_running_generator(tmp_path, monkeypatch):
+    allow_parser_worker = Event()
+    captured = {}
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                captured["reference"] = project.add_fileset("input").add_file(tmp_path / "input.sv")
+
+            def worker():
+                assert allow_parser_worker.wait(5)
+                with project.edit():
+                    project.defines["parser-worker"] = True
+
+            captured["worker"] = captured["pool"].submit(worker)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit():
+                project.update_file(captured["reference"], library="work")
+            allow_parser_worker.set()
+            captured["worker"].result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert project.files()[0].library == "work"
+            assert project.defines["parser-worker"] is True
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        captured["pool"] = pool
+        try:
+            assert main() is None
+        finally:
+            allow_parser_worker.set()
+
+
 def test_compile_plan_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):
     validating, reported = Event(), Event()
     results = []
