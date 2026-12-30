@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import networkx as nx
 
 from .api.v1 import Flow as V1Flow
-from .api.v1 import FlowInfo, RunContext
+from .api.v1 import CliArguments, FlowInfo, RunContext
 from .api.v1 import Generator as V1Generator
 from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
@@ -68,6 +68,7 @@ class Simplhdl:
             if self.args.flow == "info":
                 target = getattr(self.args, "infoflow", None)
                 target_flow = flow
+                original_cli = self.context.cli
                 if target:
                     from .cli.arguments import parse_arguments
 
@@ -80,19 +81,35 @@ class Simplhdl:
                     target_args.projectspec = self.args.projectspec
                     target_args.outputdir = self.args.outputdir
                     target_args.verbose = self.args.verbose
-                    target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
-                    if target_flow.supported_file_types is None:
-                        logger.warning(
-                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                    self.context.cli = CliArguments(target_args)
+                try:
+                    if target:
+                        target_class = FlowFactory.get_flows()[target]
+                        if issubclass(target_class, V1Flow):
+                            target_flow = self._encryption_inspection_target(
+                                target_class, target_args, project, builddir
+                            )
+                        else:
+                            target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
+                        if target_flow.supported_file_types is None:
+                            logger.warning(
+                                "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                            )
+                    flow.view_flow = target_flow if target else None
+                    flow.generators = list(
+                        GeneratorFactory.get_generators(
+                            target_flow.args, project, target_flow.builddir, context=self.context
                         )
-                flow.view_flow = target_flow if target else None
-                flow.generators = list(
-                    GeneratorFactory.get_generators(
-                        target_flow.args, project, target_flow.builddir, context=self.context
                     )
-                )
-                if getattr(self.args, "generate", False):
-                    self.run_generators(target_flow, flow.generators)
+                    if getattr(self.args, "generate", False):
+                        self.run_generators(target_flow, flow.generators)
+                finally:
+                    self.context.cli = original_cli
+                if target and issubclass(FlowFactory.get_flows()[target], V1Flow):
+                    if self.args.files or self.args.filesets or not (self.args.hooks or self.args.libraries):
+                        self._check_legacy_inspection_paths(project)
+                    if not self.args.files and (self.args.filesets or not (self.args.hooks or self.args.libraries)):
+                        self._check_legacy_inspection_hierarchy(project)
             else:
                 self.run_generators(flow)
             flow.run()
@@ -180,3 +197,65 @@ class Simplhdl:
             flow.run(self.context, config, self.project_view, info)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
+        if self.args.flow == "encrypt" and getattr(self.args, "info", False):
+            # Temporary core-owned bridge until built-in inspection is migrated (tickets 25/28).
+            from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
+
+            if flow_class is EncryptFlow:
+                self._inspect_encryption_project(project, builddir)
+
+    def _inspect_encryption_project(self, project, builddir):
+        """Use legacy inspection against the same prepared model, never exposing it to v1 plugins."""
+        from .cli.info import Info
+
+        self._check_legacy_inspection_paths(project)
+        self._check_legacy_inspection_hierarchy(project)
+        args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
+        Info("encrypt", args, project, builddir).run()
+
+    def _check_legacy_inspection_paths(self, project):
+        """Reject references whose declared paths would be rewritten by legacy inspection."""
+        references = self.project_view.files()
+        files = project.defaultDesign.files()
+        if len(references) != len(files) or any(ref.path != file.path for ref, file in zip(references, files)):
+            raise FlowError("Cannot faithfully inspect file paths with the legacy inspector")
+
+    @staticmethod
+    def _check_legacy_inspection_hierarchy(project):
+        """Reject hierarchies which the temporary tree renderer would misrepresent."""
+        graph = project.defaultDesign._filesets
+        if any(graph.in_degree(node) > 1 for node in graph):
+            raise FlowError("Cannot faithfully inspect a shared Fileset hierarchy with the legacy inspector")
+        names = [fileset.name for fileset in graph]
+        if len(set(names)) != len(names):
+            raise FlowError("Cannot faithfully inspect distinct Filesets with the same name using the legacy inspector")
+
+    def _encryption_inspection_target(self, flow_class, args, project, builddir):
+        """Temporarily adapt the bundled v1 encryption Flow for legacy inspection only."""
+        from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
+
+        if flow_class is not EncryptFlow:
+            raise FlowError("Legacy inspection cannot faithfully describe this v1 Flow")
+        target_dir = builddir / args.flow
+        config = plugin_config(self.context, "flow", args.flow)
+        with plugin_errors(self.context):
+            description = flow_class().describe(self.context, config, self.project_view, target_dir)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+        if (
+            not isinstance(description, FlowInfo)
+            or description.build_dir != target_dir
+            or description.categories != {"implementation"}
+            or description.tools != {"quartus"}
+        ):
+            raise FlowError("Cannot faithfully represent this encryption Flow for legacy inspection")
+        return SimpleNamespace(
+            name=args.flow,
+            args=args,
+            project=project,
+            builddir=target_dir,
+            category=FlowCategory.IMPLEMENTATION,
+            tools={FlowTools.QUARTUS},
+            usedin=None,
+            supported_file_types=None,
+        )

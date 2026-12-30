@@ -39,7 +39,7 @@ class EncryptFlow(Flow):
             logger.error("encrypt_1735: not found in PATH")
             raise FileNotFoundError("Quartus is not setup correctly")
         if args.info:
-            print_project(project)
+            # The core temporarily performs the legacy inspection after this hook.
             return
         outputdir = args.outdir or info.build_dir
         outputdir.mkdir(parents=True, exist_ok=True)
@@ -66,28 +66,6 @@ class EncryptFlow(Flow):
                 shutil.copyfile(file.path.resolve(), dest.resolve())
             else:
                 encrypt(file.path, dest, language, args.vendors or VENDORS)
-
-
-def print_project(project):
-    """Display model information available through the v1 project interface."""
-    logger.warning("Project info is incomplete: the v1 model does not yet expose hooks, external libraries, or graphs")
-    for heading, value in (("PROJECTNAME", project.name), ("PART", project.part)):
-        print(f"{heading}\n  - {value}\n")
-    print("TOPLEVELS")
-    for top in project.top_levels:
-        print(f"  - {top}")
-    for heading, values in (
-        ("PLUSARGS", project.plusargs),
-        ("DEFINES", project.defines),
-        ("PARAMETERS", project.parameters),
-        ("GENERICS", project.generics),
-    ):
-        print(f"\n{heading}")
-        for name, value in values.items():
-            print(f"  - {name}: {value}")
-    print("\nFILESETS:")
-    for file in project.files():
-        print(f"  - {file.fileset.name}: {file.path}")
 
 
 def encrypt(src: Path, dst: Path, language: str, vendors: List[str]) -> Path:

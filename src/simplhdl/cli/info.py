@@ -119,7 +119,7 @@ class Info(FlowBase):
         self.plt.close()
 
     def graph_filesets(self) -> None:
-        G = self.project.defaultDesign._filesets
+        G = self.project.defaultDesign._filesets.copy()
 
         labels = {}
         for layer, nodes in enumerate(nx.topological_generations(G)):
