@@ -64,7 +64,10 @@ class EncryptFlow(ImplementationFlow):
         if self.args.info:
             args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
             info = Info(self.name, args, self.project, self.builddir)
-            info.run()
+            try:
+                info.run()
+            finally:
+                info._close_log()
             return
 
         outputdir = self.args.outdir or self.builddir
