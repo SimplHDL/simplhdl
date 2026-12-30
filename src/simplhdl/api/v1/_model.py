@@ -320,78 +320,69 @@ class ProjectView(Project):
             )
 
     def _compilation_graph(self, usage=None, *, usages=None):
-        """Derive a compile plan without changing or losing declaration nodes."""
+        """Project declaration constraints onto independently selected active references.
+
+        One graph covers every usage, so every ordered union is a filtered
+        view of the same acyclic plan rather than a new coalescing decision.
+        """
         source = self._core.defaultDesign._files
         graph = nx.DiGraph()
         groups = {}
-        representatives = {}
+        representatives = {file: set() for file in source}
+        node_usages = {}
         buckets = {}
-        if usages is not None:
-            # Overlap within the requested union is transitive. Keep each
-            # declaration and every edge, including those outside the filter.
-            for file in source:
-                buckets.setdefault(self._compilation_identity(file), []).append(file)
-            for files in buckets.values():
-                if len(files) == 1:
-                    file = files[0]
-                    groups[file] = [file]
-                    representatives[file] = file
-                    continue
-                overlaps = nx.Graph()
-                overlaps.add_nodes_from(files)
-                for index, first in enumerate(files):
-                    for second in files[index + 1 :]:
-                        if usages.intersection(first.usedin, second.usedin) and self._equivalent(first, second):
-                            overlaps.add_edge(first, second)
-                for component in nx.connected_components(overlaps):
-                    members = [file for file in files if file in component]
-                    representative = max(members, key=lambda file: len(usages.intersection(file.usedin)))
-                    groups[representative] = members
-                    representatives.update((file, representative) for file in members)
-        else:
-            for file in source:
-                identity = self._compilation_identity(file)
-                candidates = buckets.setdefault(identity, [])
-                eligible = usage is None or usage in file.usedin
-                representative = next(
-                    (
-                        candidate
-                        for candidate in candidates
-                        if eligible
-                        and (
-                            usage in candidate.usedin
-                            if usage is not None
-                            else set(candidate.usedin) == set(file.usedin)
-                        )
-                        and self._equivalent(candidate, file)
-                    ),
-                    file,
-                )
-                if representative is file:
-                    candidates.append(file)
-                groups.setdefault(representative, []).append(file)
-                representatives[file] = representative
         for file in source:
-            graph.add_node(representatives[file])
+            identity = self._compilation_identity(file)
+            for item in sorted(set(file.usedin)):
+                buckets.setdefault((identity, item), []).append(file)
+            if not file.usedin:
+                representatives[file].add(file)
+
+        for (_, item), files in buckets.items():
+            equivalent_groups = []
+            for file in files:
+                members = next((members for members in equivalent_groups if self._equivalent(members[0], file)), None)
+                if members is None:
+                    members = []
+                    equivalent_groups.append(members)
+                members.append(file)
+            for members in equivalent_groups:
+                # Prefer a declaration applicable to more usages; ties keep
+                # declaration order. The choice remains provisional.
+                representative = max(members, key=lambda file: len(set(file.usedin)))
+                node_usages.setdefault(representative, set()).add(item)
+                for file in members:
+                    representatives[file].add(representative)
+                    group = groups.setdefault(representative, [])
+                    if file not in group:
+                        group.append(file)
+
+        for file in source:
+            if file in node_usages:
+                graph.add_node(file, usages=node_usages[file])
+            elif not file.usedin:
+                graph.add_node(file)
+                groups[file] = [file]
+        positions = {file: index for index, file in enumerate(source)}
         for first, second in source.edges:
-            a, b = representatives[first], representatives[second]
-            if a is not b:
-                graph.add_edge(a, b)
-                graph[a][b].setdefault("declarations", []).append((first, second))
+            first_refs, second_refs = representatives[first], representatives[second]
+            for a in sorted(first_refs, key=positions.get):
+                for b in sorted(second_refs, key=positions.get):
+                    # Ordering a coalesced reference against itself is redundant.
+                    if a is b:
+                        continue
+                    graph.add_edge(a, b)
+                    graph[a][b].setdefault("declarations", []).append((first, second))
+        selected = {usage} if usage is not None else usages
+        if selected is not None:
+            for node in graph:
+                graph.nodes[node]["selected"] = bool(set(selected).intersection(graph.nodes[node].get("usages", ())))
         return graph, groups
 
     def _validate_compilation_orders(self):
-        files = self._core.defaultDesign._files
-        usages = {usage for file in files for usage in file.usedin}
-        selections = [(usage, None) for usage in (None, *sorted(usages))]
-        if len(usages) > 1:
-            selections.append((None, usages))
-        for usage, selected in selections:
-            graph, groups = self._compilation_graph(usage, usages=selected)
-            if nx.is_directed_acyclic_graph(graph):
-                continue
-            self._report_compilation_cycle(graph, groups, f"usage {usage!r}" if usage else "the ordered union")
-            return
+        graph, groups = self._compilation_graph()
+        if not nx.is_directed_acyclic_graph(graph):
+            self._report_compilation_cycle(graph, groups, "the ordered union")
 
     def _report_compilation_cycle(self, graph, groups, selection):
         edges = nx.find_cycle(graph)
@@ -411,30 +402,25 @@ class ProjectView(Project):
         )
 
     def _warn_compilation_overrides(self):
-        usages = {usage for file in self._core.defaultDesign._files for usage in file.usedin}
-        selections = [(usage, None) for usage in (None, *sorted(usages))]
-        if len(usages) > 1:
-            selections.append((None, usages))
-        for usage, selected in selections:
-            graph, groups = self._compilation_graph(usage, usages=selected)
-            for dependent, predecessor in graph.edges:
-                key = (dependent, predecessor, dependent.order, predecessor.order)
-                if dependent.order >= predecessor.order or key in self._warned_order_overrides:
-                    continue
-                self._warned_order_overrides.add(key)
-                locations = [
-                    DiagnosticLocation(
-                        model_object=_Reference(self, file), source_location=getattr(file, "_source_location", None)
-                    )
-                    for node in (dependent, predecessor)
-                    for file in groups[node]
-                ]
-                locations.extend(self._fileset_dependency_locations(graph[dependent][predecessor]["declarations"]))
-                self._context.diagnostics.emit(
-                    "simplhdl.order_override",
-                    message=f"File order override places '{dependent}' before dependency '{predecessor}'",
-                    locations=locations,
+        graph, groups = self._compilation_graph()
+        for dependent, predecessor in graph.edges:
+            key = (dependent, predecessor, dependent.order, predecessor.order)
+            if dependent.order >= predecessor.order or key in self._warned_order_overrides:
+                continue
+            self._warned_order_overrides.add(key)
+            locations = [
+                DiagnosticLocation(
+                    model_object=_Reference(self, file), source_location=getattr(file, "_source_location", None)
                 )
+                for node in (dependent, predecessor)
+                for file in groups[node]
+            ]
+            locations.extend(self._fileset_dependency_locations(graph[dependent][predecessor]["declarations"]))
+            self._context.diagnostics.emit(
+                "simplhdl.order_override",
+                message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                locations=locations,
+            )
 
     @contextmanager
     def edit(self):
@@ -579,27 +565,18 @@ class ProjectView(Project):
         if view != "active" or order != "compile":
             raise NotImplementedError("This v1 file query is not implemented")
         usages = {usage} if isinstance(usage, str) else set(usage) if usage is not None else None
-        if usages is not None and usages:
-            graph, groups = (
-                self._compilation_graph(next(iter(usages)))
-                if len(usages) == 1
-                else self._compilation_graph(usages=usages)
-            )
-            # A subset of three or more configured usages can have a cycle
-            # even when the full union and every single usage are acyclic.
-            if not nx.is_directed_acyclic_graph(graph):
-                self._report_compilation_cycle(graph, groups, f"usages {sorted(usages)!r}")
-                self._context.check_diagnostics()
-            files = list(nx.topological_sort(graph))
-            files.sort(reverse=True, key=lambda file: file.order)
-            files.reverse()
-        else:
-            files = self._core.defaultDesign.files()
+        graph, groups = self._compilation_graph(usages=usages)
+        if not nx.is_directed_acyclic_graph(graph):
+            self._report_compilation_cycle(graph, groups, "the ordered union")
+            self._context.check_diagnostics()
+        files = list(nx.topological_sort(graph))
+        files.sort(reverse=True, key=lambda file: file.order)
+        files.reverse()
         return [
             _Reference(self, file)
             for file in files
             if generated is None or file.generated == generated
-            if usages is None or usages.intersection(_Reference(self, file).usage)
+            if usages is None or graph.nodes[file]["selected"]
             if library is None or _Reference(self, file).library == library
             if file_type is None
             or (

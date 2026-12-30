@@ -1332,9 +1332,11 @@ class Project:
 
         The current provisional implementation compares resolved path where possible, effective type, library,
         generated status, and properties marked as affecting compilation. Descriptive properties do not distinguish
-        uses. Usage-filtered queries combine equivalent declarations whose selected usages overlap; an unfiltered query
-        combines declarations with equal usage sets. The selected representative supplies the path and descriptive
-        properties, while declarations and their order constraints are retained in the model.
+        uses. For each usage, the current implementation selects a representative for equivalent declarations,
+        preferring one applicable to more usages and breaking ties by declaration order. Queries for multiple usages
+        return the ordered union of those individually selected live references. A shared compilation plan retains
+        declaration constraints and is validated independently of the selected usages. The selected representative
+        supplies the path and descriptive properties, while declaration contexts are retained in the model.
         These comparison and representative-selection rules are not a released compatibility contract.
 
         When a usage is selected, two declarations that differ only in applicability but have identical effective

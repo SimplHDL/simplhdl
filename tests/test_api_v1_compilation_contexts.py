@@ -3,10 +3,237 @@ from __future__ import annotations
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import DiagnosticFailure, FileProperty, FileType, Flow, FlowInfo, Generator, Parser, SourceLocation
+from simplhdl.api.v1 import FileProperty, FileType, Flow, FlowInfo, Generator, Parser, SourceLocation
 from simplhdl.plugin.flow import FlowBase
 
 from tests.test_api_v1_fileset_hierarchies import install_plugins
+
+
+def test_model_validation_rejects_subset_order_conflict_before_generator_or_flow(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit() as edit:
+                declarations = (
+                    ("simulation", "implementation"),
+                    (["implementation", "formal"], ["simulation", "formal"]),
+                )
+                for index, usages in enumerate(declarations):
+                    fileset = project.add_fileset(str(index))
+                    for offset, usage in enumerate(usages):
+                        fileset.add_file(
+                            tmp_path / "source",
+                            usage=usage,
+                            source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
+                        )
+                project.add_fileset("lint").add_file(tmp_path / "other", usage="lint")
+            results.append(edit.result)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("the invalid model must not reach a generator")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            raise AssertionError("the invalid model must not reach a flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    assert not results[0].can_continue
+    error = next(d for d in results[0].diagnostics if d.severity == "error")
+    assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_union_contains_the_individually_selected_live_references(tmp_path, monkeypatch, reverse):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(
+                FileType(
+                    "plugin.source",
+                    properties={"flags": FileProperty([], affects_compilation=True), "description": FileProperty("")},
+                )
+            )
+            declarations = (("both", ["simulation", "implementation"]), ("sim", ["simulation"]))
+            if reverse:
+                declarations = tuple(reversed(declarations))
+            with project.edit():
+                for name, usage in declarations:
+                    project.add_fileset(name, library="work").add_file(
+                        tmp_path / "source", file_type="plugin.source", usage=usage
+                    )
+                project.add_fileset("other", library="other").add_file(tmp_path / "source", file_type="plugin.source")
+                different = project.add_fileset("different", library="work").add_file(
+                    tmp_path / "source", file_type="plugin.source"
+                )
+                project.update_file(different, properties={"flags": ["different"]})
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            simulation = project.files(usage="simulation")
+            implementation = project.files(usage="implementation")
+            union = project.files(usage=["simulation", "implementation"])
+            selected = next(ref for ref in simulation if ref.library == "work" and ref.properties["flags"] == [])
+            before = [set(ref.fileset.name for ref in items) for items in (simulation, implementation, union)]
+            with project.edit():
+                project.update_file(selected, properties={"description": "changed live reference"})
+            observed.append((before, [ref.fileset.name for ref in union if ref.properties["description"]]))
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    selections, changed = observed[0]
+    simulation, implementation, union = selections
+    expected_changed = [next(name for name in simulation if name in {"sim", "both"})]
+    assert (union, changed) == (simulation | implementation, expected_changed)
+
+
+def test_ordered_union_retains_distinct_selected_references_with_shared_declarations(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("plugin.source", properties={"description": FileProperty("")}))
+            with project.edit():
+                for name, usage in (
+                    ("sim", ["simulation", "formal"]),
+                    ("impl", ["implementation", "formal"]),
+                ):
+                    project.add_fileset(name).add_file(tmp_path / "source", file_type="plugin.source", usage=usage)
+                repeated = project.add_fileset("repeated")
+                repeated.add_file(
+                    tmp_path / "source", file_type="plugin.source", usage=["simulation", "implementation"]
+                )
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            sim = project.files(usage="simulation")
+            impl = project.files(usage="implementation")
+            union = project.files(usage=["simulation", "implementation"])
+            with project.edit():
+                project.update_file(sim[0], properties={"description": "only simulation"})
+            observed.append(
+                (
+                    [ref.fileset.name for ref in sim],
+                    [ref.fileset.name for ref in impl],
+                    [(ref.fileset.name, ref.properties["description"]) for ref in union],
+                )
+            )
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    sim, impl, union = observed[0]
+    assert sim == ["sim"]
+    assert impl == ["impl"]
+    assert set(union) == {("sim", "only simulation"), ("impl", "")}
+
+
+def test_union_order_preserves_constraints_for_each_selected_reference(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("sim").add_file(tmp_path / "source", usage=["simulation", "formal"])
+                project.add_fileset("impl").add_file(tmp_path / "source", usage=["implementation", "formal"])
+                ordered = project.add_fileset("ordered")
+                ordered.add_file(tmp_path / "before", usage="simulation")
+                ordered.add_file(tmp_path / "source", usage=["simulation", "implementation"])
+                ordered.add_file(tmp_path / "after", usage="implementation")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(
+                ref.fileset.name if ref.path.name == "source" else ref.path.name
+                for ref in project.files(usage=["simulation", "implementation"])
+            )
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert observed[0] == "before"
+    assert set(observed[1:3]) == {"sim", "impl"}
+    assert observed[3] == "after"
+
+
+def test_repeated_multicontext_declarations_do_not_drop_opposing_constraints(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit() as edit:
+                for index, usages in enumerate((["simulation", "formal"], ["implementation", "formal"])):
+                    project.add_fileset(str(index)).add_file(
+                        tmp_path / "source", usage=usages, source_location=SourceLocation(spec_path, line=index + 1)
+                    )
+                repeated = project.add_fileset("repeated")
+                for line in (3, 4):
+                    repeated.add_file(
+                        tmp_path / "source",
+                        usage=["simulation", "implementation"],
+                        source_location=SourceLocation(spec_path, line=line),
+                    )
+            results.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            raise AssertionError("the contradictory model must not reach a flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() == 1
+    error = next(d for d in results[0].diagnostics if d.severity == "error")
+    assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
+
+
+def test_many_usage_names_are_supported_without_a_category_limit(tmp_path, monkeypatch):
+    observed = []
+    usages = [f"purpose-{index:03d}" for index in range(72)]
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                for usage in usages:
+                    fileset.add_file(tmp_path / usage, usage=usage)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(ref.path.name for ref in project.files(usage=usages))
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert observed == usages
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -197,7 +424,7 @@ def test_ordered_union_coalesces_transitive_overlap_regardless_of_declaration_or
     assert len(observed[0].diagnostics) == 2
 
 
-def test_ordered_subset_cycle_reports_declaration_contexts(tmp_path, monkeypatch):
+def test_ordered_subset_cycle_reports_declaration_contexts_during_validation(tmp_path, monkeypatch):
     observed = []
 
     class TestParser(Parser):
@@ -205,7 +432,7 @@ def test_ordered_subset_cycle_reports_declaration_contexts(tmp_path, monkeypatch
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit():
+            with project.edit() as edit:
                 declarations = (
                     ("simulation", "implementation"),
                     (["implementation", "lint"], ["simulation", "lint"]),
@@ -218,15 +445,11 @@ def test_ordered_subset_cycle_reports_declaration_contexts(tmp_path, monkeypatch
                             usage=usage,
                             source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
                         )
+            observed.extend(edit.result.diagnostics)
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
-            return FlowInfo(categories={"test"}, build_dir=build_dir)
-
-        def run(self, context, config, project, info):
-            with pytest.raises(DiagnosticFailure):
-                project.files(usage=["simulation", "implementation"])
-            observed.extend(context.diagnostics.diagnostics)
+            raise AssertionError("the invalid model must not reach a flow")
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
     assert main() == 1
