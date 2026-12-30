@@ -368,11 +368,14 @@ class PeakRdlGenerator(Generator):
 
     def _compile_roots(self, rdlfiles) -> list[RootNode]:
         rdlc = SimplHDLRDLCompiler()
+        self._source_includes = {}
         for udp in ALL_UDPS:
             rdlc.register_udp(udp)
         try:
             for rdlfile in rdlfiles:
-                rdlc.compile_file(rdlfile.path, defines=self.project.defines)
+                info = rdlc.compile_file(rdlfile.path, defines=self.project.defines)
+                for included in info.included_files:
+                    self._source_includes.setdefault(Path(included).resolve(), []).append(rdlfile)
                 roots = rdlc.elaborate_root_maps()
         except RDLCompileError as e:
             logger.error(str(e))
@@ -537,9 +540,12 @@ class PeakRdlGenerator(Generator):
             for source_path, output, file_type, predecessor in self._v1_outputs:
                 source = by_path.get(source_path)
                 if source is None:
-                    if len(rdlfiles) != 1:
-                        raise ValueError(f"Cannot determine the Fileset for SystemRDL definition in {source_path}")
-                    source = rdlfiles[0]
+                    candidates = self._source_includes.get(source_path, rdlfiles)
+                    source = candidates[0]
+                    if any(item.fileset != source.fileset or item.library != source.library for item in candidates[1:]):
+                        raise ValueError(
+                            f"Cannot determine the Fileset or library for SystemRDL definition in {source_path}"
+                        )
                 after = [registered[predecessor]] if predecessor is not None else []
                 registered[output] = project.add_generated_file(
                     output,
@@ -548,6 +554,7 @@ class PeakRdlGenerator(Generator):
                     inputs=rdlfiles,
                     after=after,
                     insert_before=source,
+                    library=source.library if file_type in {"systemverilogfile", "verilogfile", "vhdlfile"} else None,
                 )
 
     def _run_legacy(self, flow: FlowBase):

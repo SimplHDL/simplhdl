@@ -5,6 +5,8 @@ import os
 import subprocess
 from types import SimpleNamespace
 
+import pytest
+
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import Flow, FlowInfo, Parser
 from simplhdl.plugin.flow import FlowFactory
@@ -294,3 +296,169 @@ def test_peakrdl_multiple_roots_keep_distinct_pyuvm_outputs_and_filesets(tmp_pat
 
     assert main() is None
     assert seen == [True]
+
+
+@pytest.mark.parametrize("separate_filesets", [False, True])
+def test_peakrdl_include_uses_shared_fileset_without_registering_include(tmp_path, monkeypatch, separate_filesets):
+    include = tmp_path / "def.inc"
+    include_text = "addrmap included { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    include.write_text(include_text)
+    first = tmp_path / "first.rdl"
+    first_text = '`include "def.inc"\n'
+    first.write_text(first_text)
+    second = tmp_path / "second.rdl"
+    second_text = "addrmap second { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    second.write_text(second_text)
+    rtl = tmp_path / "consumer.sv"
+    rtl.write_text("module consumer; endmodule\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs", library="common")
+                fileset.add_file(first, library="special")
+                destination = project.add_fileset("other", library="common") if separate_filesets else fileset
+                if separate_filesets:
+                    destination.depends_on(fileset)
+                destination.add_file(second)
+                destination.add_file(rtl)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outputs = project.files(generated=True)
+            assert [ref.path.name for ref in outputs] == [
+                "included_pkg.sv",
+                "included.sv",
+                "second_pkg.sv",
+                "second.sv",
+            ]
+            assert [ref.fileset.name for ref in outputs] == [
+                "inputs",
+                "inputs",
+                "other" if separate_filesets else "inputs",
+                "other" if separate_filesets else "inputs",
+            ]
+            assert [ref.library for ref in outputs] == ["special", "special", "common", "common"]
+            assert all([item.path for item in ref.inputs] == [first, second] for ref in outputs)
+            assert all(not ref.inputs_complete for ref in outputs)
+            assert [ref.path for ref in project.files(view="source")] == [first, second, rtl]
+            assert project.validate_compile_plan(outputs).can_continue
+            seen.append(True)
+
+    classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", raising=False)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert seen == [True]
+    assert first.read_text() == first_text and second.read_text() == second_text and include.read_text() == include_text
+
+
+def test_peakrdl_outputs_preserve_source_library_override(tmp_path, monkeypatch):
+    source = tmp_path / "registers.rdl"
+    text = "addrmap registers { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    source.write_text(text)
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "helper.vhd.j2").write_text("-- {{ node.type_name }}\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs", library="common").add_file(source, library="special")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outputs = project.files(generated=True)
+            assert [ref.path.name for ref in outputs] == ["registers_helper.vhd", "registers_pkg.sv", "registers.sv"]
+            assert all(ref.fileset.name == "inputs" and ref.fileset.library == "common" for ref in outputs)
+            assert all(ref.library == "special" for ref in outputs)
+            assert all([item.path for item in ref.inputs] == [source] and not ref.inputs_complete for ref in outputs)
+            assert project.validate_compile_plan(project.files(file_type="systemverilogfile")).can_continue
+            seen.append(True)
+
+    classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.setenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", str(templates))
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert seen == [True]
+    assert source.read_text() == text
+
+
+def test_peakrdl_reports_ambiguous_include_compilation_contexts(tmp_path, monkeypatch, capsys):
+    include = tmp_path / "def.inc"
+    include.write_text(
+        "`ifndef SKIP_INCLUDED\naddrmap included { reg { field { sw = rw; } value[31:0]; } control; };\n`endif\n"
+    )
+    first = tmp_path / "first.rdl"
+    first.write_text('`include "def.inc"\n')
+    second = tmp_path / "second.rdl"
+    second.write_text(
+        '`define SKIP_INCLUDED\n`include "def.inc"\n'
+        "addrmap second { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    )
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs", library="common")
+                fileset.add_file(first, library="special")
+                fileset.add_file(second)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            seen.append(True)
+
+    classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", raising=False)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() == 1
+    assert not seen
+    assert "Cannot determine" in capsys.readouterr().err
