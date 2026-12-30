@@ -82,6 +82,39 @@ def test_build_nested_inside_source_preserves_sibling_scala(tmp_path, monkeypatc
     assert source.read_text() == "build"
 
 
+def test_existing_source_directory_as_output_root_keeps_its_inputs(tmp_path, monkeypatch):
+    directory, source, spec = prepare_project(
+        tmp_path, monkeypatch, "test -f src/Main.scala\necho generated > Output.v\n"
+    )
+    (directory / "src").mkdir()
+    scala = directory / "src" / "Main.scala"
+    scala.write_text("original scala")
+    sentinel = directory / "src" / "user-file"
+    sentinel.write_text("keep")
+
+    result = run_project(monkeypatch, spec, source, directory / "src")
+
+    assert [entry[0] for entry in result] == ["Output.v"]
+    assert scala.read_text() == "original scala"
+    assert sentinel.read_text() == "keep"
+    assert source.read_text() == "build"
+
+
+def test_existing_flow_directory_keeps_user_sources_outside_generator_workspace(tmp_path, monkeypatch):
+    directory, source, spec = prepare_project(
+        tmp_path, monkeypatch, "test -f src/test/Main.scala\necho generated > Output.v\n"
+    )
+    flow_dir = directory / "src" / "test"
+    flow_dir.mkdir(parents=True)
+    scala = flow_dir / "Main.scala"
+    scala.write_text("original scala")
+
+    result = run_project(monkeypatch, spec, source, directory / "src")
+
+    assert [entry[0] for entry in result] == ["Output.v"]
+    assert scala.read_text() == "original scala"
+
+
 def test_source_symlink_to_nested_build_output_is_not_copied(tmp_path, monkeypatch):
     directory, source, spec = prepare_project(
         tmp_path, monkeypatch, "test ! -e build_alias\necho generated > Output.v\n"
@@ -140,6 +173,21 @@ def test_repeat_runs_exclude_stale_outputs_and_deleted_sources_without_deleting_
     assert source.read_text() == "New"
 
 
+def test_sbt_state_does_not_overwrite_unknown_existing_data(tmp_path, monkeypatch):
+    _, source, spec = prepare_project(
+        tmp_path, monkeypatch, 'mkdir -p "$2"\necho changed > "$2/state"\necho generated > Output.v\n'
+    )
+    build = tmp_path / "build"
+    existing = build / "test" / "chisel_generator" / "sbt" / "state"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("user data")
+
+    result = run_project(monkeypatch, spec, source, build)
+
+    assert [entry[0] for entry in result] == ["Output.v"]
+    assert existing.read_text() == "user data"
+
+
 def test_unchanged_copied_verilog_is_not_registered_as_generated(tmp_path, monkeypatch):
     directory, source, spec = prepare_project(
         tmp_path, monkeypatch, "echo changed > Modified.v\necho generated > Output.v\n"
@@ -155,6 +203,23 @@ def test_unchanged_copied_verilog_is_not_registered_as_generated(tmp_path, monke
     assert all(entry[3] == source for entry in result)
     assert unchanged.read_text() == "source black box"
     assert modified.read_text() == "original contents"
+
+
+def test_identical_rewrite_is_registered_without_registering_untouched_source(tmp_path, monkeypatch, caplog):
+    directory, source, spec = prepare_project(tmp_path, monkeypatch, "printf 'module X; endmodule\\n' > Output.v\n")
+    rewritten = directory / "Output.v"
+    rewritten.write_text("module X; endmodule\n")
+    os.utime(rewritten, (946684800, 946684800))
+    untouched = directory / "BlackBox.v"
+    untouched.write_text("module BlackBox; endmodule\n")
+
+    result = run_project(monkeypatch, spec, source, tmp_path / "build", usage="simulation")
+
+    assert result == [("Output.v", frozenset({"simulation"}), "module X; endmodule\n", source)]
+    assert rewritten.read_text() == "module X; endmodule\n"
+    assert untouched.read_text() == "module BlackBox; endmodule\n"
+    assert "Cannot determine whether sbt emitted" in caplog.text
+    assert "BlackBox.v" in caplog.text
 
 
 def test_combined_flow_does_not_broaden_chisel_output_usage(tmp_path, monkeypatch):

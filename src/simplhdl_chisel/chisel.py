@@ -22,6 +22,11 @@ def _digest(path):
     return digest.digest()
 
 
+def _file_state(path):
+    stat = path.stat()
+    return (_digest(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 class ChiselGenerator(Generator):
     # Temporary hint for the legacy inspection interface, not an execution filter.
     supported_file_types = (ChiselBuildFile,)
@@ -33,8 +38,6 @@ class ChiselGenerator(Generator):
             return
 
         logger.debug("Running Chisel Generator")
-        sbt_dir = generator_dir / "sbt"
-        (generator_dir / "ivy2").mkdir(parents=True, exist_ok=True)
         outputs = []
         for source in inputs:
             name = source.path.parent.name
@@ -49,14 +52,9 @@ class ChiselGenerator(Generator):
                 raise ValueError(f"Chisel workspace has a symlinked parent: {workspace_root}")
             workspace_root.mkdir(parents=True, exist_ok=True)
             output_dir = Path(tempfile.mkdtemp(prefix="run-", dir=workspace_root))
+            sbt_dir = Path(tempfile.mkdtemp(prefix="sbt-", dir=workspace_root))
 
-            source_dir = source.path.parent.resolve()
-            build_root = flow.build_dir.parent.resolve()
-            excluded = (
-                build_root
-                if build_root != source_dir and build_root.is_relative_to(source_dir)
-                else flow.build_dir.resolve()
-            )
+            excluded = generator_dir.resolve()
 
             def ignore_build(directory, names):
                 ignored = []
@@ -68,14 +66,22 @@ class ChiselGenerator(Generator):
                 return ignored
 
             shutil.copytree(source.path.parent, output_dir, dirs_exist_ok=True, ignore=ignore_build)
-            copied_verilog = {path: _digest(path) for path in output_dir.rglob("*.v") if path.is_file()}
+            copied_verilog = {path: _file_state(path) for path in output_dir.rglob("*.v") if path.is_file()}
             sh(["sbt", "--sbt-dir", str(sbt_dir.resolve()), "run"], cwd=output_dir, output=True)
             generated = []
             for path in sorted(output_dir.rglob("*.v")):
                 if path.is_symlink():
                     raise ValueError(f"Chisel output is a symlink: {path}")
-                if path.is_file() and (path not in copied_verilog or _digest(path) != copied_verilog[path]):
+                if not path.is_file():
+                    continue
+                if path not in copied_verilog or _file_state(path) != copied_verilog[path]:
                     generated.append(path)
+                else:
+                    logger.warning(
+                        "Cannot determine whether sbt emitted unchanged copied Verilog '%s'; "
+                        "it is not registered. File metadata may not reveal every rewrite.",
+                        path,
+                    )
             outputs.append((source, generated))
 
         with project.edit():
