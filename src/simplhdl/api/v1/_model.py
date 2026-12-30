@@ -14,7 +14,7 @@ from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, 
 from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
-from ...project.files import File, FileFactory, UnknownFile
+from ...project.files import File, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
 from ...project.project import ProjectCycleError, ProjectError
 
@@ -117,7 +117,7 @@ class _Reference(FileReference):
 
     @property
     def declared_file_type(self):
-        return getattr(self._file, "_v1_file_type", None)
+        return getattr(self._file, "_v1_declared_file_type", None)
 
     @property
     def usage(self):
@@ -178,26 +178,44 @@ class _Fileset(Fileset):
             edge = self._fileset._filesets[self._fileset][other._fileset]
             edge.setdefault("source_locations", []).append(source_location)
 
-    def add_file(self, path, *, library=None, file_type=None, usage=None, source_location=None, order=None, before=()):
+    def add_file(
+        self,
+        path,
+        *,
+        library=None,
+        file_type=None,
+        detect_type=True,
+        usage=None,
+        source_location=None,
+        order=None,
+        before=(),
+    ):
         self._project._require_edit()
         if any(not isinstance(item, _Reference) or item._project is not self._project for item in before):
             raise ProjectError("File reference does not belong to this project")
         registry = self._project._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
+        declared_type = file_type
         if file_type is not None and file_type not in registry._types:
-            raise ProjectError(f"Unregistered file type: {file_type}")
+            self._project._context.diagnostics.emit(
+                "simplhdl.unavailable_file_type",
+                message=f"File {path!s} declares unavailable file type {file_type!r}",
+                locations=[DiagnosticLocation(source_location=source_location)] if source_location is not None else (),
+            )
+            file_type = None
         default_usage = usage is None
         usage = registry.default_usage(file_type) if default_usage else _usage(usage)
         path = self._project._new_path(path)
         attributes = {"order": order} if order is not None else {}
-        if file_type is None:
-            file = FileFactory.create(path, **attributes)
-        else:
-            file = (registry._core_class(file_type) or UnknownFile)(path, **attributes)
-            file._v1_file_type = file_type
+        if declared_type is None and detect_type:
+            file_type = registry.detect(path)
+        core_class = registry._core_class(file_type) if file_type is not None else None
+        file = (core_class or UnknownFile)(path, **attributes)
+        file._v1_file_type = file_type
+        file._v1_declared_file_type = declared_type
         effective_type = _Reference(self._project, file).file_type
-        if effective_type is not None and file_type is None and default_usage:
+        if effective_type is not None and declared_type is None and default_usage:
             usage = registry.default_usage(effective_type)
         file.usedin = list(usage)
         file._v1_library = None if library is None else str.__str__(library)
@@ -325,6 +343,7 @@ class ProjectView(Project):
         return locations
 
     def validate(self):
+        self._context.file_types._check_mapping_conflicts()
         start = len(self._context.diagnostics.diagnostics)
         for message, locations in self._pending_diagnostics:
             self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
@@ -481,19 +500,26 @@ class ProjectView(Project):
         source_location=None,
     ):
         self._require_edit()
-        if (
-            file_type is not None
-            or inputs is not None
-            or inputs_complete
-            or replaces is not None
-            or after
-            or source_location
-        ):
-            raise NotImplementedError(
-                "v1 generated file types, provenance, replacement and ordering are not implemented"
-            )
+        if inputs is not None or inputs_complete or replaces is not None or after or source_location:
+            raise NotImplementedError("v1 generated file provenance, replacement and ordering are not implemented")
         if not isinstance(fileset, _Fileset) or fileset._project is not self:
             raise ProjectError("Fileset does not belong to this project")
-        file = UnknownFile(self._new_path(path), generated=True)
+        registry = self._context.file_types
+        if file_type is not None:
+            file_type = str.__str__(file_type)
+            if file_type not in registry._types:
+                error = ProjectError(f"Unregistered output file type: {file_type}")
+                self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
+                raise error
+        core_class = registry._core_class(file_type) if file_type is not None else None
+        file = (core_class or UnknownFile)(self._new_path(path), generated=True)
+        file._v1_file_type = file_type
+        file._v1_declared_file_type = file_type
+        file.usedin = list(registry.default_usage(file_type))
+        file._v1_properties = registry.defaults(file_type)
+        if file_type is not None and registry.is_kind_of(file_type, "file"):
+            for name in ("encrypt", "scope"):
+                if name in file._v1_properties and hasattr(file, name):
+                    setattr(file, name, file._v1_properties[name])
         fileset._fileset.add_file(file)
         return _Reference(self, file)
