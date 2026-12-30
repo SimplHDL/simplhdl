@@ -11,7 +11,8 @@ from argparse import Namespace
 from pathlib import Path
 from typing import Any, Generator, cast
 
-from simplhdl.api.v1 import Flow, FlowInfo, Generator as V1Generator, Parser, RunContext
+from simplhdl.api.v1 import Flow, Generator as V1Generator, Parser, RunContext
+from simplhdl.api.v1.inspection import Inspector
 from simplhdl.api.v1._runtime import plugin_config, plugin_errors
 from simplhdl.api.v1._target import Target as V1Target
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files, inspection_selection
@@ -159,6 +160,7 @@ def load_project(
     generate: bool = False,
     *,
     return_view: bool = False,
+    return_inspection: bool = False,
 ) -> Any:
     """
     Parse, elaborate, and validate a SimplHDL project in-process.
@@ -217,19 +219,18 @@ def load_project(
         project = simpl.create_project(builddir)
         project._inspection_model = simpl.project_view
         project._inspection_file_types = simpl.context.file_types
+        inspector = Inspector(simpl.project_view)
+        selection_declared = True
 
         if flow or run_generators_for_flow:
             flow_class = FlowFactory.get_flows()[flow_name]
             if issubclass(flow_class, Flow):
-                # FlowInfo describes purposes and tools, not a file-selection contract.
-                _, info = simpl.describe_v1_flow(flow_class, builddir)
+                info, flow_files = simpl.inspect_v1_flow(flow_class, args, project, builddir, should_generate)
                 project._inspection_flow = info if flow else None
                 project._inspection_generators = GeneratorFactory.inspection_generators()
                 project._inspection_generated = should_generate
-                if should_generate:
-                    simpl.run_v1_generators(project, builddir, info)
                 if flow:
-                    project._inspection_flow_files = simpl.v1_flow_inspection_files(flow_class, info)
+                    project._inspection_flow_files = flow_files
             else:
                 flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
                 try:
@@ -247,16 +248,16 @@ def load_project(
                 finally:
                     flow_instance._close_log()
 
-            if isinstance(project._inspection_flow, FlowInfo):
-                project._inspection_selection = inspection_selection(
-                    project,
-                    flow=project._inspection_flow,
-                    generators=project._inspection_generators,
-                    include_generator_inputs=not project._inspection_generated,
-                    file_types=project._inspection_file_types,
-                    flow_files=getattr(project, "_inspection_flow_files", None),
-                )
+            inspector, selection_declared = simpl.inspection_snapshot(
+                project,
+                flow=project._inspection_flow,
+                generators=project._inspection_generators,
+                include_generator_inputs=not project._inspection_generated,
+                flow_files=getattr(project, "_inspection_flow_files", None),
+            )
 
+        if return_inspection:
+            return project, inspector, selection_declared
         return (project, simpl.project_view) if return_view else project
 
 
@@ -397,6 +398,8 @@ def serialize_model_files(
     library: str | None = None,
     fileset: str | None = None,
     view: str = "active",
+    selected: Any = None,
+    selection_declared: bool = True,
 ) -> list[dict[str, Any]]:
     """Inspect public model references without pairing them to legacy graph positions."""
     if view not in {"active", "source"}:
@@ -404,6 +407,9 @@ def serialize_model_files(
     _resolve_order_files(order)
     normalized_order = order.strip().lower()
     references = model.files(view=view, order=normalized_order, usage=usedin.lower() if usedin else None)
+    if selected is not None and view == "active":
+        selected_set = set(selected)
+        references = [ref for ref in references if ref in selected_set]
     matching = None
     if file_type is not None and file_type.lower() != "unknownfile":
         matches = model.files(
@@ -420,7 +426,7 @@ def serialize_model_files(
     legacy_by_path: dict[tuple[str, str], list[File]] = {}
     if project.defaultDesign is not None:
         for item in project.defaultDesign.files(order=_resolve_order_files(order)):
-            key = (str(item.path), item.parent.name if item.parent else "")
+            key = (_inspection_file_path(project, item), item.parent.name if item.parent else "")
             legacy_by_path.setdefault(key, []).append(item)
 
     def input_info(ref: Any) -> dict[str, Any]:
@@ -467,10 +473,12 @@ def serialize_model_files(
             "encrypt": bool(properties.get("encrypt", legacy.encrypt if legacy is not None else False)),
             "order": float(legacy.order) if legacy is not None else None,
             "generated": reference.generated,
-            "parent_file": str(legacy.parent_file.path) if legacy is not None and legacy.parent_file else None,
+            "parent_file": _inspection_file_path(project, legacy.parent_file)
+            if legacy is not None and legacy.parent_file
+            else None,
             "inputs": None if inputs is None else [input_info(item) for item in inputs],
             "inputs_complete": reference.inputs_complete,
-            "selection_declared": True,
+            "selection_declared": selection_declared,
         }
         if properties.get("scope") is not None:
             entry["scope"] = properties["scope"]
@@ -478,6 +486,34 @@ def serialize_model_files(
             entry["include_dir"] = str(legacy.includeDir)
         results.append(entry)
     return results
+
+
+def serialize_model_fileset_tree(
+    inspector: Inspector, *, order: str = "compile", view: str = "active", selection_declared: bool = True
+):
+    """Serialize the public Fileset hierarchy and the Inspector's selected references."""
+    if view not in {"active", "source"}:
+        raise ValueError("view must be 'active' or 'source'")
+    fileset_order = _resolve_order_filesets(order)
+    filesets = list(inspector.project.filesets())
+    selected = inspector.files if view == "active" else inspector.project.files(view="source")
+    dependencies = {fileset: tuple(fileset.dependencies) for fileset in filesets}
+    children = {child for values in dependencies.values() for child in values}
+    ordered = list(reversed(filesets)) if fileset_order == FilesetOrder.COMPILE else filesets
+    return {
+        "roots": [fileset.name for fileset in filesets if fileset not in children],
+        "filesets": [
+            {
+                "name": fileset.name,
+                "library": fileset.library,
+                "parents": [parent.name for parent in filesets if fileset in dependencies[parent]],
+                "children": [child.name for child in dependencies[fileset]],
+                "files": [str(file.path) for file in selected if file.fileset == fileset],
+            }
+            for fileset in ordered
+        ],
+        "selection_declared": selection_declared,
+    }
 
 
 def _inspection_file_path(project: Project, file: File) -> str:

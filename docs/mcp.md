@@ -102,12 +102,12 @@ also includes declared generator inputs. Set `generate=true` with a flow to run 
 and invoke external tools. Generated files include `generated` and `parent_file` in `list_files`. The older
 `run_generators_for_flow` argument to `list_files` remains supported and, without `flow`, retains its unfiltered view.
 
-For inspection without a flow, `list_files(view="active")` reports the current model references, while
-`view="source"` reports the original declarations, including relocated or replaced inputs. Entries include the
-effective `file_type` identifier, declared type, library and usage. `inputs` is null when provenance is unknown;
-otherwise it lists the known input references, and `inputs_complete` distinguishes complete from partial provenance.
-File-type filters include specializations. The `type` field retains legacy class names where applicable. These response
-details remain provisional. Source-view flow-specific inspection awaits the v1 inspection migration.
+`list_files(view="active")` reports current model references, restricted to the inspection selection when a flow is
+specified. `view="source"` reports all original declarations, including relocated or replaced inputs, independently of
+that selection. `get_fileset_tree` accepts the same views. Entries include the effective `file_type` identifier,
+declared type, library and usage. `inputs` is null when provenance is unknown; otherwise it lists the known input
+references, and `inputs_complete` distinguishes complete from partial provenance. File-type filters include
+specializations. The `type` field retains legacy class names where applicable. These response details remain provisional.
 
 `selection_declared` is false when a flow or generator has not declared its selection contract. In that case the view is
 a fallback, not an exact list of tool inputs. Even for declared plugins, vendor tools or scripts can introduce

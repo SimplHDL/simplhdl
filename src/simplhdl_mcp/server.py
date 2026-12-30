@@ -21,9 +21,8 @@ from .context import (
     read_log_file,
     register_external_mcp_extensions,
     run_simpl_cli,
-    serialize_files,
     serialize_model_files,
-    serialize_fileset_tree,
+    serialize_model_fileset_tree,
     serialize_flows,
     serialize_plugins,
     serialize_project_info,
@@ -85,7 +84,7 @@ def list_files(
     - run_generators_for_flow: flow name (e.g., 'questasim' or 'vivado') to run code/IP generators before listing files
     - flow: inspect files in the context of this flow, including generator inputs before generation
     - generate: run generators before listing files (requires flow; may run external tools and write files)
-    - view: 'active' or 'source' for non-flow model inspection
+    - view: 'active' (selected files) or 'source' (all original declarations)
     """
     project_options = dict(
         project_dir=project_dir,
@@ -95,16 +94,13 @@ def list_files(
         flow=flow,
         generate=generate,
     )
-    file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset)
-    if (flow or run_generators_for_flow) and view != "active":
-        raise ValueError("source view for flow-specific inspection is not available yet")
+    file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset, view=view)
     if generate or run_generators_for_flow:
         return _generated_inspection("files", project_options, file_options)
-    if not flow:
-        project, model = load_project(**project_options, return_view=True)
-        return serialize_model_files(project, model, **file_options, view=view)
-    project = load_project(**project_options)
-    return serialize_files(project, **file_options)
+    project, inspector, declared = load_project(**project_options, return_inspection=True)
+    return serialize_model_files(
+        project, inspector.project, **file_options, selected=inspector.files, selection_declared=declared
+    )
 
 
 def get_fileset_tree(
@@ -114,6 +110,7 @@ def get_fileset_tree(
     outputdir: str = "_build",
     flow: str | None = None,
     generate: bool = False,
+    view: str = "active",
 ) -> dict[str, Any]:
     """
     Validate the project DAG and return the fileset hierarchy and files per fileset.
@@ -122,9 +119,9 @@ def get_fileset_tree(
         project_dir=project_dir, projectspec=projectspec, outputdir=outputdir, flow=flow, generate=generate
     )
     if generate:
-        return _generated_inspection("filesets", project_options, {"order": order})
-    project = load_project(**project_options)
-    return serialize_fileset_tree(project, order=order)
+        return _generated_inspection("filesets", project_options, {"order": order, "view": view})
+    _, inspector, declared = load_project(**project_options, return_inspection=True)
+    return serialize_model_fileset_tree(inspector, order=order, view=view, selection_declared=declared)
 
 
 def list_targets(

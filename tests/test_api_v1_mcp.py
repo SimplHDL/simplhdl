@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import DiagnosticFailure, FileType, Flow, FlowInfo, Parser
+from simplhdl.api.v1 import DiagnosticFailure, FileType, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
@@ -233,6 +234,130 @@ def test_public_file_inspection_uses_v1_type_and_library(tmp_path, monkeypatch):
     assert asyncio.run(inspect(file_type="custom.hdl", library="other")) == []
 
 
+def test_v1_flow_public_inspection_preserves_reference_type_and_source_view(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_file_types(registry):
+            registry.register(FileType("custom.data"))
+
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                reference = fileset.add_file(tmp_path / "original.dat", file_type="custom.data", library="work_a")
+                helper = fileset.add_file(tmp_path / "helper.dat", file_type="custom.data")
+                project.relocate_file(reference, path=tmp_path / "staged.dat")
+                project.add_generated_file(
+                    tmp_path / "complete.sv",
+                    fileset=fileset,
+                    file_type="systemverilogfile",
+                    inputs=[helper, reference],
+                    inputs_complete=True,
+                    replaces=helper,
+                )
+                project.add_generated_file(tmp_path / "partial.sv", fileset=fileset, file_type=None, inputs=[reference])
+                project.add_generated_file(tmp_path / "unknown.sv", fileset=fileset, file_type=None)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return project.files()
+
+    classes = {"parser": TestParser, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+
+    async def inspect(**options):
+        result = await server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), "flow": "test", **options}
+        )
+        assert not result.is_error
+        return result.structured_content["result"]
+
+    active = {Path(item["path"]).name: item for item in asyncio.run(inspect())}
+    assert set(active) == {"staged.dat", "complete.sv", "partial.sv", "unknown.sv"}
+    assert (active["staged.dat"]["file_type"], active["staged.dat"]["library"]) == ("custom.data", "work_a")
+    assert all(item["selection_declared"] is True for item in active.values())
+    assert [Path(item["path"]).name for item in active["complete.sv"]["inputs"]] == ["helper.dat", "staged.dat"]
+    assert active["complete.sv"]["inputs_complete"] is True
+    assert active["partial.sv"]["inputs_complete"] is False
+    assert active["unknown.sv"]["inputs"] is None
+    source = {Path(item["path"]).name: item for item in asyncio.run(inspect(view="source"))}
+    assert set(source) == {"original.dat", "helper.dat"}
+    assert (source["original.dat"]["file_type"], source["original.dat"]["library"]) == ("custom.data", "work_a")
+
+    async def inspect_tree(view):
+        result = await server.call_tool(
+            "get_fileset_tree",
+            {"project_dir": str(tmp_path), "projectspec": str(spec), "flow": "test", "view": view},
+        )
+        assert not result.is_error
+        return result.structured_content
+
+    for view, expected in (("active", set(active)), ("source", set(source))):
+        tree = asyncio.run(inspect_tree(view))
+        assert tree["selection_declared"] is True
+        assert {Path(path).name for fs in tree["filesets"] for path in fs["files"]} == expected
+
+
+def test_public_flow_inspection_reports_incomplete_hints_without_constructing_generators(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(tmp_path / "design.sv")
+                fileset.add_file(tmp_path / "other.txt")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return project.files(file_type="systemverilogfile")
+
+    class UnhintedGenerator(Generator):
+        def __init__(self):
+            raise AssertionError("inspection without generation must not construct Generators")
+
+    classes = {"parser": TestParser, "test": TestFlow, "generator": UnhintedGenerator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+    arguments = {"project_dir": str(tmp_path), "projectspec": str(spec), "flow": "test"}
+    files = asyncio.run(server.call_tool("list_files", arguments)).structured_content["result"]
+    tree = asyncio.run(server.call_tool("get_fileset_tree", arguments)).structured_content
+    assert {Path(item["path"]).name for item in files} == {"design.sv", "other.txt"}
+    assert all(item["selection_declared"] is False for item in files)
+    assert tree["selection_declared"] is False
+    assert {Path(path).name for fs in tree["filesets"] for path in fs["files"]} == {"design.sv", "other.txt"}
+
+
 def test_public_file_inspection_preserves_source_and_provenance(tmp_path, monkeypatch):
     pytest.importorskip("mcp.server.mcpserver")
     spec = tmp_path / "project.spec"
@@ -321,6 +446,49 @@ def test_public_file_inspection_keeps_compilation_contexts_after_coalescing(tmp_
 
     assert [item["library"] for item in asyncio.run(inspect("active"))] == ["alpha", "beta"]
     assert [item["library"] for item in asyncio.run(inspect("source"))] == ["alpha", "alpha", "beta"]
+
+
+@pytest.mark.parametrize("usage", ["simulation", "implementation"])
+def test_flow_inspection_filters_coalesced_references_by_usage(tmp_path, monkeypatch, usage):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "shared.sv"
+    source.write_text("module top; endmodule")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, usage="simulation")
+                fileset.add_file(source, usage="implementation")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return project.files()
+
+    classes = {"parser": TestParser, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+    result = asyncio.run(
+        server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), "flow": "test", "usedin": usage}
+        )
+    )
+    assert not result.is_error
+    assert [item["path"] for item in result.structured_content["result"]] == [str(source)]
 
 
 def test_public_file_inspection_retains_legacy_custom_type_filter(tmp_path, monkeypatch):
@@ -579,3 +747,83 @@ print(json.dumps(result.model_dump()))
     assert result.returncode == 0, result.stderr
     assert "output.sv" in result.stdout
     assert '"generated": true' in result.stdout
+
+
+def test_public_flow_generation_uses_selected_cli_context_and_never_filters_generators(tmp_path):
+    pytest.importorskip("mcp.server.mcpserver")
+    plugin_dir = tmp_path / "plugin"
+    plugin_dir.mkdir()
+    (plugin_dir / "flow_plugin.py").write_text(
+        """
+import json, os
+from pathlib import Path
+from simplhdl.api.v1 import Flow, FlowInfo, Generator, Parser
+class SampleParser(Parser):
+    def recognize(self, context, config, requested):
+        return requested if requested and requested.suffix == '.sample' else None
+    def parse(self, context, config, project, spec_path):
+        with project.edit():
+            project.add_fileset('inputs').add_file(spec_path.parent / 'input.sv')
+class SampleFlow(Flow):
+    @classmethod
+    def add_arguments(cls, parser):
+        parser.add_argument('--count', type=int, default=7)
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={'simulation'}, build_dir=build_dir)
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        return project.files()
+class SampleGenerator(Generator):
+    @staticmethod
+    def inspection_applies(info):
+        if os.getenv('FAIL_IF_HINT'):
+            Path(os.environ['HINT_USED']).write_text('called')
+        return False
+    def __init__(self):
+        Path(os.environ['CONSTRUCTED']).write_text('constructed')
+    def run(self, context, config, project, flow, generator_dir):
+        Path(os.environ['OBSERVED']).write_text(json.dumps([context.cli.args.flow, context.cli.args.count]))
+        source = project.files()[0]
+        with project.edit():
+            project.add_generated_file(generator_dir / 'generated.sv', fileset=source.fileset,
+                                       file_type='systemverilogfile', inputs=[source], inputs_complete=True)
+"""
+    )
+    dist = plugin_dir / "flow_plugin-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: flow-plugin\nVersion: 1.0\n")
+    (dist / "entry_points.txt").write_text(
+        "[simplhdl.plugins]\nflow_parser = flow_plugin:SampleParser\n"
+        "flow_probe = flow_plugin:SampleFlow\nflow_generator = flow_plugin:SampleGenerator\n"
+    )
+    (tmp_path / "project.sample").write_text("sample")
+    (tmp_path / "input.sv").write_text("module top; endmodule")
+    script = """
+import asyncio, json, os
+from simplhdl_mcp.server import create_server
+server = create_server()
+result = asyncio.run(server.call_tool('list_files', {'projectspec': 'project.sample', 'flow': 'flow_probe',
+                                                     'generate': bool(os.getenv('FAIL_IF_HINT'))}))
+assert not result.is_error
+print(json.dumps(result.structured_content))
+"""
+    env = os.environ.copy()
+    env.pop("SIMPLHDL_CONFIG", None)
+    env["PYTHONPATH"] = os.pathsep.join([str(plugin_dir), os.environ.get("PYTHONPATH", "")])
+    env["CONSTRUCTED"] = str(tmp_path / "constructed")
+    env["OBSERVED"] = str(tmp_path / "observed")
+    env["HINT_USED"] = str(tmp_path / "hint-used")
+    env.pop("FAIL_IF_HINT", None)
+    before = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert before.returncode == 0, before.stderr
+    assert not (tmp_path / "constructed").exists()
+
+    env["FAIL_IF_HINT"] = "1"
+    after = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert after.returncode == 0, after.stderr
+    assert json.loads((tmp_path / "observed").read_text()) == ["flow_probe", 7]
+    assert not (tmp_path / "hint-used").exists()
+    files = json.loads(after.stdout)["result"]
+    output = next(item for item in files if Path(item["path"]).name == "generated.sv")
+    assert output["inputs_complete"] is True
+    assert [Path(item["path"]).name for item in output["inputs"]] == ["input.sv"]
