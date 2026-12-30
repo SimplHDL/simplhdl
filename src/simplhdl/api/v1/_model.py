@@ -382,7 +382,6 @@ class ProjectView(Project):
         new_path = None if path is None or path is UNSET else Path(path)
         design = self._core.defaultDesign
         files = list(design._files)
-        files.extend(source._reference._file for source in getattr(self._core, "_v1_source_references", ()))
         filesets = list(design._filesets)
         filesets.extend(file.parent for file in files if file.parent is not None)
         candidates = [*design.libraries, design.defaultLibrary]
