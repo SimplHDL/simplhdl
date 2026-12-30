@@ -105,12 +105,22 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
     if include_generator_inputs:
         for generator in generators:
             if isinstance(generator, V1Generator):
-                # Optional inspection hint only; it never controls whether a generator runs.
+                # Optional migration hints for legacy inspection only; execution is never skipped by these hints.
                 accepts = getattr(generator, "accepts_inspection_input", None)
-                if accepts is None:
+                types = getattr(generator, "supported_file_types", None)
+                if accepts is not None:
+                    selected.update(file for file in ordered if accepts(file, flow))
+                elif types is None:
                     selected.update(ordered)
                 else:
-                    selected.update(file for file in ordered if accepts(file, flow))
+                    usage = flow.usedin
+                    if usage is None and flow.category == FlowCategory.SIMULATION:
+                        usage = UsedIn.SIMULATION
+                    elif usage is None and flow.category == FlowCategory.IMPLEMENTATION:
+                        usage = UsedIn.IMPLEMENTATION
+                    selected.update(
+                        file for file in ordered if isinstance(file, types) and (usage is None or usage in file.usedin)
+                    )
             elif generator.supported_file_types is not None:
                 selected.update(generator.get_files(flow, fileset))
     return [file for file in ordered if file in selected]
