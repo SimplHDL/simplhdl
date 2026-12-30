@@ -634,6 +634,7 @@ class ProjectView(Project):
         file_type,
         replaces=None,
         after=(),
+        insert_after=None,
         source_location=None,
         library=None,
         usage=None,
@@ -644,6 +645,9 @@ class ProjectView(Project):
         if not isinstance(fileset, _Fileset) or fileset._project is not self:
             raise ProjectError("Fileset does not belong to this project")
         after = tuple(self._active_reference(item) for item in after)
+        anchor = self._active_reference(insert_after) if insert_after is not None else None
+        if anchor is not None and (anchor.parent is not fileset._fileset or replaces is not None):
+            raise ProjectError("Insertion requires an active reference in the destination Fileset and no replacement")
         registry = self._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -690,7 +694,19 @@ class ProjectView(Project):
         )
         file._v1_inputs_complete = inputs_complete
         file._source_location = source_location
-        if replaces is None:
+        if anchor is not None:
+            graph = fileset._fileset._files
+            incoming = list(graph.in_edges(anchor, data=True))
+            graph.add_node(file)
+            file._parent = fileset._fileset
+            if order is None:
+                file.order = anchor.order
+            for predecessor, _, data in incoming:
+                graph.remove_edge(predecessor, anchor)
+                graph.add_edge(predecessor, file, **dict(data))
+            graph.add_edge(file, anchor)
+            fileset._fileset._roots = [file if item is anchor else item for item in fileset._fileset._roots]
+        elif replaces is None:
             fileset._fileset.add_file(file)
         else:
             if replaced_file.generated:

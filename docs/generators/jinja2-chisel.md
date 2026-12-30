@@ -17,8 +17,11 @@ Any file in the project ending with `.j2` (`Jinja2File`) is processed by `Jinja2
 
 When a project includes a `.sbt` (`ChiselBuildFile`) file:
 
-1. `ChiselGenerator` creates an isolated project workspace under `_build/<flow>/chisel/projects/<name>/` and symlinks
-   the Chisel source tree.
-2. It runs `sbt --sbt-dir _build/<flow>/chisel/sbt run` to emit Verilog (`.v`) files.
-3. All generated `*.v` files are inserted into the fileset immediately after the `.sbt` file so downstream simulation
-   and implementation flows compile them in order.
+1. `ChiselGenerator` copies the Chisel project into a workspace under
+   `_build/<flow>/chisel_generator/projects/<name>/<input-identity>/`, excluding the active build directory. It does not
+   symlink the source tree, so normal sbt writes do not modify the project inputs. Existing workspace symlinks are
+   rejected rather than followed when refreshing the copy.
+2. It runs `sbt --sbt-dir _build/<flow>/chisel_generator/sbt run` to emit Verilog (`.v`) files.
+3. The discovered `*.v` files are registered as Verilog in deterministic path order immediately after the `.sbt` file in
+   its fileset. Each records the `.sbt` input as partial provenance, since sbt may read other inputs not represented in
+   the Project Model. The original input remains available.
