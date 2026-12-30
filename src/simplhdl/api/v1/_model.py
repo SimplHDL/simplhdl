@@ -179,8 +179,9 @@ class _Fileset(Fileset):
         file.usedin = list(usage)
         file._v1_library = None if library is None else str.__str__(library)
         file._v1_properties = registry.defaults(effective_type)
+        core_library = self._project._resolve_library(file._v1_library)
         if hasattr(file, "_library"):
-            file._library = Library(file._v1_library) if file._v1_library is not None else None
+            file._library = core_library
         if effective_type is not None and registry.is_kind_of(effective_type, "file"):
             for name in ("encrypt", "scope"):
                 if name in file._v1_properties and hasattr(file, name):
@@ -222,6 +223,17 @@ class ProjectView(Project):
     def _require_edit(self):
         if self._failed or not self._editing:
             raise ProjectError("v1 model mutations require a healthy project edit")
+
+    def _resolve_library(self, name):
+        if name is None:
+            return None
+        name = str.__str__(name)
+        design = self._core.defaultDesign
+        library = next((item for item in design.libraries if item.name == name), None)
+        if library is None:
+            library = Library(name)
+            design.add_library(library)
+        return library
 
     def _new_path(self, path):
         path = Path(path)
@@ -278,7 +290,7 @@ class ProjectView(Project):
             raise NotImplementedError("v1 fileset properties are not implemented")
         if name in CoreFileset._cache:
             raise ProjectError(f"Cannot faithfully represent another fileset named '{name}' yet")
-        fileset = CoreFileset(name, library=Library(str.__str__(library)) if library is not None else None)
+        fileset = CoreFileset(name, library=self._resolve_library(library))
         self._core.defaultDesign.add_fileset(fileset)
         return _Fileset(self, fileset)
 
@@ -327,13 +339,7 @@ class ProjectView(Project):
         if usage is not None:
             reference._file.usedin = list(usage)
         if "library" in fields:
-            core_library = None
-            if library is not None:
-                design = self._core.defaultDesign
-                core_library = next((item for item in design.libraries if item.name == library), None)
-                if core_library is None:
-                    core_library = Library(library)
-                    design.add_library(core_library)
+            core_library = self._resolve_library(library)
             reference._file._v1_library = library
             if hasattr(reference._file, "_library"):
                 reference._file._library = core_library
