@@ -174,8 +174,24 @@ sections contain plugin-specific behavior. For example:
 cpuif = "apb3"
 ```
 
-This example is a draft, not current configuration syntax. Plugins register file types and diagnostic defaults with the
-core; the core applies user overrides. Each plugin hook receives its plugin's section explicitly alongside the run
+The example above is a design sketch, not current core configuration syntax. During implementation, the provisional
+plugin-section syntax below is read from the file named by `SIMPLHDL_CONFIG` (quote registered names containing dots):
+
+```toml
+[plugins.parser."example.parser"]
+mode = "strict"
+
+[plugins.generator.example]
+enabled = true
+
+[plugins.flow.example]
+workers = 0
+```
+
+These names and syntax remain subject to review before release. The file is loaded once per run on first use by a v1
+plugin; invalid or unreadable files and non-table plugin sections fail the run. Each hook receives a detached section;
+existing legacy sections and priority settings remain separate during migration. Plugins register diagnostic defaults
+with the core; the core applies user overrides. Each plugin hook receives its plugin's section explicitly alongside the run
 context. A missing section is an empty mapping; the plugin interprets and validates its own options. Precedence with
 command-line and environment settings is, from highest to lowest: an explicit command-line option, environment variable,
 TOML configuration, then plugin default. A command-line parser's default is not an explicit option and must not silently

@@ -40,7 +40,7 @@ def main():
 
         context = RunContext(sink=display)
         load_plugins(context)
-        args = parse_arguments()
+        args = parse_arguments(context=context)
         context.cli = CliArguments(args)
         for setting in args.diagnostic_severity:
             pattern, separator, severity = setting.partition("=")

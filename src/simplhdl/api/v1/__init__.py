@@ -15,17 +15,18 @@ from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapp
 from contextlib import AbstractContextManager
 from pathlib import Path
 from types import MappingProxyType
-from typing import Generic, TypeVar
+from typing import Generic, TypeVar, cast
 
 from ._values import detached, property_entries
 
 __all__ = [
+    "UNSET",
     "CliArguments",
     "Diagnostic",
     "DiagnosticFailure",
     "DiagnosticLocation",
-    "DiagnosticReporter",
     "DiagnosticRegistry",
+    "DiagnosticReporter",
     "EditSession",
     "FileProperty",
     "FileReference",
@@ -44,7 +45,6 @@ __all__ = [
     "Project",
     "RunContext",
     "SourceLocation",
-    "UNSET",
     "ValidationResult",
 ]
 
@@ -87,8 +87,8 @@ class CliArguments:
 
         Explicit values such as zero, False, an empty string, and None remain values; an argument-parser default is not
         an explicitly supplied value. Repeated options return the argument parser's final parsed value, respecting its
-        action, such as append or count. Asking for an unknown destination name is a plugin error, not an absent
-        candidate.
+        action, such as append or count. An optional positional argument is explicit only when it consumes an argument.
+        Asking for an unknown destination name is a plugin error, not an absent candidate.
 
         Args:
             name: Argument-parser destination name identifying the CLI option.
@@ -96,7 +96,12 @@ class CliArguments:
         Returns:
             The explicitly supplied value, or UNSET when the option was not supplied.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        destinations = getattr(self._args, "_simplhdl_destinations", vars(self._args).keys())
+        if name not in destinations:
+            raise ValueError(f"Unknown CLI destination: {name}")
+        if name not in getattr(self._args, "_simplhdl_explicit", ()):
+            return UNSET
+        return getattr(self._args, name)
 
 
 class OptionResolution(Generic[_OptionValue]):
@@ -111,6 +116,7 @@ class OptionResolution(Generic[_OptionValue]):
         source: Source of the selected value: CLI, environment, TOML, or default; None when unset.
         is_set: Whether a value was selected.
         can_continue: Whether this resolution permits execution to continue.
+        diagnostics: Diagnostics emitted while resolving this option, after severity configuration.
     """
 
     value: _OptionValue | None
@@ -118,8 +124,14 @@ class OptionResolution(Generic[_OptionValue]):
     is_set: bool
     can_continue: bool
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(
+        self, value: _OptionValue | None, source: str | None, *, is_set: bool, diagnostics: Sequence[Diagnostic] = ()
+    ) -> None:
+        self.value = value
+        self.source = source
+        self.is_set = is_set
+        self.diagnostics = tuple(diagnostics)
+        self.can_continue = not any(item.severity in ("error", "fatal") for item in self.diagnostics)
 
 
 class InvalidOptionValue(ValueError):
@@ -137,7 +149,7 @@ class InvalidOptionValue(ValueError):
         Args:
             reason: Explanation suitable for a diagnostic.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        super().__init__(reason)
 
 
 class InvalidPluginDefaultError(RuntimeError):
@@ -159,7 +171,8 @@ class InvalidPluginDefaultError(RuntimeError):
         Args:
             option: Name of the option with the invalid default.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.option = option
+        super().__init__(f"Invalid plugin default for '{option}'")
 
 
 class OptionSourceLabels:
@@ -192,18 +205,20 @@ class OptionSourceLabels:
             env: Environment-variable name, if available.
             toml: TOML key path as separate segments, if available.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.cli = cli
+        self.env = env
+        self.toml = tuple(toml) if toml is not None else None
 
 
 class OptionResolver:
     """Optional core helper for resolving one plugin option at a time.
 
     Instances are provided through the run context. The helper applies source precedence, source-specific invalid
-    value handling, and diagnostic configuration. Its interface is a draft and is not connected to the plugin system.
+    value handling, and diagnostic configuration. Its interface remains provisional until API v1 is released.
     """
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(self, reporter: DiagnosticReporter) -> None:
+        self.reporter = reporter
 
     def resolve(
         self,
@@ -224,8 +239,9 @@ class OptionResolver:
         that did not supply the option; falsey values and None remain present candidates. A converter runs before the
         validator for CLI, environment, and TOML candidates when supplied. The plugin default is already in its final
         type and is validated without conversion. Signal expected invalid input by raising InvalidOptionValue; other
-        exceptions surface as plugin failures. Resolution stops at the first valid candidate; unused lower-priority
-        values and defaults are not validated.
+        exceptions are reported as plugin failures and re-raised with their tracebacks. The run cannot continue even if
+        a plugin catches one. Resolution stops at the first valid candidate; unused lower-priority values and defaults
+        are not validated.
 
         An invalid explicit CLI value is an error and does not fall back. Invalid environment or TOML values produce
         a warning and cause the next lower-priority source to be tried. If no valid candidate remains, a required
@@ -253,7 +269,43 @@ class OptionResolver:
         Raises:
             InvalidPluginDefaultError: If an evaluated plugin default fails validation.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        diagnostics: list[Diagnostic] = []
+        for source, candidate in (("cli", cli), ("env", env), ("toml", toml), ("default", default)):
+            if candidate is UNSET:
+                continue
+            try:
+                value = (
+                    convert(candidate) if convert is not None and source != "default" else cast(_OptionValue, candidate)
+                )
+                if validate is not None:
+                    validate(value)
+            except InvalidOptionValue as exc:
+                if source == "default":
+                    error = InvalidPluginDefaultError(name)
+                    self.reporter.emit("simplhdl.plugin_error", message=str(error), cause=error)
+                    raise error from exc
+                label: object = getattr(labels, source, None) if labels is not None else None
+                if source == "toml" and label is not None:
+                    label = ".".join(repr(part) for part in cast(Sequence[str], label))
+                identifier = "simplhdl.invalid_cli_option" if source == "cli" else "simplhdl.invalid_config_option"
+                diagnostic = self.reporter.emit(
+                    identifier, message=f"Invalid {source} value for {label or name}: {exc}"
+                )
+                diagnostics.append(diagnostic)
+                if diagnostic.severity in ("error", "fatal"):
+                    return OptionResolution(None, None, is_set=False, diagnostics=diagnostics)
+                continue
+            except DiagnosticFailure:
+                raise
+            except Exception as exc:
+                self.reporter.emit("simplhdl.plugin_error", message=f"Unexpected plugin failure: {exc}", cause=exc)
+                raise
+            return OptionResolution(value, source, is_set=True, diagnostics=diagnostics)
+        if required:
+            diagnostics.append(
+                self.reporter.emit("simplhdl.missing_required_option", message=f"Missing option '{name}'")
+            )
+        return OptionResolution(None, None, is_set=False, diagnostics=diagnostics)
 
     def check_unknown_keys(
         self,
@@ -324,6 +376,7 @@ class Diagnostic:
         message: Human-readable explanation.
         locations: Relevant model objects and source locations, when available.
         severity_note: Explanation when a requested demotion was refused, if applicable.
+        cause: Original exception for a plugin failure, including its traceback, when available. Provisional.
     """
 
     identifier: str
@@ -339,12 +392,14 @@ class Diagnostic:
         locations: Sequence[DiagnosticLocation] = (),
         *,
         severity_note: str | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         self.identifier = identifier
         self.severity = severity
         self.message = message
         self.locations = tuple(locations)
         self.severity_note = severity_note
+        self.cause = cause
 
 
 class DiagnosticLocation:
@@ -446,6 +501,7 @@ class DiagnosticReporter:
         locations: Sequence[DiagnosticLocation] = (),
         severity: str | None = None,
         allow_error_demotion: bool = False,
+        cause: BaseException | None = None,
     ) -> Diagnostic:
         """Report a registered diagnostic.
 
@@ -460,6 +516,7 @@ class DiagnosticReporter:
             locations: Relevant model objects or source locations, if available.
             severity: Severity for this occurrence before user configuration, or None for the registered default.
             allow_error_demotion: Mark an error occurrence as safe to demote when continuation is possible.
+            cause: Original exception for a failure, if available. This field is provisional.
 
         Returns:
             The structured diagnostic after applying severity configuration.
@@ -490,7 +547,7 @@ class DiagnosticReporter:
         ):
             note = f"cannot demote {base} diagnostic"
             effective = base
-        diagnostic = Diagnostic(identifier, effective, message, locations, severity_note=note)
+        diagnostic = Diagnostic(identifier, effective, message, locations, severity_note=note, cause=cause)
         self._diagnostics.append(diagnostic)
         if effective in ("error", "fatal"):
             self._failed = True
@@ -523,6 +580,10 @@ class DiagnosticRegistry:
             "simplhdl.order_override": "warning",
             "simplhdl.duplicate_reference": "warning",
             "simplhdl.unmatched_severity_override": "warning",
+            "simplhdl.invalid_cli_option": "error",
+            "simplhdl.invalid_config_option": "warning",
+            "simplhdl.missing_required_option": "fatal",
+            "simplhdl.invalid_plugin_config": "fatal",
         }
 
     def register(self, identifier: str, *, default_severity: str) -> None:
@@ -558,9 +619,10 @@ class RunContext:
     The core creates the run context before loading plugins, so diagnostics can be reported before a project exists.
     It is run-scoped rather than a global singleton. The core passes it explicitly to run-scoped execution hooks.
     Diagnostic registration receives the registry directly. MCP extension registration is a separate server-startup
-    hook and does not receive a per-run context. TOML plugin configuration is not yet implemented; the planned core
-    configuration will explicitly pass each plugin's section to its run-scoped
-    hooks alongside the run context. A missing section is an empty mapping; the plugin interprets and validates its own
+    hook and does not receive a per-run context. The core passes each plugin's TOML section to its run-scoped hooks.
+    The provisional syntax uses [plugins.<role>.<registered-name>], with role parser, generator, or flow; quote names
+    containing dots. SIMPLHDL_CONFIG selects the file. It is loaded on first use by a v1 plugin, once per run; each
+    hook receives a detached section. A missing section is an empty mapping; the plugin interprets and validates its own
     options. When a setting is available from multiple sources, precedence is an explicit command-line option,
     environment variable, TOML configuration, then plugin default. A command-line parser's default is not an explicit
     option. An invalid explicit command-line value is an error and does not automatically fall back. Each plugin decides
@@ -604,6 +666,8 @@ class RunContext:
         self.diagnostics = DiagnosticReporter(
             self.diagnostic_registry, sink=sink, severity_overrides=severity_overrides
         )
+        self.options = OptionResolver(self.diagnostics)
+        self._plugin_config: dict[str, dict[str, dict[str, object]]] | None = None
 
     def check_diagnostics(self) -> None:
         """Stop execution if any effective error or fatal diagnostic has been emitted."""
