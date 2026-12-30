@@ -1,8 +1,8 @@
 """Draft plugin API v1.
 
-This module describes a proposed interface under incremental implementation. The lifecycle, diagnostics, and managed
-project settings are connected; other operations may still raise NotImplementedError. Names and signatures can change
-before API v1 is released.
+This module describes a proposed interface under incremental implementation. The lifecycle, diagnostics, managed
+project settings, and provisional file-type operations are connected; other operations may still raise
+NotImplementedError. Names and signatures can change before API v1 is released.
 Plugins select an API version through their imports and declare compatible SimplHDL
 package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
 separate plugin API-version field is not required.
@@ -14,7 +14,10 @@ from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Sequence, Set
 from contextlib import AbstractContextManager
 from pathlib import Path
+from types import MappingProxyType
 from typing import Generic, TypeVar
+
+from ._values import detached, property_entries
 
 __all__ = [
     "CliArguments",
@@ -24,6 +27,7 @@ __all__ = [
     "DiagnosticReporter",
     "DiagnosticRegistry",
     "EditSession",
+    "FileProperty",
     "FileReference",
     "FileType",
     "FileTypeRegistry",
@@ -593,6 +597,7 @@ class RunContext:
         severity_overrides: Mapping[str, str] | None = None,
     ) -> None:
         self.cli = CliArguments(args or Namespace())
+        self.file_types = FileTypeRegistry()
         self.diagnostic_registry = DiagnosticRegistry()
         self.diagnostics = DiagnosticReporter(
             self.diagnostic_registry, sink=sink, severity_overrides=severity_overrides
@@ -807,6 +812,23 @@ class Fileset:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
 
+class FileProperty:
+    """Provisional property definition, with a detached default and compilation relevance.
+
+    Defaults use the same provisional built-in value types and detached-on-write/read policy as project settings.
+    The declaration syntax is not an approved or released contract.
+    """
+
+    def __init__(self, default: object, *, affects_compilation: bool = False) -> None:
+        self._default = detached(default)
+        self.affects_compilation = bool(affects_compilation)
+
+    @property
+    def default(self) -> object:
+        """Return a detached copy of the default value."""
+        return detached(self._default)
+
+
 class FileType:
     """A file type identified by a registered name.
 
@@ -823,11 +845,12 @@ class FileType:
         name: Registered type identifier.
         parents: More general registered type identifiers.
         default_usage: Default usages for files of this type.
+        properties: Property definitions declared directly on this type, or effective definitions when returned by get.
     """
 
     name: str
-    parents: Collection[str]
-    default_usage: Collection[str]
+    parents: tuple[str, ...]
+    default_usage: Collection[str] | None
 
     def __init__(
         self,
@@ -835,6 +858,7 @@ class FileType:
         *,
         parents: Collection[str] = (),
         default_usage: Collection[str] | None = None,
+        properties: Mapping[str, FileProperty] | None = None,
     ) -> None:
         """Define a draft file type.
 
@@ -842,12 +866,29 @@ class FileType:
             name: Type identifier to register.
             parents: More general type identifiers, if any.
             default_usage: Non-empty override, or None to inherit the parent default or use the base default.
+            properties: Optional mapping of property names to provisional definitions.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.name = str.__str__(name)
+        self.parents = tuple(str.__str__(parent) for parent in parents)
+        self.default_usage = None if default_usage is None else frozenset(str.__str__(item) for item in default_usage)
+        if self.default_usage is not None and not self.default_usage:
+            raise ValueError("File type usage must not be empty")
+        self.properties = MappingProxyType(
+            {
+                key: FileProperty(value.default, affects_compilation=value.affects_compilation)
+                for key, value in property_entries(properties or {}).items()
+            }
+        )
 
 
 class FileTypeRegistry:
     """Core-managed registration and discovery of file types.
+
+    Types are registered in a run's core-managed registry, with core type identifiers based on their existing class
+    names in lowercase, such as ``hdlfile`` and ``systemverilogfile``. Register parent types before specializations.
+    The provisional multiple-parent rule takes the first parent's usage and the first definition of a property, unless
+    the child overrides it. Parent order is the supplied iteration order. Registration copies definitions and default
+    values, and get returns detached effective definitions. This is not a released contract.
 
     User configuration can alter default extension mappings and resolve competing default claims before mappings are
     activated. Each effective extension maps to one canonical type; unresolved conflicts are errors. Different-length
@@ -858,16 +899,85 @@ class FileTypeRegistry:
     """
 
     def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        from ...project import files as core_files
 
-    def register(self, file_type: FileType, *, extensions: Sequence[str]) -> None:
-        """Register a file type and its default extensions.
+        self._types: dict[str, FileType] = {}
+        self._core_classes: dict[str, type] = {}
+        classes = [
+            cls
+            for cls in vars(core_files).values()
+            if isinstance(cls, type) and issubclass(cls, core_files.File) and cls is not core_files.UnknownFile
+        ]
+        for cls in classes:
+            name = cls.__name__.lower()
+            parents = tuple(base.__name__.lower() for base in cls.__bases__ if base in classes)
+            usage = cls.__dict__.get("_default_usedin")
+            properties = {}
+            if "_default_encrypt" in cls.__dict__:
+                properties["encrypt"] = FileProperty(cls.__dict__["_default_encrypt"])
+            if "_default_scope" in cls.__dict__:
+                properties["scope"] = FileProperty(cls.__dict__["_default_scope"], affects_compilation=True)
+            self.register(FileType(name, parents=parents, default_usage=usage, properties=properties))
+            self._core_classes[name] = cls
+
+    def register(self, file_type: FileType, *, extensions: Sequence[str] = ()) -> None:
+        """Register a file type; extension mappings are not yet implemented.
 
         Args:
             file_type: Type to register.
-            extensions: Default filename suffixes associated with the type.
+            extensions: Reserved for future default filename suffix mappings; currently must be empty.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        if extensions:
+            raise NotImplementedError("Extension mapping is not implemented")
+        name = str.__str__(file_type.name)
+        parents = tuple(str.__str__(parent) for parent in file_type.parents)
+        if not name or name in self._types:
+            raise ValueError(f"Duplicate or invalid file type: {name}")
+        if any(parent not in self._types for parent in parents):
+            raise ValueError(f"Unregistered parent of file type: {name}")
+        self._types[name] = FileType(
+            name,
+            parents=parents,
+            default_usage=file_type.default_usage,
+            properties=file_type.properties,
+        )
+
+    def get(self, name: str) -> FileType:
+        """Return an effective, detached type definition; first declared parent wins conflicts.
+
+        This provisional conflict policy and the property declaration syntax are subject to review.
+        """
+        name = str.__str__(name)
+        definition = self._types[name]
+        properties: dict[str, FileProperty] = {}
+        for parent in reversed(definition.parents):
+            properties.update(self.get(parent).properties)
+        properties.update(definition.properties)
+        return FileType(name, parents=definition.parents, default_usage=self.default_usage(name), properties=properties)
+
+    def default_usage(self, name: str | None) -> frozenset[str]:
+        """Return the non-empty effective usage for a type or unknown."""
+        if name is None:
+            return frozenset(("simulation", "implementation"))
+        definition = self._types[str.__str__(name)]
+        if definition.default_usage is not None:
+            return frozenset(definition.default_usage)
+        if definition.parents:
+            return self.default_usage(definition.parents[0])
+        return self.default_usage(None)
+
+    def defaults(self, name: str | None) -> dict[str, object]:
+        """Return detached effective property defaults for a type or unknown."""
+        return {} if name is None else {key: value.default for key, value in self.get(name).properties.items()}
+
+    def _core_class(self, name: str):
+        if name in self._core_classes:
+            return self._core_classes[name]
+        for parent in self._types[name].parents:
+            result = self._core_class(parent)
+            if result is not None:
+                return result
+        return None
 
     def detect(self, path: str | Path) -> str | None:
         """Find a registered type using the effective user-configured extension mapping.
@@ -897,7 +1007,10 @@ class FileTypeRegistry:
         Returns:
             Whether the type is the specified type or a specialization of it.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        file_type, parent = str.__str__(file_type), str.__str__(parent)
+        if file_type not in self._types or parent not in self._types:
+            return False
+        return file_type == parent or any(self.is_kind_of(item, parent) for item in self._types[file_type].parents)
 
 
 class FlowInfo:
