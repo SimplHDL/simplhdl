@@ -323,3 +323,35 @@ def test_legacy_generator_dispatch_excludes_concurrent_v1_readers(tmp_path, monk
         state["pool"] = pool
         assert main() is None
     assert state["observed"] == "complete"
+
+
+def test_target_preserves_deferred_validation_mode(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_target("smoke", flow="test", cwd=tmp_path)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit() as edit:
+                project.defines["ready"] = True
+            results.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert project.defines["ready"] is True
+
+    spec = install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "--defer-model-validation", "run", "-t", "smoke"]
+    )
+    assert main() is None
+    assert results == [None]

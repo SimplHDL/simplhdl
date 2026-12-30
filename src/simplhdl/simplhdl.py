@@ -132,7 +132,7 @@ class Simplhdl:
             flow_args = self.args.flow_args
             if flow_args and flow_args[0] == "--":
                 flow_args = flow_args[1:]
-            global_names = ("projectspec", "outputdir", "verbose", "diagnostic_severity")
+            global_names = ("projectspec", "outputdir", "verbose", "diagnostic_severity", "defer_model_validation")
             namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
             args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
             for name in global_names:
