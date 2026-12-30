@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 try:
     from importlib.resources import files as resources_files
 except ImportError:
@@ -11,7 +13,8 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
 from simplhdl import Project, FileOrder, FilesetOrder
-from simplhdl.plugin import FlowTools, ImplementationFlow
+from simplhdl.api.v1 import Flow, FlowInfo
+from simplhdl.plugin import FlowTools, GeneratorError, ImplementationFlow
 from simplhdl.project.files import (
     EdifFile,
     HdlSearchPath,
@@ -40,7 +43,35 @@ from .resources.templates import quartus as templates
 logger = logging.getLogger(__name__)
 
 
-class QuartusFlow(ImplementationFlow):
+def _invoke_quartus(command, *, project_view=None, legacy_files=(), builddir=None, runner=sh, **options):
+    """Guard plugin-owned staged inputs around a vendor tool invocation."""
+    from .staging import check_tool_workspaces, record_tool_outputs, tool_workspaces
+
+    if project_view is None:
+        # A legacy caller without the shared view cannot identify declared sources.
+        # Continue only when there are no staged Quartus ownership records.
+        for file in legacy_files:
+            path = file.path
+            if not path.is_absolute():
+                path = builddir / path
+            markers = (path.parent / f".{name}.owner.json" for name in (path.name, f"{path.name}.zip"))
+            if any(marker.exists() or marker.is_symlink() for marker in markers):
+                raise GeneratorError("Cannot safely run Quartus staging without the shared project view")
+        return runner(command, **options)
+    source_paths = {reference.path.resolve() for reference in project_view.files(view="source")}
+    ip_files = [
+        *project_view.files(usage="implementation", file_type="quartusipfile"),
+        *project_view.files(usage="implementation", file_type="quartusqsysfile"),
+    ]
+    workspaces = tool_workspaces(ip_files, source_paths)
+    check_tool_workspaces(workspaces, source_paths)
+    result = runner(command, **options)
+    for owner, source in workspaces:
+        record_tool_outputs(owner, source, source_paths)
+    return result
+
+
+class LegacyQuartusFlow(ImplementationFlow):
     supported_file_types = (
         HdlSearchPath,
         VerilogIncludeFile,
@@ -85,6 +116,19 @@ class QuartusFlow(ImplementationFlow):
         self.templates = templates
         self.tools.add(FlowTools.QUARTUS)
 
+    def _attach_v1_project_view(self, project_view):
+        self._quartus_project_view = project_view
+
+    def _invoke(self, command, *, runner=None, **options):
+        return _invoke_quartus(
+            command,
+            project_view=getattr(self, "_quartus_project_view", None),
+            legacy_files=self.get_files(),
+            builddir=self.builddir,
+            runner=runner or sh,
+            **options,
+        )
+
     def run(self) -> None:
         if self.args.archive:
             self.archive()
@@ -107,7 +151,7 @@ class QuartusFlow(ImplementationFlow):
         command = (
             f"quartus_sh --archive -use_file_set {fileset} -revision {name} -no_discover -output {name}.qar {name}"  # noqa
         )
-        sh(command.split(), output=True, cwd=self.builddir)
+        self._invoke(command.split(), output=True, cwd=self.builddir)
 
     def validate(self):
         if not self.project.defaultDesign.toplevels:
@@ -154,17 +198,17 @@ class QuartusFlow(ImplementationFlow):
         command = "quartus_sh -t project.tcl".split()
         self.is_tool_setup()
         if project_updated:
-            sh(command, cwd=self.builddir, output=True)
+            self._invoke(command, cwd=self.builddir, output=True)
 
     def execute(self, step: str):
         name = self.project.name
         if self.args.gui:
-            sh(["quartus", name], cwd=self.builddir)
+            self._invoke(["quartus", name], cwd=self.builddir)
             return
 
         command = f"quartus_sh -t run.tcl {step} -project {name}".split()
         logfile = self.builddir.joinpath("quartus.log")
-        sh(command, cwd=self.builddir, output=True, log=logfile)
+        self._invoke(command, cwd=self.builddir, output=True, log=logfile)
 
     def is_tool_setup(self) -> None:
         exit: bool = False
@@ -176,3 +220,86 @@ class QuartusFlow(ImplementationFlow):
             exit = True
         if exit:
             raise FileNotFoundError("Quartus is not setup correctly")
+
+
+class QuartusFlow(LegacyQuartusFlow, Flow):
+    def __init__(self, *legacy_args):
+        # Temporary compatibility for the legacy inspection flow; v1 construction is argument-free.
+        if legacy_args:
+            super().__init__(*legacy_args)
+
+    @classmethod
+    def add_arguments(cls, parser):
+        parser.add_argument(
+            "-s", "--step", choices=["project", "elaborate", "implement", "finalize", "compile"], default="compile"
+        )
+        parser.add_argument("--gui", action="store_true", help="Open project in Quartus GUI")
+        parser.add_argument("--archive", choices=["project", "project-service-request", "project-source"])
+
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
+
+    def run(self, context, config, project, info):
+        args = context.cli.args
+        builddir = info.build_dir
+
+        def invoke(command, **options):
+            return _invoke_quartus(command, project_view=project, runner=sh, **options)
+
+        if args.archive:
+            fileset = {"project": "full_db", "project-service-request": "sr", "project-source": "basic"}[args.archive]
+            invoke(
+                [
+                    "quartus_sh",
+                    "--archive",
+                    "-use_file_set",
+                    fileset,
+                    "-revision",
+                    project.name,
+                    "-no_discover",
+                    "-output",
+                    f"{project.name}.qar",
+                    project.name,
+                ],
+                output=True,
+                cwd=builddir,
+            )
+            return
+        if not project.top_levels:
+            raise ValueError("No top level specified")
+        LegacyQuartusFlow.is_tool_setup(self)
+        registry = context.file_types
+        supported = tuple(
+            cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile
+        )
+
+        def kind(reference, name):
+            return reference.file_type is not None and registry.is_kind_of(reference.file_type, name)
+
+        files = [
+            file
+            for file in project.files(usage="implementation")
+            if file.file_type is None or any(kind(file, name) for name in supported)
+        ]
+        if not project.validate_compile_plan(files).can_continue:
+            return
+        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+        updated = generate_from_template(
+            environment.get_template("project-v1.tcl.j2"),
+            builddir / "project.tcl",
+            project=project,
+            files=files,
+            kind=kind,
+        )
+        generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=project)
+        if updated:
+            invoke(["quartus_sh", "-t", "project.tcl"], cwd=builddir, output=True)
+        if args.gui:
+            invoke(["quartus", project.name], cwd=builddir)
+        else:
+            invoke(
+                ["quartus_sh", "-t", "run.tcl", args.step, "-project", project.name],
+                cwd=builddir,
+                output=True,
+                log=builddir / "quartus.log",
+            )
