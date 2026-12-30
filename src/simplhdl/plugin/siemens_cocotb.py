@@ -30,7 +30,8 @@ class SiemensCocotb:
             and not flow.is_type(file, "hdlsearchpath")
         ]
         for file in candidates:
-            if library and file.library != library:
+            file_library = file.library if file.library is not None else flow.project.default_library
+            if library and file_library != library:
                 continue
             if flow.is_type(file, "vhdlfile"):
                 pattern = rf"^\s*entity\s+{re.escape(name)}\s+is\b"
@@ -41,12 +42,20 @@ class SiemensCocotb:
                 interface = "vpi"
                 flags = re.MULTILINE
             if re.search(pattern, file.path.read_text(errors="replace"), flags):
-                matches.append(interface)
+                matches.append((file_library, interface))
         if not matches:
             raise FlowError(f"Could not find HDL entity/module '{name}'")
-        if len(set(matches)) != 1:
+        if not library:
+            default_matches = [match for match in matches if match[0] == flow.project.default_library]
+            if default_matches:
+                matches = default_matches
+        libraries = {match[0] for match in matches}
+        if len(libraries) != 1:
+            raise FlowError(f"Ambiguous HDL library for Cocotb top '{dut}'")
+        interfaces = {match[1] for match in matches}
+        if len(interfaces) != 1:
             raise FlowError(f"Ambiguous HDL language for Cocotb top '{dut}'")
-        self.interface = matches[0]
+        self.interface = next(iter(interfaces))
         self.has_verilog = any(
             flow.is_type(file, "verilogfile") or flow.is_type(file, "systemverilogfile") for file in files
         )
