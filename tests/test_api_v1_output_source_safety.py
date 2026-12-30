@@ -17,6 +17,8 @@ from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
 from simplhdl_icarus.icarusflow import IcarusFlow
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
+from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
 from simplhdl_questasim.questasim.questasimflow import QuestaSimFlow
 from simplhdl_vivado.xsim.xsimflow import XsimFlow
 
@@ -24,7 +26,7 @@ from simplhdl_vivado.xsim.xsimflow import XsimFlow
 def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("iverilog", "xvlog", "xvhdl", "xsim", "encrypt_1735"):
+    for name in ("iverilog", "xvlog", "xvhdl", "xsim", "encrypt_1735", "quartus", "quartus_sh", "quartus_dse"):
         tool = bindir / name
         tool.write_text("#!/bin/sh\nexit 0\n")
         tool.chmod(0o755)
@@ -36,7 +38,14 @@ def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
     classes = {
         "simplhdl_parser": parser,
         "jinja2": Jinja2Generator,
-        flow: {"icarus": IcarusFlow, "xsim": XsimFlow, "encrypt": EncryptFlow, "questasim": QuestaSimFlow}[flow],
+        flow: {
+            "icarus": IcarusFlow,
+            "xsim": XsimFlow,
+            "encrypt": EncryptFlow,
+            "questasim": QuestaSimFlow,
+            "quartus-dse": QuartusDseFlow,
+            "quartus-export": QuartusExportFlow,
+        }[flow],
     }
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
@@ -297,4 +306,21 @@ def test_failed_flow_construction_does_not_leave_log_handler(tmp_path, monkeypat
     before = log.read_text()
     assert "Both --inplace and --no-encrypt" in before
     logging.getLogger(__name__).warning("unrelated message after failed flow")
+    assert log.read_text() == before
+
+
+@pytest.mark.parametrize("flow", ["quartus-dse", "quartus-export"])
+def test_nested_quartus_flow_closes_log_after_cli_returns(tmp_path, monkeypatch, flow):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "other.sv").write_text("module other; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, other.sv]\n"
+    )
+    configure_cli(tmp_path, monkeypatch, flow)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", flow])
+
+    assert main() is None
+    log = tmp_path / "_build" / flow / "simplhdl.log"
+    before = log.read_text()
+    logging.getLogger(__name__).warning("unrelated message after quartus flow")
     assert log.read_text() == before
