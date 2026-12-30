@@ -582,8 +582,10 @@ def test_info_flow_encrypt_preserves_simulation_alias(tmp_path, monkeypatch, cap
 
 def test_info_flow_encrypt_includes_unknown_generator_inputs_conservatively(tmp_path, monkeypatch, capsys, caplog):
     simulation, implementation = tmp_path / "sim.sv", tmp_path / "impl.sv"
+    possible_input = tmp_path / "possible.txt"
     simulation.write_text("simulation")
     implementation.write_text("implementation")
+    possible_input.write_text("possible Generator input")
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -594,6 +596,7 @@ def test_info_flow_encrypt_includes_unknown_generator_inputs_conservatively(tmp_
                 fileset = project.add_fileset("inputs")
                 fileset.add_file(simulation, file_type="systemverilogfile", usage=["simulation"])
                 fileset.add_file(implementation, file_type="systemverilogfile", usage=["implementation"])
+                fileset.add_file(possible_input)
 
     class TestGenerator(Generator):
         def __init__(self):
@@ -613,8 +616,9 @@ def test_info_flow_encrypt_includes_unknown_generator_inputs_conservatively(tmp_
         is None
     )
     output = capsys.readouterr().out
-    assert str(implementation) in output and str(simulation) in output
+    assert str(implementation) in output and str(simulation) in output and str(possible_input) in output
     assert "conservative view" in caplog.text
+    assert "may be incomplete" in caplog.text and "possible inputs" in caplog.text
 
 
 def test_info_flow_lint_lists_project_files(tmp_path, monkeypatch, capsys):

@@ -25,7 +25,7 @@ from .plugin.flow import (
     _check_input_collisions,
     _record_flow_failure,
     _release_flow_log,
-    inspection_files,
+    inspection_selection,
 )
 from .plugin.generator import GeneratorBase, GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
@@ -183,20 +183,21 @@ class Simplhdl:
                     target_class, target_args, project, builddir / target, generate
                 )
                 generators = () if generate else GeneratorFactory.inspection_generators()
-                selected = inspection_files(
+                inspector, _ = self.inspection_snapshot(
                     project,
                     flow=target_info,
                     generators=generators,
                     include_generator_inputs=not generate,
-                    file_types=self.context.file_types,
                     flow_files=target_files,
                 )
-                flow.selected = self.project_view._references_for_core_selection(selected)
+                flow.selected = inspector.files
             else:
                 with _legacy_inspection_flow(target, target_args, project, builddir / target) as target_flow:
                     if target_flow.supported_file_types is None:
                         logger.warning(
-                            "Flow '%s' has not declared file selection; the inspection may be incomplete", target
+                            "Flow '%s' has not declared file selection; the inspection may be incomplete "
+                            "and may contain possible inputs that may not be selected by the Flow",
+                            target,
                         )
                     if generate:
                         original_args, original_cli = self.args, self.context.cli
@@ -213,14 +214,13 @@ class Simplhdl:
                             self.args, self.context.cli = original_args, original_cli
                     else:
                         generators = GeneratorFactory.inspection_generators()
-                    selected = inspection_files(
+                    inspector, _ = self.inspection_snapshot(
                         project,
                         flow=target_flow,
                         generators=generators,
                         include_generator_inputs=not generate,
-                        file_types=self.context.file_types,
                     )
-                    flow.selected = self.project_view._references_for_core_selection(selected)
+                    flow.selected = inspector.files
         elif generate:
             self.run_v1_generators(project, builddir, info)
         config = plugin_config(self.context, "flow", "info")
@@ -314,6 +314,24 @@ class Simplhdl:
             return info, self.v1_flow_inspection_files(flow_class, info)
         finally:
             self.args, self.context.cli = original_args, original_cli
+
+    def inspection_snapshot(
+        self, project, *, flow=None, generators=(), include_generator_inputs=False, flow_files=None
+    ):
+        """Capture the normal inspection selection as public model references."""
+        from .api.v1.inspection import Inspector
+
+        selected, complete = inspection_selection(
+            project,
+            flow=flow,
+            generators=generators,
+            include_generator_inputs=include_generator_inputs,
+            file_types=self.context.file_types,
+            flow_files=flow_files,
+        )
+        # Retain the temporary core selection for existing legacy consumers.
+        project._inspection_selection = (selected, complete)
+        return Inspector(self.project_view, files=self.project_view._references_for_core_selection(selected)), complete
 
     def v1_flow_inspection_files(self, flow_class, info):
         """Adapt an optional public, side-effect-free v1 Flow selector for core inspection."""

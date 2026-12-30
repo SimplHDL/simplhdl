@@ -10,8 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import networkx as nx
+from rich.cells import cell_len
 from rich.console import Console
+from rich.segment import Segments
 from rich.style import Style
+from rich.text import Text
 from rich.tree import Tree
 
 from ...utils import same_path
@@ -27,14 +30,21 @@ class Inspector:
 
     Selection membership is captured at construction; the references remain live model objects. Model edits do not
     occur during rendering. The plotting methods write ``files.png`` and ``filesets.png`` in the supplied directory.
+    Callers may supply known output paths that graph rendering must not overwrite via ``protected_outputs``.
     """
 
     def __init__(
-        self, project: Project, *, files: Sequence[FileReference] | None = None, console: Console | None = None
+        self,
+        project: Project,
+        *,
+        files: Sequence[FileReference] | None = None,
+        console: Console | None = None,
+        protected_outputs: Sequence[str | Path] = (),
     ):
         self.project = project
         self.files = tuple(project.files() if files is None else files)
         self.console = console if console is not None else Console()
+        self.protected_outputs = tuple(Path(path) for path in protected_outputs)
         self.styles = {
             "fileset": Style(color="color(4)", reverse=True),
             "implementation": Style(color="color(2)"),
@@ -46,12 +56,12 @@ class Inspector:
         """Print selected active File References in their given order."""
         for file in self.files:
             suffix = " (generated)" if file.generated else ""
-            self.console.print(f"{file.path}{suffix}")
+            self.console.print(Text(f"{file.path}{suffix}"), no_wrap=True, overflow="ignore", crop=False)
 
     def print_source_files(self) -> None:
         """Print all original declarations, independently of the active-reference selection."""
         for file in self.project.files(view="source"):
-            self.console.print(str(file.path))
+            self.console.print(Text(str(file.path)), no_wrap=True, overflow="ignore", crop=False)
 
     def print_source_view(self, *, force: bool = False) -> None:
         """Label and print original declarations when they differ from active references or are requested."""
@@ -74,13 +84,13 @@ class Inspector:
         """Print the project's named hook commands."""
         self.console.print("HOOKS:")
         for name, value in self.project.hooks.items():
-            self.console.print(f"  - {name}: {list(value)}")
+            self.console.print(Text(f"  - {name}: {list(value)}"))
 
     def print_libraries(self) -> None:
         """Print the project's library names."""
         self.console.print("LIBRARIES:")
         for library in self.project.libraries:
-            self.console.print(f"  - {library.name}")
+            self.console.print(Text(f"  - {library.name}"))
 
     def print_info(self, output_dir: str | Path | None = None, *, force_source: bool = False) -> None:
         """Print project metadata and selected Filesets, optionally writing their graphs.
@@ -89,14 +99,14 @@ class Inspector:
         True. Only public Project Model queries are used; calling this method does not run a Flow or Generator.
         """
         self.console.print("PROJECTNAME")
-        self.console.print(f"  - {self.project.name}")
+        self.console.print(Text(f"  - {self.project.name}"))
         self.console.print()
         self.console.print("PART")
-        self.console.print(f"  - {self.project.part}")
+        self.console.print(Text(f"  - {self.project.part}"))
         self.console.print()
         self.console.print("TOPLEVELS")
         for top in self.project.top_levels:
-            self.console.print(f"  - {top}")
+            self.console.print(Text(f"  - {top}"))
         for heading, values in (
             ("PLUSARGS", self.project.plusargs),
             ("DEFINES", self.project.defines),
@@ -106,14 +116,16 @@ class Inspector:
             self.console.print()
             self.console.print(heading)
             for name, value in values.items():
-                self.console.print(f"  - {name}: {value}")
+                self.console.print(Text(f"  - {name}: {value}"))
         self.console.print()
         self.print_hooks()
         self.console.print()
         self.console.print("RESOURCES")
         for library in self.project.libraries:
             if library.external:
-                self.console.print(f"  - {library.name}: {library.path}")
+                self.console.print(
+                    Text(f"  - {library.name}: {library.path}"), no_wrap=True, overflow="ignore", crop=False
+                )
         self.console.print()
         self.print_libraries()
         self.console.print()
@@ -132,14 +144,21 @@ class Inspector:
         filesets = self.project.filesets()
         children = {dep for fileset in filesets for dep in fileset.dependencies}
         visited: set[Fileset] = set()
+        width = self.console.width
 
-        def append(fileset: Fileset, parent: Tree) -> None:
+        def append(fileset: Fileset, parent: Tree, depth: int) -> None:
+            nonlocal width
             if fileset in visited:
-                parent.add(f"{fileset.name} (shared)")
+                label = f"{fileset.name} (shared)"
+                width = max(width, 4 * depth + cell_len(label))
+                parent.add(Text(label))
                 return
             visited.add(fileset)
             library = fileset.library if fileset.library is not None else self.project.default_library
-            node = parent.add(f"[bold]{fileset.name}[/bold] ({library})", style=self.styles["fileset"])
+            label = Text(str(fileset.name), style="bold")
+            label.append(f" ({library})")
+            width = max(width, 4 * depth + cell_len(label.plain))
+            node = parent.add(label, style=self.styles["fileset"])
             for file in self.files:
                 if file.fileset != fileset:
                     continue
@@ -150,14 +169,18 @@ class Inspector:
                 else:
                     style = self.styles["file"]
                 suffix = " (generated)" if file.generated else ""
-                node.add(f"{file.path}{suffix}", style=style)
+                label = f"{file.path}{suffix}"
+                width = max(width, 4 * (depth + 1) + cell_len(label))
+                node.add(Text(label), style=style)
             for dependency in fileset.dependencies:
-                append(dependency, node)
+                append(dependency, node, depth + 1)
 
         for fileset in filesets:
             if fileset not in children:
-                append(fileset, tree)
-        self.console.print(tree)
+                append(fileset, tree, 1)
+        # Rich's tree renderer otherwise folds labels at the console width, inserting newlines into paths.
+        rendered = self.console.render(tree, self.console.options.update(width=width))
+        self.console.print(Segments(rendered), crop=False)
 
     def graph_files(self, output_dir: str | Path) -> None:
         """Write a graph of the selected active references and their selected dependencies."""
@@ -226,9 +249,12 @@ class Inspector:
 
     def _check_graph_destinations(self, output_dir: str | Path, names: tuple[str, ...]) -> None:
         references = [file for view in ("source", "active") for file in self.project.files(view=view)]
-        for name in names:
-            destination = Path(output_dir) / name
+        destinations = [Path(output_dir) / name for name in names]
+        for index, destination in enumerate(destinations):
             for reference in references:
                 source = reference.path
                 if same_path(destination, source):
                     raise ValueError(f"Graph output '{destination}' would overwrite a project input '{source}'")
+            for other in (*self.protected_outputs, *destinations[:index]):
+                if same_path(destination, other):
+                    raise ValueError(f"Graph output '{destination}' would overwrite output '{other}'")

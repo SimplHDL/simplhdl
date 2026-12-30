@@ -62,7 +62,7 @@ class EncryptFlow(Flow):
             logger.error("encrypt_1735: not found in PATH")
             raise FileNotFoundError("Quartus is not setup correctly")
         if args.info:
-            Inspector(project).print_info(info.build_dir)
+            Inspector(project, protected_outputs=[info.build_dir / "simplhdl.log"]).print_info(info.build_dir)
             return
         outputdir = args.outdir or info.build_dir
         outputdir.mkdir(parents=True, exist_ok=True)

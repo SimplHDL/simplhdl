@@ -55,6 +55,56 @@ def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
     monkeypatch.setattr(CoreProject, "_instance", None)
 
 
+@pytest.mark.parametrize("graph_name", ["files.png", "filesets.png"])
+@pytest.mark.parametrize("alias", ["dangling-symlink", "symlink", "hardlink"])
+def test_questasim_info_rejects_graph_aliasing_flow_log(tmp_path, monkeypatch, capsys, graph_name, alias):
+    build = tmp_path / "_build/questasim"
+    build.mkdir(parents=True)
+    log = build / "simplhdl.log"
+    graph = build / graph_name
+    if alias != "dangling-symlink":
+        log.write_text("old log\n")
+    if alias == "hardlink":
+        os.link(log, graph)
+    else:
+        graph.symlink_to(log.name)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    configure_cli(tmp_path, monkeypatch, "questasim")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "questasim", "--info"])
+
+    assert main() == 1
+    error = capsys.readouterr().err.lower()
+    assert "graph" in error and "simplhdl.log" in error
+    assert not log.read_bytes().startswith(b"\x89PNG")
+    assert not (build / ("filesets.png" if graph_name == "files.png" else "files.png")).exists()
+
+
+@pytest.mark.parametrize("alias", ["dangling-symlink", "symlink", "hardlink"])
+def test_questasim_info_rejects_aliasing_graph_destinations(tmp_path, monkeypatch, capsys, alias):
+    build = tmp_path / "_build/questasim"
+    build.mkdir(parents=True)
+    first, second = build / "files.png", build / "filesets.png"
+    if alias != "dangling-symlink":
+        first.write_text("previous output\n")
+    if alias == "hardlink":
+        os.link(first, second)
+    else:
+        second.symlink_to(first.name)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    configure_cli(tmp_path, monkeypatch, "questasim")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "questasim", "--info"])
+
+    assert main() == 1
+    error = capsys.readouterr().err.lower()
+    assert "files.png" in error and "filesets.png" in error
+    if alias == "dangling-symlink":
+        assert not first.exists() and second.is_symlink()
+    else:
+        assert first.read_text() == second.read_text() == "previous output\n"
+
+
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 @pytest.mark.parametrize("name", ["simplhdl_iverilog_dump.v", "Makefile", "cmds.f", "sources.mk"])
 def test_icarus_rejects_template_output_overwriting_declared_source(tmp_path, monkeypatch, capsys, alias, name):
