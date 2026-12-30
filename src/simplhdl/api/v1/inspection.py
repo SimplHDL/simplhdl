@@ -25,11 +25,15 @@ if TYPE_CHECKING:
     from . import FileReference, Fileset, Project
 
 
+_GRAPH_NAMES = ("files.png", "filesets.png")
+
+
 class Inspector:
     """Render a Project or a selected set of its active references.
 
     Selection membership is captured at construction; the references remain live model objects. Model edits do not
     occur during rendering. The plotting methods write ``files.png`` and ``filesets.png`` in the supplied directory.
+    Each graph destination must be distinct from the other standard graph destination, even when writing only one.
     Callers may supply known output paths that graph rendering must not overwrite via ``protected_outputs``.
     """
 
@@ -249,11 +253,12 @@ class Inspector:
     def _check_graph_destinations(self, output_dir: str | Path, names: tuple[str, ...]) -> None:
         references = [file for view in ("source", "active") for file in self.project.files(view=view)]
         destinations = [Path(output_dir) / name for name in names]
-        for index, destination in enumerate(destinations):
+        for destination in destinations:
             for reference in references:
                 source = reference.path
                 if same_path(destination, source):
                     raise ValueError(f"Graph output '{destination}' would overwrite a project input '{source}'")
-            for other in (*self.protected_outputs, *destinations[:index]):
+            other_graphs = (Path(output_dir) / name for name in _GRAPH_NAMES if name != destination.name)
+            for other in (*self.protected_outputs, *other_graphs):
                 if same_path(destination, other):
                     raise ValueError(f"Graph output '{destination}' would overwrite output '{other}'")
