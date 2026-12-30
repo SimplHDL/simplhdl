@@ -71,6 +71,45 @@ def _invoke_quartus(command, *, project_view=None, legacy_files=(), builddir=Non
     return result
 
 
+def prepare_quartus_project(context, project, builddir, *, path_for=None):
+    """Generate a Quartus project from the shared model before invoking a workflow."""
+    if not project.top_levels:
+        raise ValueError("No top level specified")
+    LegacyQuartusFlow.is_tool_setup(None)
+    registry = context.file_types
+    supported = tuple(cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile)
+
+    def kind(reference, name):
+        return reference.file_type is not None and registry.is_kind_of(reference.file_type, name)
+
+    files = [
+        file
+        for file in project.files(usage="implementation")
+        if file.file_type is None or any(kind(file, name) for name in supported)
+    ]
+    if not project.validate_compile_plan(files).can_continue:
+        return False
+    if path_for is not None:
+
+        class FileForProject:
+            def __init__(self, reference):
+                self.reference = reference
+                self.path = path_for(reference)
+
+            def __getattr__(self, name):
+                return getattr(self.reference, name)
+
+        files = [FileForProject(file) for file in files]
+    environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+    updated = generate_from_template(
+        environment.get_template("project-v1.tcl.j2"), builddir / "project.tcl", project=project, files=files, kind=kind
+    )
+    generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=project)
+    if updated:
+        _invoke_quartus(["quartus_sh", "-t", "project.tcl"], project_view=project, cwd=builddir, output=True)
+    return True
+
+
 class LegacyQuartusFlow(ImplementationFlow):
     supported_file_types = (
         HdlSearchPath,
@@ -265,35 +304,8 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
                 cwd=builddir,
             )
             return
-        if not project.top_levels:
-            raise ValueError("No top level specified")
-        LegacyQuartusFlow.is_tool_setup(self)
-        registry = context.file_types
-        supported = tuple(
-            cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile
-        )
-
-        def kind(reference, name):
-            return reference.file_type is not None and registry.is_kind_of(reference.file_type, name)
-
-        files = [
-            file
-            for file in project.files(usage="implementation")
-            if file.file_type is None or any(kind(file, name) for name in supported)
-        ]
-        if not project.validate_compile_plan(files).can_continue:
+        if not prepare_quartus_project(context, project, builddir):
             return
-        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
-        updated = generate_from_template(
-            environment.get_template("project-v1.tcl.j2"),
-            builddir / "project.tcl",
-            project=project,
-            files=files,
-            kind=kind,
-        )
-        generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=project)
-        if updated:
-            invoke(["quartus_sh", "-t", "project.tcl"], cwd=builddir, output=True)
         if args.gui:
             invoke(["quartus", project.name], cwd=builddir)
         else:

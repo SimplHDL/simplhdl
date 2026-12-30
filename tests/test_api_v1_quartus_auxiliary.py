@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import sys
+import os
+import subprocess
+from importlib.metadata import EntryPoint
+from zipfile import ZipFile
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import FileType, Generator, Parser
+from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserFactory
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
+from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+
+
+def test_dse_uses_generator_edits_and_specialized_type_in_shared_model(tmp_path, monkeypatch):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "top.custom"
+    source.write_text("module top; endmodule\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "{name}" "$*" >> "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class ModelParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("test.hdl", parents=["systemverilogfile"]))
+            with project.edit():
+                project.name = "demo"
+                project.part = "part"
+                project.top_levels = ["top"]
+                project.add_fileset("inputs", library="custom").add_file(source, file_type="test.hdl")
+
+    class Settings(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with project.edit():
+                project.defines["GENERATED"] = "1"
+
+    classes = {"parser": ModelParser, "settings": Settings, "quartus-dse": QuartusDseFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-dse", "--num-seeds", "3"],
+    )
+
+    assert main() is None
+    tcl = (tmp_path / "build/quartus-dse/project.tcl").read_text()
+    assert f'SYSTEMVERILOG_FILE "{source}"' in tcl
+    assert "-library custom" in tcl
+    assert 'VERILOG_MACRO "GENERATED=1"' in tcl
+    assert "quartus_dse --num-seeds 3 demo" in calls.read_text()
+
+
+def test_dse_refuses_incomplete_compile_plan_before_vendor_tools(tmp_path, monkeypatch):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    predecessor = tmp_path / "simulation.sv"
+    predecessor.write_text("package p; endpackage\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class ModelParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.name = "demo"
+                project.part = "part"
+                project.top_levels = ["top"]
+                project.add_fileset("inputs").add_file(predecessor, usage="simulation")
+
+    class Output(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            source = project.files()[0]
+            output = generator_dir / "top.sv"
+            output.write_text("module top; endmodule\n")
+            with project.edit():
+                project.add_generated_file(
+                    output,
+                    file_type="systemverilogfile",
+                    fileset=source.fileset,
+                    usage="implementation",
+                    after=[source],
+                )
+
+    classes = {"parser": ModelParser, "output": Output, "quartus-dse": QuartusDseFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-dse"]
+    )
+
+    assert main() == 1
+    assert not calls.exists()
+
+
+def test_export_refuses_unowned_copy_without_touching_source(tmp_path, monkeypatch):
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    (tmp_path / "constraints.sdc").write_text("# constraints\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, constraints.sdc]\n")
+    destination = tmp_path / "build/quartus-export/src/top.sv"
+    destination.parent.mkdir(parents=True)
+    destination.write_text("user data")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    classes = {"parser": SimplHdlParser, "quartus-export": QuartusExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"]
+    )
+
+    assert main() == 1
+    assert destination.read_text() == "user data"
+    assert source.read_text() == "module top; endmodule\n"
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("structure, exported", [("flat", "top.sv"), ("hierarchy", "hdl/top.sv")])
+def test_export_cli_archives_model_inputs_and_refreshes_on_repeat(tmp_path, structure, exported):
+    (tmp_path / "hdl").mkdir()
+    source = tmp_path / "hdl/top.sv"
+    source.write_text("module top; endmodule\n")
+    (tmp_path / "timing.sdc").write_text("# timing\n")
+    ip = tmp_path / "core.ip"
+    ip.write_text("original IP")
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core/input.hex").write_text("related input")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        "defines: {TEST: 7}\nfiles: [hdl/top.sv, timing.sdc, core.ip]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(tmp_path / "build"),
+        "quartus-export",
+        "--structure",
+        structure,
+    ]
+    for content in ("module top; endmodule\n", "module top; wire x; endmodule\n"):
+        source.write_text(content)
+        result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        with ZipFile(tmp_path / "build/quartus-export/demo.zip") as archive:
+            assert archive.read(f"demo/src/{exported}").decode() == content
+            tcl = archive.read("demo/project.tcl").decode()
+            assert f'SYSTEMVERILOG_FILE "src/{exported}"' in tcl
+            assert 'VERILOG_MACRO "TEST=7"' in tcl
+            assert 'IP_FILE "quartus_generator/ips/core.ip"' in tcl
+            assert archive.read("demo/quartus_generator/ips/core/input.hex") == b"related input"
+        assert ip.read_text() == "original IP"
+        assert (tmp_path / "core/input.hex").read_text() == "related input"
+
+
+@pytest.mark.parametrize("name", ["project.tcl", "run.tcl", "quartus.log", "demo.zip"])
+def test_export_cli_refuses_unowned_flow_outputs(tmp_path, name):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    build = tmp_path / "build/quartus-export"
+    build.mkdir(parents=True)
+    unowned = build / name
+    unowned.write_text("user data")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for toolname in ("quartus_sh", "quartus"):
+        tool = bindir / toolname
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert unowned.read_text() == "user data"
+    assert not calls.exists()
+
+
+@pytest.mark.parametrize("flow", ["quartus-dse", "quartus-export"])
+def test_named_target_runs_auxiliary_flow_in_spec_working_context(tmp_path, flow):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "top.sv").write_text("module top; endmodule\n")
+    options = (
+        '--num-seeds 4 --dse-file local.dse --dse-args="--effort high"'
+        if flow == "quartus-dse"
+        else "-o result.zip -s flat"
+    )
+    spec = project_dir / "project.yml"
+    spec.write_text(
+        f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n"
+        f"targets: {{smoke: '{flow} {options}'}}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s %s\\n" "{name}" "$*" >> "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "run",
+            "-t",
+            "smoke",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    if flow == "quartus-dse":
+        assert "quartus_dse --effort high --num-seeds 4 --use-dse-file local.dse demo" in calls.read_text()
+    else:
+        with ZipFile(project_dir / "result.zip") as archive:
+            assert archive.read("result/src/top.sv") == b"module top; endmodule\n"
+
+
+@pytest.mark.parametrize("flow", ["quartus-dse", "quartus-export"])
+def test_auxiliary_flow_info_still_lists_inputs(tmp_path, flow):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    env = os.environ.copy()
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "info",
+            "--flow",
+            flow,
+            "--files",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "top.sv" in result.stdout.replace("\n", "")
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_dse_does_not_overwrite_unowned_or_declared_project_script(tmp_path, declared):
+    build = tmp_path / "build/quartus-dse"
+    build.mkdir(parents=True)
+    script = build / "project.tcl"
+    script.write_text("user data")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    files = f"[top.sv, {script}]" if declared else "[top.sv]"
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: {files}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-dse"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert script.read_text() == "user data"
+    assert not calls.exists()
+
+
+def test_export_rejects_flat_name_collisions(tmp_path):
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "top.sv").write_text(folder)
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [a/top.sv, b/top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "quartus-export",
+            "--structure",
+            "flat",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert not calls.exists()
+    assert (tmp_path / "a/top.sv").read_text() == "a"
+    assert (tmp_path / "b/top.sv").read_text() == "b"
+
+
+def test_export_rejects_archive_over_declared_source(tmp_path):
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked" > "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "quartus-export",
+            "--output",
+            str(source),
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert source.read_text() == "module top; endmodule\n"
+    assert not calls.exists()
