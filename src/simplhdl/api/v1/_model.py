@@ -5,7 +5,9 @@ Unsupported operations fail explicitly; this is not a second model or a legacy A
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
@@ -21,6 +23,79 @@ class _EditSession(EditSession):
     @property
     def result(self):
         return self._result
+
+
+class _Settings(MutableMapping[str, object]):
+    """Edit-guarded view of a setting category in the shared core model."""
+
+    @staticmethod
+    def _detached(value):
+        # Arbitrary copy hooks can return the original object or retain references
+        # into it. Only copy graphs whose built-in types have known semantics.
+        seen = set()
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            kind = type(item)
+            if kind in (type(None), bool, int, float, complex, str, bytes, bytearray):
+                continue
+            if kind is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif kind in (list, tuple, set, frozenset):
+                pending.extend(item)
+            else:
+                raise ProjectError(f"Cannot safely detach project setting value of type {kind.__name__}")
+        return deepcopy(value)
+
+    def __init__(self, project, settings):
+        self._project = project
+        self._settings = settings
+
+    def _entries(self):
+        # Legacy plugins can still insert a str subclass directly. Compare its
+        # underlying text without invoking mutable hash or equality overrides.
+        entries = {}
+        for key, value in self._settings.items():
+            name = str.__str__(key)
+            if name in entries:
+                raise ProjectError(f"Cannot faithfully represent duplicate project setting name {name!r}")
+            entries[name] = value
+        return entries
+
+    def _canonicalize_names(self, entries):
+        if any(type(key) is not str for key in self._settings):
+            self._settings.clear()
+            self._settings.update(entries)
+
+    def __getitem__(self, key):
+        return self._detached(self._entries()[str.__str__(key)])
+
+    def __setitem__(self, key, value):
+        self._project._require_edit()
+        name = str.__str__(key)
+        detached = self._detached(value)
+        entries = self._entries()
+        self._canonicalize_names(entries)
+        self._settings[name] = detached
+
+    def __delitem__(self, key):
+        self._project._require_edit()
+        name = str.__str__(key)
+        entries = self._entries()
+        if name not in entries:
+            raise KeyError(name)
+        self._canonicalize_names(entries)
+        del self._settings[name]
+
+    def __iter__(self):
+        return iter(self._entries())
+
+    def __len__(self):
+        return len(self._entries())
 
 
 class _Reference(FileReference):
@@ -84,6 +159,22 @@ class ProjectView(Project):
     @property
     def name(self):
         return self._core.name
+
+    @property
+    def defines(self):
+        return _Settings(self, self._core.defines)
+
+    @property
+    def parameters(self):
+        return _Settings(self, self._core.parameters)
+
+    @property
+    def generics(self):
+        return _Settings(self, self._core.generics)
+
+    @property
+    def plusargs(self):
+        return _Settings(self, self._core.plusargs)
 
     def _require_edit(self):
         if self._failed or not self._editing:
