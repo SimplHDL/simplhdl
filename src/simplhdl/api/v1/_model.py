@@ -14,6 +14,7 @@ import networkx as nx
 
 from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
 from ._values import detached, property_entries
+from ._target import Target
 from ...project.attributes import Library
 from ...project.files import File, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
@@ -317,6 +318,17 @@ class ProjectView(Project):
     @property
     def plusargs(self):
         return _Settings(self, self._core.plusargs)
+
+    def add_target(self, name, *, flow, args=(), cwd):
+        self._require_edit()
+        cwd = Path(cwd)
+        if not isinstance(name, str) or not name or not isinstance(flow, str) or not flow or not cwd.is_absolute():
+            raise ProjectError("Target requires a name, flow and absolute working directory")
+        if isinstance(args, (str, bytes)) or any(not isinstance(arg, str) for arg in args):
+            raise ProjectError("Target arguments must be a sequence of strings")
+        if name in self._core.targets:
+            raise ProjectError(f"Target '{name}' already exists")
+        self._core.add_target(Target(name, flow, tuple(args), cwd))
 
     def _require_edit(self):
         if self._failed or not self._editing:
