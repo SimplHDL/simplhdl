@@ -165,6 +165,57 @@ def test_concurrent_edits_and_reads_do_not_expose_partial_changes(tmp_path, monk
     assert observations == [("complete", destination), ("complete", destination)]
 
 
+def test_project_identity_reads_do_not_observe_partial_edits(tmp_path, monkeypatch):
+    opened, release, attempting = Event(), Event(), Event()
+    observations = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.part = "old"
+                project.top_levels = ["old"]
+
+            def writer():
+                with project.edit():
+                    project.part = "partial"
+                    project.top_levels = ["partial"]
+                    opened.set()
+                    assert release.wait(5)
+                    project.part = "complete"
+                    project.top_levels = ["complete"]
+
+            def reader():
+                assert opened.wait(5)
+                attempting.set()
+                observations.append((project.part, project.top_levels))
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                write = pool.submit(writer)
+                read = pool.submit(reader)
+                try:
+                    assert attempting.wait(5)
+                finally:
+                    release.set()
+                write.result(timeout=5)
+                read.result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    part, top_levels = observations[0]
+    assert part in {"old", "complete"}
+    assert top_levels in (["old"], ["complete"])
+
+
 def test_caught_nested_edit_exception_retains_its_traceback_and_aborts(tmp_path, monkeypatch):
     observed = []
 
