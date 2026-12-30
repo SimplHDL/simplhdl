@@ -131,7 +131,7 @@ def test_legacy_simulation_outputs_cannot_overwrite_declared_source(tmp_path, mo
 
 @pytest.mark.parametrize("alias", ["direct", "hardlink"])
 @pytest.mark.parametrize("name", ["project.qrun", "vsim-run.do", "modelsim.tcl", "visualizer.tcl"])
-def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias, name):
+def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypatch, capsys, alias, name):
     destination = tmp_path / "_build/questasim" / name
     destination.parent.mkdir(parents=True)
     destination.write_text("protected source\n")
@@ -146,7 +146,7 @@ def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypa
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "questasim", "--step", "generate"])
 
     assert main() == 1
-    assert "overwrite" in caplog.text.lower()
+    assert "overwrite" in capsys.readouterr().err.lower()
     assert source.read_text() == destination.read_text() == "protected source\n"
     if name != "project.qrun":
         assert not (destination.parent / "project.qrun").exists()

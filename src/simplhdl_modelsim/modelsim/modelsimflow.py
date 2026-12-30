@@ -18,7 +18,7 @@ from simplhdl.plugin.flow import FlowError
 from simplhdl.plugin.siemens_cocotb import SiemensCocotb
 from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import ModelsimIniFile
-from simplhdl.utils import escape, generate_from_template, sh
+from simplhdl.utils import escape, generate_from_template, same_path, sh
 
 from ..resources.templates import modelsim as modelsimtemplates
 
@@ -344,6 +344,11 @@ class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
             raise FlowError("ModelSim is not setup correctly")
         files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
         self.cocotb = SiemensCocotb(self, files)
+        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
+        outputs = [self.builddir / name for name in ("Makefile", "modelsim.tcl", "run.do")]
+        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            outputs.append(self.builddir / ini[-1].path.name)
+        self.check_output_destinations(outputs)
         self.copy_memory_files()
         self.libraries = list(project.libraries)
         known_libraries = {library.name for library in self.libraries}
@@ -374,11 +379,10 @@ class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
         generate_from_template(env.get_template("Makefile.v1.j2"), self.builddir / "Makefile", globals_)
         for name in ("modelsim.tcl.j2", "run.do.j2"):
             generate_from_template(env.get_template(name), self.builddir, globals_)
-        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
         if ini:
             if len(ini) > 1:
                 logger.warning("Multiple modelsim.ini files found in project. Only the first file will be used.")
-            if not self._same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            if not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
                 shutil.copy(ini[-1].path, self.builddir)
         execution_env = self.environment()
         if self.cocotb.enabled:

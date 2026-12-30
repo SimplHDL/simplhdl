@@ -22,7 +22,7 @@ from simplhdl.plugin.flow import FlowError
 from simplhdl.plugin.siemens_cocotb import SiemensCocotb
 from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import ModelsimIniFile
-from simplhdl.utils import escape, generate_from_template, sh
+from simplhdl.utils import escape, generate_from_template, same_path, sh
 
 from ..resources.templates import questasim as questasimtemplates
 
@@ -418,6 +418,11 @@ class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
         self.cocotb = SiemensCocotb(self, files)
         if self.args.info:
             raise FlowError("QuestaSim --info requires the API v1 inspection migration")
+        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
+        outputs = [self.builddir / name for name in (qrunfile, "vsim-run.do", "modelsim.tcl", "visualizer.tcl")]
+        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            outputs.append(self.builddir / ini[-1].path.name)
+        self.check_output_destinations(outputs)
         self.copy_memory_files()
         external_libraries = [library for library in project.libraries if library.external]
         libraries = list(
@@ -451,11 +456,10 @@ class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
         generate_from_template(env.get_template("project.v1.qrun.j2"), self.builddir / qrunfile, globals_)
         for name in ("vsim-run.do.j2", "modelsim.tcl.j2", "visualizer.tcl.j2"):
             generate_from_template(env.get_template(name), self.builddir, globals_)
-        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
         if ini:
             if len(ini) > 1:
                 logger.warning("Multiple modelsim.ini files found in project. Only the first file will be used.")
-            if not self._same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            if not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
                 shutil.copy(ini[-1].path, self.builddir)
         if self.args.clean:
             sh(["qrun", "-clean"], cwd=self.builddir, output=True)
