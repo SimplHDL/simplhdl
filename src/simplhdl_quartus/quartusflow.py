@@ -7,14 +7,16 @@ except ImportError:
 import logging
 import os
 import shutil
+import json
 from argparse import Namespace
+from contextlib import contextmanager
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
 from simplhdl import Project, FileOrder, FilesetOrder
 from simplhdl.api.v1 import Flow, FlowInfo
-from simplhdl.plugin import FlowTools, GeneratorError, ImplementationFlow
+from simplhdl.plugin import FlowError, FlowTools, GeneratorError, ImplementationFlow
 from simplhdl.project.files import (
     EdifFile,
     HdlSearchPath,
@@ -41,6 +43,47 @@ from simplhdl.utils import generate_from_template, sh
 from .resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def auxiliary_flow_log(project, builddir, flow_name):
+    """Keep the auxiliary flows' log scoped to one run and protect inputs."""
+    builddir = builddir.resolve()
+    log = builddir / "simplhdl.log"
+    marker = builddir / f".simplhdl-{flow_name}-log.json"
+    protected = {reference.path.resolve() for reference in project.files(view="source")}
+    protected.update(reference.path.resolve() for reference in project.files())
+    if marker.is_symlink() or marker.resolve() in protected or log.is_symlink() or log.resolve() in protected:
+        raise FlowError(f"Unsafe flow log: {log}")
+    if marker.exists():
+        try:
+            if not marker.is_file() or marker.stat().st_nlink != 1:
+                raise ValueError("unsafe record")
+            record = json.loads(marker.read_text())
+            if record.get("plugin") != f"simplhdl.{flow_name}":
+                raise ValueError("invalid record")
+        except (OSError, ValueError, AttributeError) as exc:
+            raise FlowError(f"Unknown ownership of {marker}") from exc
+    else:
+        record = {}
+
+    def stamp(path):
+        stat = path.stat()
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+    if log.exists() and (not log.is_file() or log.stat().st_nlink != 1 or record.get("log") != stamp(log)):
+        raise FlowError(f"Unknown ownership of {log}")
+    handler = logging.FileHandler(log, mode="w")
+    handler.setLevel(logging.NOTSET)
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
+    logging.getLogger().addHandler(handler)
+    try:
+        yield
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+        if not log.is_symlink() and log.is_file() and log.stat().st_nlink == 1:
+            marker.write_text(json.dumps({"plugin": f"simplhdl.{flow_name}", "log": stamp(log)}))
 
 
 def _invoke_quartus(command, *, project_view=None, legacy_files=(), builddir=None, runner=sh, **options):

@@ -431,3 +431,25 @@ def test_export_rejects_archive_over_declared_source(tmp_path):
     assert result.returncode != 0
     assert source.read_text() == "module top; endmodule\n"
     assert not calls.exists()
+
+
+@pytest.mark.parametrize("flow", ["quartus-dse", "quartus-export"])
+def test_auxiliary_flow_refuses_unowned_log(tmp_path, flow):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    log = tmp_path / "build" / flow / "simplhdl.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("user data")
+    env = os.environ.copy()
+    env["PATH"] = str(tmp_path / "no-vendor-tools")
+    env.pop("SIMPLHDL_CONFIG", None)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert log.read_text() == "user data"

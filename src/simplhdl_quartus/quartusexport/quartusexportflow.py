@@ -30,7 +30,7 @@ from simplhdl.project.files import (
 from simplhdl_encrypt.encrypt.encryptflow import encrypt
 
 from ..quartusflow import LegacyQuartusFlow as QuartusFlow
-from ..quartusflow import _invoke_quartus, prepare_quartus_project
+from ..quartusflow import _invoke_quartus, auxiliary_flow_log, prepare_quartus_project
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
@@ -232,6 +232,10 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
     def run(self, context, config, project, info):
+        with auxiliary_flow_log(project, info.build_dir, "quartus-export"):
+            self._run(context, project, info)
+
+    def _run(self, context, project, info):
         args = context.cli.args
         builddir = info.build_dir.resolve()
         registry = context.file_types
@@ -309,7 +313,8 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             raise FileNotFoundError(f"Output directory {output.parent.resolve()} does not exist")
         if output.resolve() in protected or output.is_symlink() or (output.exists() and output.stat().st_nlink != 1):
             raise FlowError(f"Unsafe export archive: {output}")
-        if output.resolve() in {path.resolve() for path in [marker, *outputs, *destinations]}:
+        reserved = [marker, builddir / "simplhdl.log", builddir / ".simplhdl-quartus-export-log.json"]
+        if output.resolve() in {path.resolve() for path in [*reserved, *outputs, *destinations]}:
             raise FlowError(f"Export archive collides with another output: {output}")
         for path in outputs:
             check_destination(path)

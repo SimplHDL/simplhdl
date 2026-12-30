@@ -12,7 +12,7 @@ from simplhdl.plugin import FlowError, FlowTools, ImplementationFlow
 from simplhdl.utils import sh
 
 from ..quartusflow import LegacyQuartusFlow as QuartusFlow
-from ..quartusflow import _invoke_quartus, prepare_quartus_project
+from ..quartusflow import _invoke_quartus, auxiliary_flow_log, prepare_quartus_project
 from ..resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,10 @@ class QuartusDseFlow(LegacyQuartusDseFlow, Flow):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
     def run(self, context, config, project, info):
+        with auxiliary_flow_log(project, info.build_dir, "quartus-dse"):
+            self._run(context, project, info)
+
+    def _run(self, context, project, info):
         builddir = info.build_dir.resolve()
         marker = builddir / ".simplhdl-quartus-dse.json"
         sources = {reference.path.resolve() for reference in project.files(view="source")}
