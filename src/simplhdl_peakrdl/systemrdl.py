@@ -11,6 +11,7 @@ except ImportError:
     import tomli as tomllib
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from peakrdl_html import HTMLExporter
 from peakrdl_pyuvm.exporter import PyUVMExporter
@@ -26,11 +27,13 @@ from systemrdl import RDLCompileError, RDLListener, RDLWalker
 from systemrdl.node import AddrmapNode, MemNode, RegNode, RootNode
 from systemrdl.rdltypes import AccessType, OnReadType, OnWriteType
 
-from simplhdl.plugin import FlowBase, FlowCategory, GeneratorBase
+from simplhdl.api.v1 import Generator
+from simplhdl.plugin import FlowBase, FlowCategory
 from simplhdl.project.files import (
     CocotbPythonFile,
     SystemRdlFile,
     SystemVerilogFile,
+    UsedIn,
     VerilogFile,
     VhdlFile,
 )
@@ -249,8 +252,33 @@ def mask(node):
     return m
 
 
-class PeakRdlGenerator(GeneratorBase):
+def _record_output(generator, source_path, output, file_class, *, after=None, definition=None):
+    pending = getattr(generator, "_v1_outputs", None)
+    if pending is not None:
+        if any(existing == output for _, existing, _, _, _ in pending):
+            raise ValueError(f"Multiple SystemRDL outputs would generate {output}")
+        pending.append((Path(source_path).resolve(), output, file_class.__name__.lower(), after, definition))
+    else:
+        source = generator.project.defaultDesign.get_file(source_path)
+        source.parent.insert_file_after(source, file_class(output))
+
+
+class PeakRdlGenerator(Generator):
     supported_file_types = (SystemRdlFile,)
+
+    def accepts_inspection_input(self, file, flow):
+        """Offer the legacy inspection view a hint without restricting generator execution."""
+        if not isinstance(file, SystemRdlFile):
+            return False
+        usedin = getattr(flow, "usedin", None)
+        if usedin is not None:
+            return usedin in file.usedin
+        category = getattr(flow, "category", FlowCategory.DEFAULT)
+        if category == FlowCategory.SIMULATION:
+            return UsedIn.SIMULATION in file.usedin
+        if category == FlowCategory.IMPLEMENTATION:
+            return UsedIn.IMPLEMENTATION in file.usedin
+        return True
 
     def render_template(self, template: jinja2.Template, node: AddrmapNode, outputdir: Path) -> Path | None:
         if not template.filename.endswith(".j2"):
@@ -261,14 +289,18 @@ class PeakRdlGenerator(GeneratorBase):
         outputdir.mkdir(parents=True, exist_ok=True)
         with outputfile.open("w") as f:
             f.write(context)
-        rdlfile = self.project.defaultDesign.get_file(node.inst.def_src_ref.path)
-        fileset = rdlfile.parent
-        if outputfile.suffix == ".sv":
-            fileset.insert_file_after(rdlfile, SystemVerilogFile(outputfile))
-        if outputfile.suffix == ".v":
-            fileset.insert_file_after(rdlfile, VerilogFile(outputfile))
-        if outputfile.suffix == ".vhd":
-            fileset.insert_file_after(rdlfile, VhdlFile(outputfile))
+        types = {".sv": SystemVerilogFile, ".v": VerilogFile, ".vhd": VhdlFile}
+        if outputfile.suffix in types:
+            _record_output(
+                self,
+                node.inst.def_src_ref.path,
+                outputfile,
+                types[outputfile.suffix],
+                definition=getattr(node.inst, "original_def", None),
+            )
+        elif getattr(self, "_v1_outputs", None) is None:
+            # Preserve the legacy helper's source lookup for non-HDL templates.
+            self.project.defaultDesign.get_file(node.inst.def_src_ref.path)
         return outputfile
 
     def peakrdl_regblock(self, node, outputdir, config) -> None:
@@ -323,10 +355,11 @@ class PeakRdlGenerator(GeneratorBase):
             node.inst.inst_name = orig_inst_name
         modulefile: Path = outputdir.joinpath(f"{module_name}.sv").resolve()
         packetfile: Path = outputdir.joinpath(f"{package_name}.sv").resolve()
-        rdlfile = self.project.defaultDesign.get_file(node.inst.def_src_ref.path)
-        fileset = rdlfile.parent
-        fileset.insert_file_after(rdlfile, SystemVerilogFile(packetfile))
-        fileset.insert_file_after(rdlfile, SystemVerilogFile(modulefile))
+        definition = getattr(node.inst, "original_def", None)
+        _record_output(self, node.inst.def_src_ref.path, packetfile, SystemVerilogFile, definition=definition)
+        _record_output(
+            self, node.inst.def_src_ref.path, modulefile, SystemVerilogFile, after=packetfile, definition=definition
+        )
 
     def _load_config(self) -> dict:
         config: dict = {}
@@ -344,11 +377,29 @@ class PeakRdlGenerator(GeneratorBase):
 
     def _compile_roots(self, rdlfiles) -> list[RootNode]:
         rdlc = SimplHDLRDLCompiler()
+        self._source_includes = {}
+        self._definition_owners = {}
+
+        def remember_definition(component, source, seen):
+            if component in seen:
+                return
+            seen.add(component)
+            self._definition_owners.setdefault(component, source)
+            for child in component.children:
+                if child.original_def is not None:
+                    remember_definition(child.original_def, source, seen)
+                remember_definition(child, source, seen)
+
         for udp in ALL_UDPS:
             rdlc.register_udp(udp)
         try:
             for rdlfile in rdlfiles:
-                rdlc.compile_file(rdlfile.path, defines=self.project.defines)
+                info = rdlc.compile_file(rdlfile.path, defines=self.project.defines)
+                for included in info.included_files:
+                    self._source_includes.setdefault(Path(included).resolve(), []).append(rdlfile)
+                seen = set()
+                for definition in rdlc.root.comp_defs.values():
+                    remember_definition(definition, rdlfile, seen)
                 roots = rdlc.elaborate_root_maps()
         except RDLCompileError as e:
             logger.error(str(e))
@@ -451,16 +502,25 @@ class PeakRdlGenerator(GeneratorBase):
             raise ValueError(f"Unsupported type style: {type_style}")
 
         rdlfile = rdlfiles[-1]
-        fileset = rdlfile.parent
-        for root in roots:
+        for index, root in enumerate(roots):
+            root_output = output if index == 0 else output.with_name(f"{root.top.type_name}_ralmodel.py")
             PyUVMExporter().export(
                 node=root,
-                path=str(output),
+                path=str(root_output),
                 export_as_package=config.get("export_as_package", True),
                 reuse_class_definitions=reuse_class_definitions,
                 use_uvm_factory=config.get("use_uvm_factory", False),
             )
-            fileset.insert_file_after(rdlfile, CocotbPythonFile(output))
+            source_path = (
+                root.top.inst.def_src_ref.path if getattr(self, "_v1_outputs", None) is not None else rdlfile.path
+            )
+            _record_output(
+                self,
+                source_path,
+                root_output,
+                CocotbPythonFile,
+                definition=getattr(root.top.inst, "original_def", None),
+            )
 
     def _generate_html(self, roots: list[RootNode], output_dir: Path, config: dict) -> None:
         if not config.get("enable", True):
@@ -473,7 +533,68 @@ class PeakRdlGenerator(GeneratorBase):
             skip_not_present=config.get("skip_not_present", False),
         )
 
-    def run(self, flow: FlowBase):
+    def run(self, context, config, project, flow, generator_dir):
+        purposes = set(flow.categories) & {"simulation", "implementation"}
+        rdlfiles = project.files(file_type="systemrdlfile", usage=purposes or None)
+        if not rdlfiles:
+            return
+        by_path = {}
+        for source in rdlfiles:
+            path = source.path.resolve()
+            previous = by_path.setdefault(path, source)
+            if previous.fileset != source.fileset or previous.library != source.library:
+                raise ValueError(f"Cannot determine the Fileset or library for SystemRDL input {path}")
+
+        # The existing [peakrdl] table remains readable during migration; v1 plugin
+        # settings override individual options without dropping unspecified legacy ones.
+        legacy = self._load_config().get("peakrdl", {})
+        settings = {key: dict(value) for key, value in legacy.items()}
+        for key, value in config.items():
+            if not isinstance(value, dict):
+                raise ValueError(f"PeakRDL configuration section {key!r} must be a table")
+            settings.setdefault(key, {}).update(value)
+
+        self._v1_outputs = []
+        self.project = SimpleNamespace(
+            defines=project.defines,
+            defaultDesign=SimpleNamespace(files=lambda file_type: project.files(file_type=file_type.__name__.lower())),
+        )
+        roots = self._compile_roots(rdlfiles)
+        collectors, leaves = self._collect_root_nodes(roots)
+        output_dir = generator_dir / "systemrdl"
+        self._generate_hierarchy_templates(collectors, output_dir, settings.get("regblock", {}))
+        self._generate_regblocks(leaves, output_dir, settings.get("regblock", {}))
+        category = FlowCategory.SIMULATION if "simulation" in flow.categories else FlowCategory.IMPLEMENTATION
+        self._generate_pyuvm(SimpleNamespace(category=category), roots, rdlfiles, output_dir, settings.get("pyuvm", {}))
+        self._generate_html(roots, output_dir, settings.get("html", {}))
+
+        if not self._v1_outputs:
+            return
+        with project.edit():
+            registered = {}
+            for source_path, output, file_type, predecessor, definition in self._v1_outputs:
+                source = self._definition_owners.get(definition) if definition is not None else None
+                if source is None:
+                    source = by_path.get(source_path)
+                if source is None:
+                    candidates = self._source_includes.get(source_path, rdlfiles)
+                    source = candidates[0]
+                    if any(item.fileset != source.fileset or item.library != source.library for item in candidates[1:]):
+                        raise ValueError(
+                            f"Cannot determine the Fileset or library for SystemRDL definition in {source_path}"
+                        )
+                after = [registered[predecessor]] if predecessor is not None else []
+                registered[output] = project.add_generated_file(
+                    output,
+                    fileset=source.fileset,
+                    file_type=file_type,
+                    inputs=rdlfiles,
+                    after=after,
+                    insert_before=source,
+                    library=source.library if file_type in {"systemverilogfile", "verilogfile", "vhdlfile"} else None,
+                )
+
+    def _run_legacy(self, flow: FlowBase):
         rdlfiles = self.get_files(flow)
         output_dir = self.builddir.joinpath("systemrdl")
         config = self._load_config()
