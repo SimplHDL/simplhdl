@@ -1303,6 +1303,14 @@ class Project:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
+    def default_library(self) -> str | None:
+        """Name of the default design's HDL library, or None if none is set.
+
+        This read-only accessor and its name remain provisional.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
     def hooks(self) -> Mapping[str, Sequence[str]]:
         """Snapshot of existing project hook commands, for incremental Flow migration.
 

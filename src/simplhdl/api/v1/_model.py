@@ -371,6 +371,11 @@ class ProjectView(Project):
         )
 
     @property
+    def default_library(self):
+        library = self._core.defaultDesign.defaultLibrary
+        return str.__str__(library.name) if library is not None else None
+
+    @property
     def hooks(self):
         return {name: tuple(commands) for name, commands in self._core.hooks.items()}
 
