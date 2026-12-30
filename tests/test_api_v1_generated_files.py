@@ -630,3 +630,45 @@ def test_typed_replacement_library_is_visible_to_legacy_flow(tmp_path, monkeypat
 
     assert main() is None
     assert observed == [("custom", False)]
+
+
+def test_source_view_survives_legacy_generator_replacement(tmp_path, monkeypatch):
+    from simplhdl.plugin.generator import GeneratorBase
+    from simplhdl.project.files import UnknownFile
+
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(tmp_path / "source")
+
+    class LegacyGenerator(GeneratorBase):
+        def run(self, flow):
+            (source,) = self.get_files(flow)
+            source.parent.replace_file(source, UnknownFile(tmp_path / "generated"))
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(ref.path.name for ref in project.files(view="source"))
+            assert [ref.path.name for ref in project.files()] == ["generated"]
+
+    classes = {"parser": TestParser, "generator": LegacyGenerator, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert observed == ["source"]

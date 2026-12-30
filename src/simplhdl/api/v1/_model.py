@@ -329,6 +329,24 @@ class ProjectView(Project):
             raise ProjectError("File reference is inactive")
         return reference._file
 
+    def _sources_for_generated(self, file):
+        # Legacy replacement records its predecessor in parent_file; unlike an
+        # inserted output, that predecessor is no longer active.
+        seen = set()
+        graph = self._core.defaultDesign._files
+        while file not in seen:
+            seen.add(file)
+            if hasattr(file, "_v1_replaced_sources"):
+                return file._v1_replaced_sources
+            if not file.generated:
+                reference = _Reference(self, file)
+                self._remember_source(reference)
+                return (file._v1_source_reference,)
+            file = file.parent_file
+            if file is None or file in graph:
+                break
+        return ()
+
     def _replace_in_other_fileset(self, old, new, destination):
         """Transfer ordering edges while changing the reference's Fileset."""
         origin = old.parent
@@ -498,7 +516,9 @@ class ProjectView(Project):
             references = []
             for reference in active:
                 if reference.generated:
-                    references.extend(getattr(reference._file, "_v1_replaced_sources", ()))
+                    for source in self._sources_for_generated(reference._file):
+                        if source not in references:
+                            references.append(source)
                 else:
                     references.append(reference._file._v1_source_reference)
         usages = {usage} if isinstance(usage, str) else set(usage) if usage is not None else None
