@@ -5,8 +5,7 @@ from importlib.metadata import EntryPoint
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import EditSession, Flow, FlowInfo, Generator, Parser
-from simplhdl.plugin.flow import FlowFactory
-from simplhdl.plugin.flow import FlowBase
+from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.files import FileFactory, UnknownFile
@@ -219,7 +218,7 @@ def test_v1_run_does_not_silently_ignore_configuration(tmp_path, monkeypatch):
     spec = tmp_path / "example.spec"
     spec.write_text("example")
     config = tmp_path / "config.toml"
-    config.write_text('[parser]\npriority = "parser"\n')
+    config.write_text("[plugins.parser\ninvalid")
     called = []
 
     class TestParser(Parser):

@@ -1,14 +1,31 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 import argcomplete
 
 from .. import __version__
 from ..api.v1 import Flow
 from ..plugin.flow import FlowFactory
+
+
+def _track_actions(parser: argparse.ArgumentParser, explicit: set[str], destinations: set[str]) -> None:
+    """Record actual argparse action calls, including aliases and combined short options."""
+    for action in parser._actions:
+        if action.dest != argparse.SUPPRESS:
+            destinations.add(action.dest)
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                _track_actions(subparser, explicit, destinations)
+        original_class = type(action)
+
+        def call(self, parser, namespace, values, option_string=None, *, original=original_class):
+            explicit.add(self.dest)
+            return original.__call__(self, parser, namespace, values, option_string)
+
+        action.__class__ = type(f"Tracked{original_class.__name__}", (original_class,), {"__call__": call})
 
 
 def parse_arguments(args: Sequence[str] = None, namespace: None = None) -> argparse.Namespace:
@@ -46,4 +63,10 @@ def parse_arguments(args: Sequence[str] = None, namespace: None = None) -> argpa
             flow_class.parse_args(subparsers)
 
     argcomplete.autocomplete(parser)
-    return parser.parse_args(args=args, namespace=namespace)
+    explicit: set[str] = set()
+    destinations: set[str] = set()
+    _track_actions(parser, explicit, destinations)
+    parsed = parser.parse_args(args=args, namespace=namespace)
+    parsed._simplhdl_explicit = explicit
+    parsed._simplhdl_destinations = destinations
+    return parsed
