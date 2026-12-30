@@ -19,6 +19,76 @@ from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 
 
+@pytest.mark.parametrize("output_args, root", [([], "_build"), (["-o", "relative-build"], "relative-build")])
+def test_icarus_generated_input_with_relative_output_root(tmp_path, monkeypatch, output_args, root):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\ncp cmds.f compiler.inputs\ntouch sim.vvp\n")
+    compiler.chmod(0o755)
+    simulator = bindir / "vvp"
+    simulator.write_text("#!/bin/sh\ntouch simulated\n")
+    simulator.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), *output_args, "icarus"])
+
+    assert main() is None
+    build = tmp_path / root / "icarus"
+    assert (build / "jinja2/top.sv").read_text() == "module top; endmodule"
+    assert str(build / "jinja2/top.sv") in (build / "compiler.inputs").read_text()
+    assert (build / "simulated").exists()
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
+@pytest.mark.parametrize("output_args, root", [([], "_build"), (["-o", "relative-build"], "relative-build")])
+def test_icarus_target_resolves_output_in_selected_spec_working_context(tmp_path, monkeypatch, output_args, root):
+    selected = tmp_path / "selected"
+    actual = tmp_path / "actual"
+    selected.mkdir()
+    actual.mkdir()
+    (actual / "project.yml").write_text(
+        '#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2]\ntargets: {smoke: "icarus --step generate"}\n'
+    )
+    (selected / "project.yml").symlink_to(actual / "project.yml")
+    (selected / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(selected / "project.yml"), *output_args, "run", "-t", "smoke"]
+    )
+
+    assert main() is None
+    build = selected / root / "icarus"
+    assert (build / "jinja2/top.sv").read_text() == "module top; endmodule"
+    assert str(build / "jinja2/top.sv") in (build / "cmds.f").read_text()
+    assert not (tmp_path / root / "icarus").exists()
+    assert (selected / "top.sv.j2").read_text() == "module {{ 'top' }}; endmodule\n"
+
+
 def test_icarus_cli_runs_parsed_project_with_generated_ordered_inputs_and_settings(tmp_path, monkeypatch):
     (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nfiles: [child.v]\n")
     (tmp_path / "child.v").write_text("module child; endmodule\n")

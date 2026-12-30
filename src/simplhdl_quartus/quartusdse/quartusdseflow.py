@@ -48,18 +48,25 @@ class QuartusDseFlow(ImplementationFlow):
 
     def run(self) -> None:
         quartus = QuartusFlow("quartus", None, self.project, self.builddir)
-        if hasattr(self, "_quartus_project_view"):
-            quartus._attach_v1_project_view(self._quartus_project_view)
-        quartus.validate()
-        quartus.configure()
-        quartus.generate()
-        self.execute(quartus)
+        try:
+            if hasattr(self, "_quartus_project_view"):
+                quartus._attach_v1_project_view(self._quartus_project_view)
+            quartus.validate()
+            quartus.configure()
+            quartus.generate()
+            self.execute(quartus)
+        finally:
+            quartus._close_log()
 
     def execute(self, quartus=None):
         if quartus is None:
             quartus = QuartusFlow("quartus", None, self.project, self.builddir)
-            if hasattr(self, "_quartus_project_view"):
-                quartus._attach_v1_project_view(self._quartus_project_view)
+            try:
+                if hasattr(self, "_quartus_project_view"):
+                    quartus._attach_v1_project_view(self._quartus_project_view)
+                return self.execute(quartus)
+            finally:
+                quartus._close_log()
         name = self.project.name
         if self.args.gui:
             quartus._invoke(["quartus_dsew", name], runner=sh, cwd=self.builddir)
