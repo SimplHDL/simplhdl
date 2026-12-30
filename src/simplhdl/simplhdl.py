@@ -3,12 +3,16 @@ import logging
 import networkx as nx
 from pathlib import Path
 from argparse import Namespace
+from types import SimpleNamespace
 
+from .api.v1 import Flow as V1Flow, FlowInfo, Generator as V1Generator, Parser as V1Parser, RunContext
+from .api.v1._model import ProjectView
+from .api.v1._runtime import require_unconfigured_v1
 from .project.project import Project, ProjectError
 from .project.design import Design
 from .project.attributes import Library
 from .plugin.parser import ParserFactory
-from .plugin.flow import FlowFactory
+from .plugin.flow import FlowFactory, FlowCategory, FlowTools
 from .plugin.flow import FlowError
 from .plugin.generator import GeneratorFactory, GeneratorError
 
@@ -19,6 +23,7 @@ class Simplhdl:
     def __init__(self, args: Namespace):
         self.args = args
         self.builddir: Path = args.outputdir
+        self.context = RunContext(args)
 
     def create_project(self, builddir: Path) -> Project:
         filename = self.args.projectspec
@@ -27,9 +32,14 @@ class Simplhdl:
         design = Design("default")
         project.add_design(design)
         project.defaultDesign.defaultLibrary = Library("work")
-        parser = ParserFactory().get_parser(filename)
-        fileset = parser.parse(filename, project, self.args)
-        project.defaultDesign.add_fileset(fileset)
+        self.project_view = ProjectView(project)
+        parser, spec_path = ParserFactory.select_for_run(filename, self.context)
+        if isinstance(parser, V1Parser):
+            parser.parse(self.context, {}, self.project_view, spec_path)
+            self.project_view.check_healthy()
+        else:
+            fileset = parser.parse(spec_path, project, self.args)
+            project.defaultDesign.add_fileset(fileset)
         project.elaborate()
         project.validate()
         return project
@@ -37,6 +47,10 @@ class Simplhdl:
     def run(self):
         builddir = self.builddir.joinpath(self.args.flow)
         project = self.create_project(builddir)
+        flow_class = FlowFactory.get_flows()[self.args.flow]
+        if issubclass(flow_class, V1Flow):
+            self.run_v1_flow(flow_class, project, builddir)
+            return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
         try:
             if self.args.flow == "info":
@@ -74,6 +88,14 @@ class Simplhdl:
         if generators is None:
             generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir)
         for generator in generators:
+            if isinstance(generator, V1Generator):
+                info = FlowInfo(
+                    categories={flow.category.name.lower()},
+                    tools={tool.name.lower() for tool in flow.tools},
+                    build_dir=flow.builddir,
+                )
+                self.run_v1_generator(generator, info)
+                continue
             if generator.supported_file_types is not None and not generator.get_files(flow):
                 continue
             generator.run(flow)
@@ -83,3 +105,52 @@ class Simplhdl:
             except ProjectError as exc:
                 raise GeneratorError(exc) from exc
         flow.project.elaborate()
+
+    def run_v1_generator(self, generator, info):
+        require_unconfigured_v1()
+        generator_dir = info.build_dir / generator.name
+        generator_dir.mkdir(parents=True, exist_ok=True)
+        generator.run(self.context, {}, self.project_view, info, generator_dir)
+        self.project_view.check_healthy()
+        self.project_view._core.elaborate()
+        self.project_view._core.validate()
+
+    def run_v1_flow(self, flow_class, project, builddir):
+        require_unconfigured_v1()
+        flow = flow_class()
+        builddir.mkdir(parents=True, exist_ok=True)
+        info = flow.describe(self.context, {}, self.project_view, builddir)
+        if not isinstance(info, FlowInfo) or info.build_dir != builddir:
+            raise FlowError("A v1 flow must describe the supplied build directory")
+        self.project_view.check_healthy()
+        for generator in GeneratorFactory.get_generators(self.args, project, builddir):
+            if isinstance(generator, V1Generator):
+                self.run_v1_generator(generator, info)
+            else:
+                # Translate only descriptions that the temporary legacy interface can represent.
+                categories = {
+                    "default": FlowCategory.DEFAULT,
+                    "simulation": FlowCategory.SIMULATION,
+                    "implementation": FlowCategory.IMPLEMENTATION,
+                }
+                if len(info.categories) != 1 or next(iter(info.categories)) not in categories:
+                    raise FlowError("Cannot represent v1 flow purposes for a legacy generator")
+                try:
+                    tools = {FlowTools[name.upper()] for name in info.tools}
+                except KeyError as exc:
+                    raise FlowError("Cannot represent v1 flow tools for a legacy generator") from exc
+                legacy_flow = SimpleNamespace(
+                    name=self.args.flow,
+                    args=self.args,
+                    project=project,
+                    builddir=builddir,
+                    category=categories[next(iter(info.categories))],
+                    tools=tools,
+                    usedin=None,
+                )
+                if generator.supported_file_types is None or generator.get_files(legacy_flow):
+                    generator.run(legacy_flow)
+                project.elaborate()
+                project.validate()
+        flow.run(self.context, {}, self.project_view, info)
+        self.project_view.check_healthy()

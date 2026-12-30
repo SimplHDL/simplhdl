@@ -1,8 +1,8 @@
 # Plugin API v1 reference
 
-> **Draft: not implemented.** This reference is generated from a non-functional API skeleton. The classes are not
-> connected to the existing plugin system and raise `NotImplementedError` when constructed or called. Names and
-> signatures may change before release. For the existing plugin interface, see [Plugins](../plugins.md).
+> **Draft: incomplete and unreleased.** Only a small lifecycle slice is connected to the plugin system; most of this
+> reference describes unimplemented operations. Names and signatures may change before release. For the existing
+> plugin interface, see [Plugins](../plugins.md).
 
 For examples, lifecycle, diagnostics, and unresolved design questions, see the
 [API v1 design guide](../plugin-api-v1.md).

@@ -8,6 +8,7 @@ from typing import Dict, Set
 from abc import ABCMeta, abstractmethod
 from enum import Flag, auto
 
+from ..api.v1 import Generator as V1Generator
 from ..project.project import Project
 from ..project.files import File, UsedIn
 from ..project.fileset import FileOrder, Fileset
@@ -103,7 +104,10 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
         selected = set(flow.get_files(fileset))
     if include_generator_inputs:
         for generator in generators:
-            if generator.supported_file_types is not None:
+            if isinstance(generator, V1Generator):
+                # V1 generators decide their own inputs at run time, so preserve a conservative view.
+                selected.update(ordered)
+            elif generator.supported_file_types is not None:
                 selected.update(generator.get_files(flow, fileset))
     return [file for file in ordered if file in selected]
 

@@ -7,6 +7,7 @@ from typing import Sequence
 import argcomplete
 
 from .. import __version__
+from ..api.v1 import Flow
 from ..plugin.flow import FlowFactory
 
 
@@ -31,8 +32,11 @@ def parse_arguments(args: Sequence[str] = None, namespace: None = None) -> argpa
                        of HDL designs""",
         dest="flow",
     )
-    for flow_class in FlowFactory.get_flows().values():
-        flow_class.parse_args(subparsers)
+    for name, flow_class in FlowFactory.get_flows().items():
+        if issubclass(flow_class, Flow):
+            flow_class.add_arguments(subparsers.add_parser(name))
+        else:
+            flow_class.parse_args(subparsers)
 
     argcomplete.autocomplete(parser)
     return parser.parse_args(args=args, namespace=namespace)

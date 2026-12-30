@@ -7,6 +7,7 @@ except ImportError:
 
 from typing import Iterator
 
+from ..api.v1 import Flow, Generator, Parser
 from ..cli.info import Info
 from ..cli.run import Run
 from .flow import FlowBase, FlowFactory
@@ -51,19 +52,19 @@ def load_external_plugins() -> None:
 
             # 2. Check if the class inherits from the expected base (GeneratorBase)
             # You might need to import GeneratorBase here for the check.
-            if not issubclass(PluginClass, (ParserBase, GeneratorBase, FlowBase)):
+            if not issubclass(PluginClass, (ParserBase, GeneratorBase, FlowBase, Parser, Generator, Flow)):
                 logger.warning(f"Plugin {plugin.name} is not a valid ParserBase, GeneratorBase, FlowBase.")
                 continue
 
-            if issubclass(PluginClass, ParserBase):
+            if issubclass(PluginClass, (ParserBase, Parser)):
                 ParserFactory.register(plugin.name, PluginClass)
                 logger.debug(f"Registered external parser: {plugin.name}")
 
-            if issubclass(PluginClass, GeneratorBase):
+            if issubclass(PluginClass, (GeneratorBase, Generator)):
                 GeneratorFactory.register(plugin.name, PluginClass)
                 logger.debug(f"Registered external generator: {plugin.name}")
 
-            if issubclass(PluginClass, FlowBase):
+            if issubclass(PluginClass, (FlowBase, Flow)):
                 FlowFactory.register(plugin.name, PluginClass)
                 logger.debug(f"Registered external flow: {plugin.name}")
 

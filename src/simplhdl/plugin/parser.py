@@ -14,6 +14,8 @@ except ImportError:
 
 from ..project.fileset import Fileset
 from ..project.project import Project
+from ..api.v1 import Parser
+from ..api.v1._runtime import require_unconfigured_v1
 
 __all__ = ["ParserBase", "ParserError"]
 
@@ -138,6 +140,24 @@ class ParserFactory:
             raise ParserError("Couldn't find any project specification in current directory")
         else:
             raise ParserError(f"Couldn't find Parser for parsing '{filename}'")
+
+    @classmethod
+    def select_for_run(cls, filename, context):
+        """Select a parser, retaining the recognized v1 path for its parse hook."""
+        for _, parser_class, _ in cls.get_ordered_parsers(include_wip=True):
+            parser = parser_class()
+            if isinstance(parser, Parser):
+                require_unconfigured_v1()
+                path = parser.recognize(context, {}, filename)
+                if path is not None:
+                    if not isinstance(path, Path) or not path.is_absolute():
+                        raise ParserError("A v1 parser must recognize an absolute Path")
+                    return parser, path
+            elif parser.is_valid_format(filename):
+                return parser, filename
+        if filename is None:
+            raise ParserError("Couldn't find any project specification in current directory")
+        raise ParserError(f"Couldn't find Parser for parsing '{filename}'")
 
 
 class ParserError(Exception):

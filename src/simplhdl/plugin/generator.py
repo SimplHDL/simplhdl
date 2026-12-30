@@ -8,6 +8,7 @@ from abc import ABCMeta, abstractmethod
 from ..project.files import File, UsedIn
 from ..project.fileset import FileOrder, Fileset
 from ..project.project import Project
+from ..api.v1 import Generator as V1Generator
 from .flow import FlowBase, FlowCategory
 from .parser import _load_priority_overrides
 
@@ -74,6 +75,10 @@ class GeneratorFactory:
     @classmethod
     def get_generator(cls, name: str, args: Namespace, project: Project, builddir: Path) -> "GeneratorBase":
         if name in cls.registry:
+            if issubclass(cls.registry[name], V1Generator):
+                generator = cls.registry[name]()
+                generator.name = name
+                return generator
             return cls.registry[name](name, args, project, builddir)
         raise Exception(f"Couldn't find Generator named {name}")
 

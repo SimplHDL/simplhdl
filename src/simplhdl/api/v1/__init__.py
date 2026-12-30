@@ -1,8 +1,8 @@
 """Draft plugin API v1.
 
-This module describes a proposed interface for documentation and review. It is not connected to the existing
-SimplHDL project model or plugin system; its classes and operations are not implemented. Names and signatures can
-change before API v1 is released. Plugins select an API version through their imports and declare compatible SimplHDL
+This module describes a proposed interface under incremental implementation. Only the lifecycle slice is connected;
+other operations still raise NotImplementedError. Names and signatures can change before API v1 is released.
+Plugins select an API version through their imports and declare compatible SimplHDL
 package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
 separate plugin API-version field is not required.
 """
@@ -59,8 +59,8 @@ class CliArguments:
     review.
     """
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(self, args: Namespace) -> None:
+        self._args = args
 
     @property
     def args(self) -> Namespace:
@@ -70,7 +70,7 @@ class CliArguments:
         an argument-parser default is not an explicitly supplied CLI value. How non-CLI runs provide this namespace
         remains under review.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        return self._args
 
     def explicit(self, name: str) -> object:
         """Return a CLI option's explicitly supplied value, or UNSET when it was not supplied.
@@ -464,8 +464,8 @@ class RunContext:
     file_types: FileTypeRegistry
     options: OptionResolver
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(self, args: Namespace) -> None:
+        self.cli = CliArguments(args)
 
 
 class ValidationResult:
@@ -806,7 +806,9 @@ class FlowInfo:
             build_dir: Shared build directory supplied by the core.
             tools: Identifiers for the tools used by the flow.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.categories = frozenset(categories)
+        self.tools = frozenset(tools)
+        self.build_dir = build_dir
 
 
 class Project:
@@ -1170,12 +1172,8 @@ class Parser:
 
     API versions share the simplhdl.plugins entry-point group. A plugin selects its API version through its imports and
     declares compatible SimplHDL package versions in its packaging metadata; no separate API-version field is required.
-    This class is a non-functional documentation draft. Priority configuration syntax and error handling are still under
-    review.
+    This class is provisional. Priority configuration syntax and error handling are still under review.
     """
-
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def recognize(
         self,
@@ -1264,16 +1262,13 @@ class Generator:
     An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The
     handling of partial model changes and parallel workers remains under review.
 
-    This class is a non-functional documentation draft.
+    This class is provisional.
 
     Attributes:
         priority: Default numeric priority; higher values run earlier, with 50 as the base default.
     """
 
     priority: int = 50
-
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def run(
         self,
@@ -1311,11 +1306,8 @@ class Flow:
 
     API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
     Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is
-    a non-functional documentation draft.
+    provisional and only partially implemented.
     """
-
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @classmethod
     def add_arguments(cls, parser: ArgumentParser) -> None:
@@ -1327,7 +1319,7 @@ class Flow:
         Args:
             parser: Argument parser for this flow's subcommand.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        pass
 
     def describe(
         self,

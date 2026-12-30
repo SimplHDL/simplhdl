@@ -1,7 +1,7 @@
 # Plugin API v1
 
-> **Draft: not implemented.** The imports below refer to a non-functional documentation skeleton, not the current plugin
-> interface. Examples cannot run and names may change before release. For the existing interface, see
+> **Draft: incomplete and unreleased.** Only a small lifecycle slice is implemented; most examples below cannot run.
+> Names and signatures may change before release. For the existing interface, see
 > [Plugins](plugins.md). Open design questions are recorded in the [API v1 design notes](design/plugin-api-v1.md).
 
 This page is a design guide for review. The [draft API reference](reference/plugin-api-v1.md) is generated from the
