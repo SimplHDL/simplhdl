@@ -37,7 +37,7 @@ from simplhdl.project.files import (
     VivadoXcixFile,
     VivadoXdcFile,
 )
-from simplhdl.utils import dict2str, generate_from_template, sh
+from simplhdl.utils import CalledShError, dict2str, generate_from_template, sh
 
 from .resources.templates import vivado as templates
 from .staging import (
@@ -335,13 +335,19 @@ class VivadoFlow(Flow):
             ]
             markers.extend((ip_workspace / ".simplhdl-owner.json", ip_workspace) for ip_workspace in workspaces)
             snapshots = [(path, root, marker_state(path, root)) for path, root in markers]
-            sh(command, cwd=workspace, output=output)
+            failure = None
+            try:
+                sh(command, cwd=workspace, output=output)
+            except CalledShError as exc:
+                failure = exc
             for path, root, expected in snapshots:
                 verify_marker(path, root, expected)
             for ip_workspace in workspaces:
                 record_vendor_outputs(ip_workspace, protected)
-            record_project_ownership(projectfile, identity)
+            record_project_ownership(projectfile, identity, complete=failure is None)
             record_workspace(workspace, protected)
+            if failure is not None:
+                raise failure
             publish_output(public_project, projectfile, protected, ".simplhdl-vivado-public.json")
             for suffix in PROJECT_OUTPUT_SUFFIXES:
                 target = workspace / f"{project.name}.{suffix}"

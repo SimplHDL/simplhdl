@@ -39,6 +39,33 @@ def write_project(tmp_path, text, *, extra_files=()):
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n" + files)
 
 
+def test_vivado_can_retry_after_a_failed_tool_creates_a_log(tmp_path):
+    write_project(tmp_path, "<component/>")
+
+    failed = run_vivado(tmp_path, body="echo failure > vivado.log\nexit 1\n")
+    assert failed.returncode != 0
+    retried = run_vivado(tmp_path, body='echo success > vivado.log\ntouch "$TOOL_CALLED"\n')
+
+    assert retried.returncode == 0, retried.stderr
+    assert (tmp_path / "called").exists()
+    assert (tmp_path / "core.xci").read_text() == "<component/>"
+
+
+def test_vivado_does_not_open_or_archive_project_created_by_failed_tool(tmp_path):
+    write_project(tmp_path, "<component/>")
+    failed = run_vivado(tmp_path, body="echo partial > demo.xpr\necho failure > vivado.log\nexit 1\n")
+    assert failed.returncode != 0
+
+    for args in [("--gui",), ("--archive", "project")]:
+        result = run_vivado(tmp_path, body='touch "$TOOL_CALLED"\n', flow_args=args)
+        assert result.returncode != 0
+        assert not (tmp_path / "called").exists()
+
+    retried = run_vivado(tmp_path, body='echo complete > demo.xpr\ntouch "$TOOL_CALLED"\n')
+    assert retried.returncode == 0, retried.stderr
+    assert (tmp_path / "called").exists()
+
+
 @pytest.mark.parametrize("declared", [False, True])
 def test_vivado_tool_outputs_do_not_overwrite_existing_build_data(tmp_path, declared):
     log = tmp_path / "build/vivado/vivado.log"

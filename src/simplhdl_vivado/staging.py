@@ -608,6 +608,7 @@ def check_project_ownership(
             not isinstance(owner, dict)
             or owner.get("project") != str(projectfile.absolute())
             or owner.get("digest") != _digest(projectfile)
+            or ((required or identity is not None) and owner.get("complete", True) is not True)
             or (identity is not None and owner.get("inputs") != identity)
         ):
             raise ValueError
@@ -615,7 +616,7 @@ def check_project_ownership(
         raise ValueError(f"Unknown Vivado project ownership: {projectfile}") from exc
 
 
-def record_project_ownership(projectfile: Path, identity) -> None:
+def record_project_ownership(projectfile: Path, identity, *, complete: bool = True) -> None:
     if not projectfile.exists():
         return
     if projectfile.is_symlink() or not projectfile.is_file() or projectfile.stat().st_nlink > 1:
@@ -623,7 +624,15 @@ def record_project_ownership(projectfile: Path, identity) -> None:
     marker = projectfile.parent / ".simplhdl-vivado-project.json"
     with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as stream:
         temporary = Path(stream.name)
-        json.dump({"project": str(projectfile.absolute()), "digest": _digest(projectfile), "inputs": identity}, stream)
+        json.dump(
+            {
+                "project": str(projectfile.absolute()),
+                "digest": _digest(projectfile),
+                "inputs": identity,
+                "complete": complete,
+            },
+            stream,
+        )
     try:
         os.replace(temporary, marker)
     finally:
