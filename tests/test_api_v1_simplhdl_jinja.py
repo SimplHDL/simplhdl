@@ -331,6 +331,47 @@ def test_template_output_name_collision_fails_before_rendering(tmp_path, monkeyp
     assert (tmp_path / "two/top.sv.j2").read_text() == "module two; endmodule\n"
 
 
+@pytest.mark.parametrize("alias, message", [("hardlink", "same existing file"), ("symlink", "same output path")])
+def test_info_generate_rejects_linked_output_destinations_before_rendering(
+    tmp_path, monkeypatch, capsys, alias, message
+):
+    first_template = tmp_path / "a.sv.j2"
+    second_template = tmp_path / "b.sv.j2"
+    first_template.write_text("module a; endmodule\n")
+    second_template.write_text("module b; endmodule\n")
+    output_dir = tmp_path / "build/info/jinja2"
+    output_dir.mkdir(parents=True)
+    first_output = output_dir / "a.sv"
+    second_output = output_dir / "b.sv"
+    first_output.write_text("existing output\n")
+    if alias == "hardlink":
+        os.link(first_output, second_output)
+    else:
+        second_output.symlink_to(first_output)
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [a.sv.j2, b.sv.j2]\n")
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--generate", "--files"],
+    )
+
+    assert main() == 1
+    assert message in capsys.readouterr().err.lower()
+    assert first_output.read_text() == second_output.read_text() == "existing output\n"
+    assert os.path.samefile(first_output, second_output)
+    assert first_template.read_text() == "module a; endmodule\n"
+    assert second_template.read_text() == "module b; endmodule\n"
+
+
 def test_template_output_cannot_overwrite_a_project_input(tmp_path, monkeypatch):
     template = tmp_path / "top.sv.j2"
     template.write_text("module generated; endmodule\n")

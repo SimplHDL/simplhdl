@@ -41,9 +41,16 @@ class Jinja2Generator(Generator):
         destinations = [generator_dir.joinpath(file.path.name).with_suffix("") for file in files]
         if len({path.resolve() for path in destinations}) != len(destinations):
             raise ValueError("Jinja2 templates would generate the same output path")
+        destination_identities = [_file_identity(path) for path in destinations]
+        existing_identities = [identity for identity in destination_identities if identity is not None]
+        if len(set(existing_identities)) != len(existing_identities):
+            raise ValueError("Jinja2 output paths refer to the same existing file")
         protected = {file.path.resolve() for view in ("source", "active") for file in project.files(view=view)}
         identities = {identity for path in protected if (identity := _file_identity(path)) is not None}
-        if any(path.resolve() in protected or _file_identity(path) in identities for path in destinations):
+        if any(
+            path.resolve() in protected or identity in identities
+            for path, identity in zip(destinations, destination_identities)
+        ):
             raise ValueError("Jinja2 output would overwrite a project input")
         logger.debug("Running Jinja2 Generator")
         with project.edit():
