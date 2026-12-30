@@ -252,12 +252,12 @@ def mask(node):
     return m
 
 
-def _record_output(generator, source_path, output, file_class, *, after=None):
+def _record_output(generator, source_path, output, file_class, *, after=None, definition=None):
     pending = getattr(generator, "_v1_outputs", None)
     if pending is not None:
-        if any(existing == output for _, existing, _, _ in pending):
+        if any(existing == output for _, existing, _, _, _ in pending):
             raise ValueError(f"Multiple SystemRDL outputs would generate {output}")
-        pending.append((Path(source_path).resolve(), output, file_class.__name__.lower(), after))
+        pending.append((Path(source_path).resolve(), output, file_class.__name__.lower(), after, definition))
     else:
         source = generator.project.defaultDesign.get_file(source_path)
         source.parent.insert_file_after(source, file_class(output))
@@ -291,7 +291,13 @@ class PeakRdlGenerator(Generator):
             f.write(context)
         types = {".sv": SystemVerilogFile, ".v": VerilogFile, ".vhd": VhdlFile}
         if outputfile.suffix in types:
-            _record_output(self, node.inst.def_src_ref.path, outputfile, types[outputfile.suffix])
+            _record_output(
+                self,
+                node.inst.def_src_ref.path,
+                outputfile,
+                types[outputfile.suffix],
+                definition=getattr(node.inst, "original_def", None),
+            )
         elif getattr(self, "_v1_outputs", None) is None:
             # Preserve the legacy helper's source lookup for non-HDL templates.
             self.project.defaultDesign.get_file(node.inst.def_src_ref.path)
@@ -349,8 +355,11 @@ class PeakRdlGenerator(Generator):
             node.inst.inst_name = orig_inst_name
         modulefile: Path = outputdir.joinpath(f"{module_name}.sv").resolve()
         packetfile: Path = outputdir.joinpath(f"{package_name}.sv").resolve()
-        _record_output(self, node.inst.def_src_ref.path, packetfile, SystemVerilogFile)
-        _record_output(self, node.inst.def_src_ref.path, modulefile, SystemVerilogFile, after=packetfile)
+        definition = getattr(node.inst, "original_def", None)
+        _record_output(self, node.inst.def_src_ref.path, packetfile, SystemVerilogFile, definition=definition)
+        _record_output(
+            self, node.inst.def_src_ref.path, modulefile, SystemVerilogFile, after=packetfile, definition=definition
+        )
 
     def _load_config(self) -> dict:
         config: dict = {}
@@ -369,6 +378,18 @@ class PeakRdlGenerator(Generator):
     def _compile_roots(self, rdlfiles) -> list[RootNode]:
         rdlc = SimplHDLRDLCompiler()
         self._source_includes = {}
+        self._definition_owners = {}
+
+        def remember_definition(component, source, seen):
+            if component in seen:
+                return
+            seen.add(component)
+            self._definition_owners.setdefault(component, source)
+            for child in component.children:
+                if child.original_def is not None:
+                    remember_definition(child.original_def, source, seen)
+                remember_definition(child, source, seen)
+
         for udp in ALL_UDPS:
             rdlc.register_udp(udp)
         try:
@@ -376,6 +397,9 @@ class PeakRdlGenerator(Generator):
                 info = rdlc.compile_file(rdlfile.path, defines=self.project.defines)
                 for included in info.included_files:
                     self._source_includes.setdefault(Path(included).resolve(), []).append(rdlfile)
+                seen = set()
+                for definition in rdlc.root.comp_defs.values():
+                    remember_definition(definition, rdlfile, seen)
                 roots = rdlc.elaborate_root_maps()
         except RDLCompileError as e:
             logger.error(str(e))
@@ -490,7 +514,13 @@ class PeakRdlGenerator(Generator):
             source_path = (
                 root.top.inst.def_src_ref.path if getattr(self, "_v1_outputs", None) is not None else rdlfile.path
             )
-            _record_output(self, source_path, root_output, CocotbPythonFile)
+            _record_output(
+                self,
+                source_path,
+                root_output,
+                CocotbPythonFile,
+                definition=getattr(root.top.inst, "original_def", None),
+            )
 
     def _generate_html(self, roots: list[RootNode], output_dir: Path, config: dict) -> None:
         if not config.get("enable", True):
@@ -508,6 +538,12 @@ class PeakRdlGenerator(Generator):
         rdlfiles = project.files(file_type="systemrdlfile", usage=purposes or None)
         if not rdlfiles:
             return
+        by_path = {}
+        for source in rdlfiles:
+            path = source.path.resolve()
+            previous = by_path.setdefault(path, source)
+            if previous.fileset != source.fileset or previous.library != source.library:
+                raise ValueError(f"Cannot determine the Fileset or library for SystemRDL input {path}")
 
         # The existing [peakrdl] table remains readable during migration; v1 plugin
         # settings override individual options without dropping unspecified legacy ones.
@@ -534,11 +570,12 @@ class PeakRdlGenerator(Generator):
 
         if not self._v1_outputs:
             return
-        by_path = {item.path.resolve(): item for item in rdlfiles}
         with project.edit():
             registered = {}
-            for source_path, output, file_type, predecessor in self._v1_outputs:
-                source = by_path.get(source_path)
+            for source_path, output, file_type, predecessor, definition in self._v1_outputs:
+                source = self._definition_owners.get(definition) if definition is not None else None
+                if source is None:
+                    source = by_path.get(source_path)
                 if source is None:
                     candidates = self._source_includes.get(source_path, rdlfiles)
                     source = candidates[0]

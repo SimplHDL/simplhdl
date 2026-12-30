@@ -83,7 +83,9 @@ export SIMPLHDL_SYSTEMRDL_TEMPLATES=/path/to/templates
   but only the template's filename is used for the output; conflicting output paths cause an error.
 - If the output file ends with `.sv`, `.v`, or `.vhd`, it is registered in the source Fileset before the source `.rdl`
   reference. Generated references report the known SystemRDL inputs as partial provenance; includes and template files
-  may provide additional inputs not represented in the model.
+  may provide additional inputs not represented in the model. For included definitions, the generator tracks which RDL
+  compilation introduced each definition rather than assigning ownership based only on the include path. It reports an
+  error when the output's Fileset or library cannot be determined unambiguously.
 
 ### Template Context Globals
 

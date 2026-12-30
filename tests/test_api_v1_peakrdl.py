@@ -416,7 +416,7 @@ def test_peakrdl_outputs_preserve_source_library_override(tmp_path, monkeypatch)
     assert source.read_text() == text
 
 
-def test_peakrdl_reports_ambiguous_include_compilation_contexts(tmp_path, monkeypatch, capsys):
+def test_peakrdl_uses_definition_owner_when_later_include_excludes_it(tmp_path, monkeypatch):
     include = tmp_path / "def.inc"
     include.write_text(
         "`ifndef SKIP_INCLUDED\naddrmap included { reg { field { sw = rw; } value[31:0]; } control; };\n`endif\n"
@@ -445,6 +445,149 @@ def test_peakrdl_reports_ambiguous_include_compilation_contexts(tmp_path, monkey
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert [(ref.path.name, ref.library) for ref in project.files(generated=True)] == [
+                ("included_pkg.sv", "special"),
+                ("included.sv", "special"),
+                ("second_pkg.sv", "common"),
+                ("second.sv", "common"),
+            ]
+            seen.append(True)
+
+    classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.delenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", raising=False)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("hierarchical", [False, True])
+@pytest.mark.parametrize("simulation", [False, True])
+def test_peakrdl_shared_include_tracks_each_definition_compilation(tmp_path, monkeypatch, hierarchical, simulation):
+    include = tmp_path / "defs.inc"
+    first_map = (
+        "addrmap first_leaf { reg { field { sw = rw; } value[31:0]; } control; };\n"
+        "addrmap first { first_leaf leaf; };\n"
+        if hierarchical
+        else "addrmap first { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    )
+    second_map = (
+        "addrmap second_leaf { reg { field { sw = rw; } value[31:0]; } control; };\n"
+        "addrmap second { second_leaf leaf; };\n"
+        if hierarchical
+        else "addrmap second { reg { field { sw = rw; } value[31:0]; } control; };\n"
+    )
+    include_text = f"`ifdef SECOND\n{second_map}`else\n{first_map}`endif\n"
+    include.write_text(include_text)
+    first = tmp_path / "first.rdl"
+    first_text = '`include "defs.inc"\n'
+    first.write_text(first_text)
+    second = tmp_path / "second.rdl"
+    second_text = '`define SECOND\n`include "defs.inc"\n'
+    second.write_text(second_text)
+    cocotb = tmp_path / "test_registers.py"
+    cocotb.write_text("# cocotb test\n")
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "helper.vhd.j2").write_text("-- {{ node.type_name }}\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                first_set = project.add_fileset("first_set", library="first_lib")
+                first_set.add_file(first)
+                second_set = project.add_fileset("second_set", library="second_lib")
+                second_set.depends_on(first_set)
+                second_set.add_file(second)
+                if simulation:
+                    second_set.add_file(cocotb)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation" if simulation else "implementation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outputs = project.files(generated=True)
+            first_leaf = "first_leaf" if hierarchical else "first"
+            second_leaf = "second_leaf" if hierarchical else "second"
+            expected = [
+                ("first_helper.vhd", "first_set", "first_lib"),
+                (f"{first_leaf}_pkg.sv", "first_set", "first_lib"),
+                (f"{first_leaf}.sv", "first_set", "first_lib"),
+            ]
+            if simulation:
+                expected.append(("ralmodel.py", "first_set", "first_lib"))
+            expected.extend(
+                [
+                    ("second_helper.vhd", "second_set", "second_lib"),
+                    (f"{second_leaf}_pkg.sv", "second_set", "second_lib"),
+                    (f"{second_leaf}.sv", "second_set", "second_lib"),
+                ]
+            )
+            if simulation:
+                expected.append(("second_ralmodel.py", "second_set", "second_lib"))
+            assert [(ref.path.name, ref.fileset.name, ref.library) for ref in outputs] == expected
+            assert all([item.path for item in ref.inputs] == [first, second] for ref in outputs)
+            assert all(not ref.inputs_complete for ref in outputs)
+            assert project.validate_compile_plan(project.files(file_type="systemverilogfile")).can_continue
+            assert [ref.path for ref in project.files(view="source")] == [
+                first,
+                second,
+                *([cocotb] if simulation else []),
+            ]
+            seen.append(True)
+
+    classes = {"parser": TestParser, "peakrdl_generator": PeakRdlGenerator, "test": TestFlow}
+    entries = [SimpleNamespace(name=name, load=lambda cls=cls: cls) for name, cls in classes.items()]
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    monkeypatch.setenv("SIMPLHDL_SYSTEMRDL_TEMPLATES", str(templates))
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "test"])
+
+    assert main() is None
+    assert seen == [True]
+    assert first.read_text() == first_text and second.read_text() == second_text and include.read_text() == include_text
+
+
+def test_peakrdl_reports_ambiguous_source_compilation_contexts(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "registers.rdl"
+    source.write_text("addrmap registers { reg { field { sw = rw; } value[31:0]; } control; };\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                first = project.add_fileset("first", library="first_lib")
+                first.add_file(source, usage="simulation")
+                second = project.add_fileset("second", library="second_lib")
+                second.depends_on(first)
+                second.add_file(source, usage="implementation")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation", "implementation"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
             seen.append(True)
