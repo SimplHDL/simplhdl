@@ -1268,9 +1268,9 @@ class Project:
 
         The current provisional implementation compares resolved path where possible, effective type, library,
         generated status, and properties marked as affecting compilation. Descriptive properties do not distinguish
-        uses. A single-usage query combines equivalent declarations applicable to that usage; an unfiltered or
-        multi-usage query combines only declarations with equal usage sets. The selected representative supplies the
-        path and descriptive properties, while declarations and their order constraints are retained in the model.
+        uses. Usage-filtered queries combine equivalent declarations whose selected usages overlap; an unfiltered query
+        combines declarations with equal usage sets. The selected representative supplies the path and descriptive
+        properties, while declarations and their order constraints are retained in the model.
         These comparison and representative-selection rules are not a released compatibility contract.
 
         When a usage is selected, two declarations that differ only in applicability but have identical effective

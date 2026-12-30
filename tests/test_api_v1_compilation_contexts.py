@@ -1,10 +1,237 @@
 from __future__ import annotations
 
+import pytest
+
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import FileProperty, FileType, Flow, FlowInfo, Generator, Parser, SourceLocation
+from simplhdl.api.v1 import DiagnosticFailure, FileProperty, FileType, Flow, FlowInfo, Generator, Parser, SourceLocation
 from simplhdl.plugin.flow import FlowBase
 
 from tests.test_api_v1_fileset_hierarchies import install_plugins
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ordered_union_selects_overlapping_equivalent_reference_once(tmp_path, monkeypatch, reverse):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            declarations = (["simulation", "implementation"], ["simulation"])
+            if reverse:
+                declarations = tuple(reversed(declarations))
+            with project.edit() as edit:
+                for index, usage in enumerate(declarations):
+                    project.add_fileset(str(index)).add_file(
+                        tmp_path / "source", usage=usage, source_location=SourceLocation(spec_path, line=index + 1)
+                    )
+            observed.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            count = len(context.diagnostics.diagnostics)
+            selections = [project.files(usage=usage) for usage in ("simulation", "implementation")]
+            selections.append(project.files(usage=["simulation", "implementation"]))
+            selections.append(project.files(usage=["simulation", "implementation"]))
+            observed.append([[ref.path for ref in selection] for selection in selections])
+            assert len(context.diagnostics.diagnostics) == count
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    result, selections = observed
+    assert selections == [[tmp_path / "source"]] * 4
+    (warning,) = result.diagnostics
+    assert warning.identifier == "simplhdl.duplicate_reference"
+    assert {loc.source_location.line for loc in warning.locations} == {1, 2}
+
+
+def test_ordered_union_preserves_contexts_symlink_paths_and_both_orders(tmp_path, monkeypatch):
+    target = tmp_path / "source"
+    target.write_text("source")
+    alias = tmp_path / "alias"
+    alias.symlink_to(target)
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(
+                FileType("plugin.source", properties={"flags": FileProperty([], affects_compilation=True)})
+            )
+            with project.edit() as edit:
+                both = project.add_fileset("both", library="work")
+                both.add_file(tmp_path / "x")
+                both.add_file(alias, file_type="plugin.source", source_location=SourceLocation(spec_path, line=1))
+                both.add_file(tmp_path / "y")
+                sim = project.add_fileset("sim", library="work")
+                sim.add_file(tmp_path / "p", usage="simulation")
+                sim.add_file(
+                    target,
+                    file_type="plugin.source",
+                    usage="simulation",
+                    source_location=SourceLocation(spec_path, line=2),
+                )
+                sim.add_file(tmp_path / "q", usage="simulation")
+                project.add_fileset("other", library="other").add_file(target, file_type="plugin.source")
+                different = project.add_fileset("different", library="work").add_file(target, file_type="plugin.source")
+                project.update_file(different, properties={"flags": ["different"]})
+            observed.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            count = len(context.diagnostics.diagnostics)
+            refs = project.files(usage=["simulation", "implementation"])
+            observed.append([(ref.path, ref.library, ref.properties.get("flags")) for ref in refs])
+            project.files(usage=["implementation", "simulation"])
+            assert len(context.diagnostics.diagnostics) == count
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    result, refs = observed
+    sources = [(path, library, flags) for path, library, flags in refs if path in (target, alias)]
+    assert len(sources) == 3
+    assert {(library, tuple(flags)) for _, library, flags in sources} == {
+        ("work", ()),
+        ("work", ("different",)),
+        ("other", ()),
+    }
+    main_ref = next(item for item in sources if item[1:] == ("work", []))
+    assert main_ref[0] in (alias, target)
+    index = refs.index(main_ref)
+    names = [path.name for path, _, _ in refs]
+    assert names.index("x") < index < names.index("y")
+    assert names.index("p") < index < names.index("q")
+    (warning,) = result.diagnostics
+    assert warning.identifier == "simplhdl.duplicate_reference"
+    assert {loc.source_location.line for loc in warning.locations} == {1, 2}
+    assert {loc.model_object.path for loc in warning.locations} == {alias, target}
+
+
+def test_ordered_union_diagnoses_conflict_created_only_by_partial_overlap(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit() as edit:
+                first = project.add_fileset("first")
+                first.add_file(tmp_path / "a", source_location=SourceLocation(spec_path, line=1))
+                first.add_file(
+                    tmp_path / "b", usage="implementation", source_location=SourceLocation(spec_path, line=2)
+                )
+                second = project.add_fileset("second")
+                second.add_file(tmp_path / "b", source_location=SourceLocation(spec_path, line=3))
+                second.add_file(tmp_path / "a", usage="simulation", source_location=SourceLocation(spec_path, line=4))
+            results.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            raise AssertionError("the ordered union contradiction must stop the flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() == 1
+    error = next(d for d in results[0].diagnostics if d.severity == "error")
+    assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
+
+
+def test_ordered_union_keeps_disjoint_uses_distinct_without_duplicate_warning(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit() as edit:
+                for usage in ("simulation", "implementation"):
+                    project.add_fileset(usage).add_file(tmp_path / "source", usage=usage)
+            observed.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append([ref.usage for ref in project.files(usage=["simulation", "implementation"])])
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert not observed[0].diagnostics
+    assert set(observed[1]) == {frozenset({"simulation"}), frozenset({"implementation"})}
+
+
+def test_ordered_union_coalesces_transitive_overlap_regardless_of_declaration_order(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit() as edit:
+                for index, usages in enumerate(("simulation", "implementation", ["simulation", "implementation"])):
+                    project.add_fileset(str(index)).add_file(tmp_path / "source", usage=usages)
+            observed.append(edit.result)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append([(ref.path, ref.usage) for ref in project.files(usage=["simulation", "implementation"])])
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    assert observed[1] == [(tmp_path / "source", frozenset({"simulation", "implementation"}))]
+    assert len(observed[0].diagnostics) == 2
+
+
+def test_ordered_subset_cycle_reports_declaration_contexts(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                declarations = (
+                    ("simulation", "implementation"),
+                    (["implementation", "lint"], ["simulation", "lint"]),
+                )
+                for index, usages in enumerate(declarations):
+                    fileset = project.add_fileset(str(index))
+                    for offset, usage in enumerate(usages):
+                        fileset.add_file(
+                            tmp_path / "source",
+                            usage=usage,
+                            source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
+                        )
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            with pytest.raises(DiagnosticFailure):
+                project.files(usage=["simulation", "implementation"])
+            observed.extend(context.diagnostics.diagnostics)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() == 1
+    error = next(d for d in observed if d.severity == "error")
+    assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
 
 
 def test_same_source_in_different_libraries_remains_distinct(tmp_path, monkeypatch):
