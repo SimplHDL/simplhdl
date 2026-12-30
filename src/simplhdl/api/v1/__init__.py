@@ -1372,6 +1372,10 @@ class Project:
         replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
         source_location: SourceLocation | None = None,
+        library: str | None = None,
+        usage: Sequence[str] | str | None = None,
+        properties: Mapping[str, object] | None = None,
+        order: float | None = None,
     ) -> FileReference:
         """Record a generated file and its input references.
 
@@ -1415,6 +1419,10 @@ class Project:
             replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
             source_location: Location of the output declaration, if available.
+            library: Optional library override; None uses the Fileset default.
+            usage: Output usages; None selects the type default.
+            properties: Type-defined property overrides for the output.
+            order: Optional numeric compile-order override.
 
         Returns:
             A reference to the generated file.
