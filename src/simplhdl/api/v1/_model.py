@@ -9,7 +9,7 @@ from collections.abc import MutableMapping
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
-from threading import RLock, get_ident
+from threading import get_ident
 from types import MappingProxyType
 
 import networkx as nx
@@ -74,10 +74,9 @@ class _Settings(MutableMapping[str, object]):
         self._settings = settings
 
     def _entries(self):
-        # Legacy plugins can still insert a str subclass directly. Compare its
-        # underlying text without invoking mutable hash or equality overrides.
+        # Compare underlying text without exposing mutable key aliases.
         entries = {}
-        for key, value in self._settings.items():
+        for key, value in self._settings._snapshot().items():
             name = str.__str__(key)
             if name in entries:
                 raise ProjectError(f"Cannot faithfully represent duplicate project setting name {name!r}")
@@ -342,12 +341,29 @@ class ProjectView(Project):
         self._context = context
         self._editing = False
         self._edit_owner = None
-        self._lock = RLock()
+        self._lock = core._settings_coordinator.lock
         self._generation = None
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
         self._warned_duplicates = set()
+        core._settings_coordinator.bind(
+            self._check_legacy_setting_write, self._check_legacy_setting_conflict, self._report_legacy_setting_error
+        )
+
+    def _check_legacy_setting_write(self):
+        if self._failed or self._context.diagnostics.failed:
+            raise ProjectError("A failed project cannot be modified through legacy settings")
+
+    def _check_legacy_setting_conflict(self):
+        if self._editing and self._edit_owner != get_ident():
+            error = ProjectError("Legacy setting write conflicts with an active project edit")
+            self._report_legacy_setting_error(error)
+            raise error
+
+    def _report_legacy_setting_error(self, error):
+        self._failed = True
+        self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
 
     @property
     @_stable_read

@@ -1234,13 +1234,15 @@ class Project:
     mutable value, edit a detached copy and reassign it inside an edit; in-place changes to a retrieved value alone do
     not update the model. The same applies to values returned by mapping methods such as get and setdefault.
     Setting names are strings; string subclasses are interpreted by their underlying text and exposed as ordinary
-    strings. If distinct legacy names have the same underlying text, v1 access fails rather than silently merging them.
+    strings. Legacy names whose equality or hashing cannot be safely preserved are rejected rather than silently merged.
 
     Supported value types and exact operations remain provisional. For now, detached values can contain built-in
-    None, bool, int, float, complex, str, bytes, bytearray, list, tuple, dict, set, and frozenset values, including
-    nested and cyclic containers. Other types are rejected on v1 reads and writes because arbitrary copying cannot
-    safely guarantee isolation. Legacy plugins continue to access the same underlying settings through their legacy
-    interface, which does not provide the v1 edit guard or detached-value guarantee.
+    None, bool, int, float, complex, str, bytes, bytearray, range, list, tuple, dict, set, frozenset, and standard
+    pathlib path values, including nested and cyclic containers. Other types are rejected on v1 reads and writes because
+    arbitrary copying cannot safely guarantee isolation. The temporary legacy adapter coordinates these four settings
+    mappings and their supported nested built-in containers with v1 edits, copies mutable inputs, and rejects values it
+    cannot safely isolate. This is not a permanent compatibility guarantee. Other legacy-facing model attributes are
+    not covered by this adapter and must not be assumed safe for concurrent legacy mutation.
 
     Attributes:
         name: Project name.

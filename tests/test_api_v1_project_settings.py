@@ -285,7 +285,7 @@ def test_nested_settings_interoperate_with_legacy_plugins(tmp_path, monkeypatch)
     assert observed == [{"values": ["legacy", "not yet stored"]}]
 
 
-def test_opaque_values_that_cannot_be_safely_detached_are_rejected(tmp_path, monkeypatch):
+def test_v1_opaque_values_that_cannot_be_safely_detached_are_rejected(tmp_path, monkeypatch):
     spec = tmp_path / "legacy.spec"
     spec.write_text("settings")
     observed = []
@@ -299,14 +299,11 @@ def test_opaque_values_that_cannot_be_safely_detached_are_rejected(tmp_path, mon
             return filename == spec
 
         def parse(self, filename, project, args):
-            project.defines["opaque"] = {"nested": SharedValue()}
             project.defines["safe"] = "original"
             return Fileset("legacy-settings")
 
     class SettingsGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with pytest.raises(ProjectError, match="safely detach"):
-                project.defines["opaque"]
             with project.edit():
                 with pytest.raises(ProjectError, match="safely detach"):
                     project.defines["safe"] = {"nested": SharedValue()}
@@ -455,7 +452,7 @@ def test_v1_handles_legacy_string_subclass_names(tmp_path, monkeypatch):
     assert all(type(name) is str for names, _ in observed for name in names)
 
 
-def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monkeypatch):
+def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monkeypatch, capsys):
     spec = tmp_path / "legacy.spec"
     spec.write_text("settings")
     observed = []
@@ -477,11 +474,7 @@ def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monk
 
     class SettingsGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with pytest.raises(ProjectError, match="duplicate project setting name"):
-                list(project.defines)
-            with project.edit():
-                with pytest.raises(ProjectError, match="duplicate project setting name"):
-                    project.defines["same"] = "replacement"
+            pytest.fail("unsafe legacy names must stop the run")
 
     class LegacyFlow(FlowBase):
         @classmethod
@@ -502,5 +495,6 @@ def test_legacy_names_with_identical_text_are_not_silently_merged(tmp_path, monk
         sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "legacy-settings"]
     )
 
-    assert main() is None
-    assert observed == ["first", "second"]
+    assert main() == 1
+    assert not observed
+    assert "Cannot safely isolate legacy project setting text" in capsys.readouterr().err

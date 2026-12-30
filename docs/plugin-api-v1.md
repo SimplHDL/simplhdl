@@ -80,6 +80,12 @@ run, safely stopping or awaiting parallel workers. Diagnostics demoted to warnin
 rules. Provisionally, the outer `EditSession.result` reports preparation diagnostics only; it is not the full model
 validation result. Full validation diagnostics are available through the run context at lifecycle boundaries.
 
+During migration, the temporary legacy adapter coordinates defines, parameters, generics, and plusargs with v1 edits.
+It copies mutable inputs, guards supported nested built-in containers, and reports values it cannot safely isolate.
+This does not promise permanent unversioned compatibility or protect unrelated legacy-facing model attributes from
+concurrent mutation. In particular, legacy `Project.part`, `Design.toplevels`, hooks, targets, Filesets, and Files are
+not covered by the settings adapter; mixed runs with concurrent legacy writes through those paths remain unsafe.
+
 ```python
 with project.edit() as edit:
     ...  # Update the model.

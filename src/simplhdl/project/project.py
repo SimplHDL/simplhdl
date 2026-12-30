@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -38,13 +39,16 @@ class Project(metaclass=_ProjectSingleton):
     _instance: Project | None = None
 
     def __init__(self, name: str, **attributes) -> None:
+        from ._guarded_settings import GuardedSettings, SettingsCoordinator
+
         self._name = name
         self._designs: list[Design] = []
         self._part: str | None = None
-        self._generics: dict[str, str] = {}
-        self._parameters: dict[str, str] = {}
-        self._defines: dict[str, str] = {}
-        self._plusargs: dict[str, str] = {}
+        self._settings_coordinator = SettingsCoordinator()
+        self._generics = GuardedSettings(self._settings_coordinator)
+        self._parameters = GuardedSettings(self._settings_coordinator)
+        self._defines = GuardedSettings(self._settings_coordinator)
+        self._plusargs = GuardedSettings(self._settings_coordinator)
         self._hooks: dict[str, list[str]] = {}
         self._targets: dict[str, Target] = {}
         self._builddir: Path | None = None
@@ -81,19 +85,19 @@ class Project(metaclass=_ProjectSingleton):
         self._part = part
 
     @property
-    def generics(self) -> dict[str, str]:
+    def generics(self) -> MutableMapping[str, object]:
         return self._generics
 
     @property
-    def parameters(self) -> dict[str, str]:
+    def parameters(self) -> MutableMapping[str, object]:
         return self._parameters
 
     @property
-    def defines(self) -> dict[str, str]:
+    def defines(self) -> MutableMapping[str, object]:
         return self._defines
 
     @property
-    def plusargs(self) -> dict[str, str]:
+    def plusargs(self) -> MutableMapping[str, object]:
         return self._plusargs
 
     @property
