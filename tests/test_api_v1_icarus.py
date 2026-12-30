@@ -24,9 +24,10 @@ def test_icarus_cli_runs_parsed_project_with_generated_ordered_inputs_and_settin
     (tmp_path / "child.v").write_text("module child; endmodule\n")
     (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
     (tmp_path / "defs.vh").write_text("`define LOCAL 1\n")
+    (tmp_path / "image.hex").write_text("01\n")
     spec = tmp_path / "project.yml"
     spec.write_text(
-        "#%SimplAPI=1.0\ntop: top\ndependencies: [child.yml]\nfiles: [defs.vh, top.sv.j2]\n"
+        "#%SimplAPI=1.0\ntop: top\ndependencies: [child.yml]\nfiles: [defs.vh, top.sv.j2, image.hex]\n"
         "defines: {FEATURE: 1}\nparameters: {WIDTH: 8}\nplusargs: {TEST: smoke}\n"
     )
     bindir = tmp_path / "bin"
@@ -59,6 +60,7 @@ def test_icarus_cli_runs_parsed_project_with_generated_ordered_inputs_and_settin
     assert "-Ptop.WIDTH=8" in (build / "compiler.args").read_text()
     assert "+TEST=smoke" in (build / "simulator.args").read_text()
     assert (build / "jinja2/top.sv").read_text() == "module top; endmodule"
+    assert (build / "image.hex").read_text() == "01\n"
 
 
 def test_icarus_target_selects_specialized_simulation_files_and_search_directory(tmp_path, monkeypatch):
@@ -276,14 +278,24 @@ def test_icarus_rejects_same_source_in_different_libraries(tmp_path, monkeypatch
     assert not (tmp_path / "build/icarus/compiled").exists()
 
 
-def test_icarus_can_use_memory_file_already_in_build_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_icarus_can_use_memory_file_already_in_build_directory(tmp_path, monkeypatch, alias):
     build = tmp_path / "build/icarus"
     build.mkdir(parents=True)
-    memory = build / "image.hex"
+    destination = build / "image.hex"
+    if alias == "direct":
+        memory = destination
+    else:
+        (tmp_path / "inputs").mkdir()
+        memory = tmp_path / "inputs/image.hex"
     memory.write_text("01\n")
+    if alias == "symlink":
+        destination.symlink_to(memory)
+    elif alias == "hardlink":
+        os.link(memory, destination)
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     spec = tmp_path / "project.yml"
-    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, build/icarus/image.hex]\n")
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, {memory.relative_to(tmp_path)}]\n")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     compiler = bindir / "iverilog"
@@ -304,6 +316,248 @@ def test_icarus_can_use_memory_file_already_in_build_directory(tmp_path, monkeyp
 
     assert main() is None
     assert memory.read_text() == "01\n"
+    assert destination.read_text() == "01\n"
+
+
+def test_icarus_preflights_memory_copies_before_touching_declared_sources(tmp_path, monkeypatch, capsys):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "safe.hex").write_text("safe\n")
+    source = inputs / "image.hex"
+    source.write_text("source\n")
+    build = tmp_path / "build/icarus"
+    build.mkdir(parents=True)
+    declared_destination = build / "image.hex"
+    declared_destination.write_text("protected\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, inputs/safe.hex, inputs/image.hex, build/icarus/image.hex]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "generate"],
+    )
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert source.read_text() == "source\n"
+    assert declared_destination.read_text() == "protected\n"
+    assert not (build / "safe.hex").exists()
+
+
+def test_icarus_rejects_distinct_memory_inputs_with_the_same_output_name(tmp_path, monkeypatch, capsys):
+    for dirname, content in (("first", "first\n"), ("second", "second\n")):
+        (tmp_path / dirname).mkdir()
+        (tmp_path / dirname / "image.hex").write_text(content)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, first/image.hex, second/image.hex]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "generate"],
+    )
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert (tmp_path / "first/image.hex").read_text() == "first\n"
+    assert (tmp_path / "second/image.hex").read_text() == "second\n"
+    assert not (tmp_path / "build/icarus/image.hex").exists()
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+def test_icarus_rejects_memory_destinations_that_alias_one_another(tmp_path, monkeypatch, capsys, alias):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs/one.hex").write_text("one\n")
+    (tmp_path / "inputs/two.hex").write_text("two\n")
+    build = tmp_path / "build/icarus"
+    build.mkdir(parents=True)
+    first, second = build / "one.hex", build / "two.hex"
+    first.write_text("existing\n")
+    if alias == "symlink":
+        second.symlink_to(first)
+    else:
+        os.link(first, second)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, inputs/one.hex, inputs/two.hex]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "generate"],
+    )
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert first.read_text() == second.read_text() == "existing\n"
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_icarus_protects_implementation_only_sources_from_memory_destination_aliases(
+    tmp_path, monkeypatch, capsys, alias
+):
+    (tmp_path / "inputs").mkdir()
+    memory = tmp_path / "inputs/image.hex"
+    memory.write_text("memory\n")
+    build = tmp_path / "build/icarus"
+    build.mkdir(parents=True)
+    destination = build / "image.hex"
+    protected = destination if alias == "direct" else tmp_path / "protected.dat"
+    protected.write_text("protected\n")
+    if alias == "symlink":
+        destination.symlink_to(protected)
+    elif alias == "hardlink":
+        os.link(protected, destination)
+    top = tmp_path / "top.sv"
+    top.write_text("module top; endmodule\n")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(top)
+                fileset.add_file(memory, usage="simulation")
+                fileset.add_file(protected, usage="implementation")
+                project.top_levels = ["top"]
+
+    classes = {"parser": Inputs, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "generate"],
+    )
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert protected.read_text() == "protected\n"
+    assert destination.read_text() == "protected\n"
+    assert memory.read_text() == "memory\n"
+
+
+def test_icarus_protects_replaced_source_from_memory_destination(tmp_path, monkeypatch, capsys):
+    (tmp_path / "inputs").mkdir()
+    memory = tmp_path / "inputs/image.hex"
+    memory.write_text("memory\n")
+    protected = tmp_path / "protected.dat"
+    protected.write_text("original\n")
+    top = tmp_path / "top.sv"
+    top.write_text("module top; endmodule\n")
+    build = tmp_path / "build/icarus"
+    build.mkdir(parents=True)
+    destination = build / "image.hex"
+    os.link(protected, destination)
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    compiler = bindir / "iverilog"
+    compiler.write_text("#!/bin/sh\nexit 0\n")
+    compiler.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(top)
+                fileset.add_file(memory, usage="simulation")
+                fileset.add_file(protected, usage="implementation")
+                project.top_levels = ["top"]
+
+    class Replace(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            source = next(file for file in project.files() if file.path == protected)
+            output = generator_dir / "replacement.dat"
+            output.write_text("generated\n")
+            with project.edit():
+                project.add_generated_file(
+                    output,
+                    fileset=source.fileset,
+                    file_type=None,
+                    usage="implementation",
+                    inputs=[source],
+                    replaces=source,
+                )
+
+    classes = {"parser": Inputs, "replace": Replace, "icarus": IcarusFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "generate"],
+    )
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert protected.read_text() == "original\n"
+    assert destination.read_text() == "original\n"
+    assert memory.read_text() == "memory\n"
 
 
 def test_icarus_rejects_a_missing_required_compile_predecessor(tmp_path, monkeypatch, capsys):

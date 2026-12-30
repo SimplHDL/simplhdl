@@ -68,11 +68,30 @@ class SimulationFlowV1(Flow):
         return paths
 
     def copy_memory_files(self):
-        for file in self.files:
-            if self.is_type(file, "memoryfile"):
-                destination = self.builddir / file.path.name
-                if file.path.resolve() != destination.resolve():
-                    shutil.copy(file.path, destination)
+        copies = [
+            (file.path, self.builddir / file.path.name) for file in self.files if self.is_type(file, "memoryfile")
+        ]
+        sources = [file.path for view in ("source", "active") for file in self.project.files(view=view)]
+        for index, (source, destination) in enumerate(copies):
+            for other_source, other_destination in copies[:index]:
+                if self._same_path(destination, other_destination) and not self._same_path(source, other_source):
+                    raise FlowError(f"Memory inputs {other_source} and {source} have the same output {destination}")
+            if self._same_path(source, destination):
+                continue
+            if any(self._same_path(destination, protected) for protected in sources):
+                raise FlowError(f"Memory output {destination} would overwrite a declared project source")
+        for source, destination in copies:
+            if not self._same_path(source, destination):
+                shutil.copy(source, destination)
+
+    @staticmethod
+    def _same_path(first, second):
+        if first.resolve() == second.resolve():
+            return True
+        try:
+            return os.path.samefile(first, second)
+        except FileNotFoundError:
+            return False
 
     def environment(self):
         env = os.environ.copy()
