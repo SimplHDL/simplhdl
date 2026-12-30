@@ -4,6 +4,8 @@ import logging
 import os
 
 from simplhdl.api.v1 import Generator
+from simplhdl.plugin.flow import FlowCategory
+from simplhdl.project.files import UsedIn
 from simplhdl.utils import jinja2_copy
 
 logger = logging.getLogger(__name__)
@@ -11,6 +13,17 @@ logger = logging.getLogger(__name__)
 
 class Jinja2Generator(Generator):
     priority = 100
+    # Temporary inspection bridge; the core checks specializations in its registry.
+    inspection_input_type = "jinja2file"
+
+    def accepts_inspection_input(self, file, flow):
+        """Provide a legacy inspection hint; execution uses the v1 model query."""
+        category = getattr(flow, "category", FlowCategory.DEFAULT)
+        if category == FlowCategory.SIMULATION:
+            return UsedIn.SIMULATION in file.usedin
+        if category == FlowCategory.IMPLEMENTATION:
+            return UsedIn.IMPLEMENTATION in file.usedin
+        return True
 
     def run(self, context, config, project, flow, generator_dir):
         purposes = flow.categories & {"simulation", "implementation"}

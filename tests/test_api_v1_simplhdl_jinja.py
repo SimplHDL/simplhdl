@@ -4,12 +4,15 @@ import sys
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
+import pytest
+
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import Flow, FlowInfo, Parser
-from simplhdl.plugin.flow import FlowBase, FlowFactory
+from simplhdl.api.v1 import FileType, Flow, FlowInfo, Generator, Parser
+from simplhdl.plugin.flow import FlowBase, FlowCategory, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
+from simplhdl.project.files import SystemVerilogFile, UsedIn
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 
@@ -178,6 +181,10 @@ def test_named_target_runs_legacy_flow_with_rendered_template(tmp_path, monkeypa
     )
     seen = []
 
+    class ExecutionOnlyJinja(Jinja2Generator):
+        def accepts_inspection_input(self, file, flow):
+            raise AssertionError("inspection hints must not control execution")
+
     class Inspect(FlowBase):
         @classmethod
         def parse_args(cls, subparsers):
@@ -191,7 +198,7 @@ def test_named_target_runs_legacy_flow_with_rendered_template(tmp_path, monkeypa
             )
             assert output.path.read_text() == "module top; endmodule"
 
-    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": ExecutionOnlyJinja, "inspect": Inspect}
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
@@ -348,3 +355,116 @@ def test_template_output_cannot_overwrite_a_project_input(tmp_path, monkeypatch)
 
     assert main() == 1
     assert original.read_text() == "module original; endmodule\n"
+
+
+@pytest.mark.parametrize("parents", [["jinja2file"], ["file", "jinja2file"]])
+def test_flow_inspection_selects_specialized_template_inputs_by_usage(tmp_path, monkeypatch, capsys, parents):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    for name in ("sim.custom", "impl.custom", "timing.xdc"):
+        (tmp_path / name).write_text("source")
+
+    class Inputs(Parser):
+        @classmethod
+        def register_file_types(cls, registry):
+            registry.register(FileType("custom.template", parents=parents), extensions=[".custom"])
+
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(tmp_path / "sim.custom", usage="simulation")
+                fileset.add_file(tmp_path / "impl.custom", usage="implementation")
+                fileset.add_file(tmp_path / "timing.xdc")
+
+    class SimFlow(FlowBase):
+        usedin = UsedIn.SIMULATION
+        supported_file_types = (SystemVerilogFile,)
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.category = FlowCategory.SIMULATION
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("sim")
+
+        def run(self):
+            raise AssertionError("inspection does not execute the inspected Flow")
+
+    classes = {"parser": Inputs, "jinja2": Jinja2Generator, "sim": SimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "sim", "--files"],
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert "sim.custom" in output
+    assert "impl.custom" not in output and "timing.xdc" not in output
+
+
+@pytest.mark.parametrize("hint", ["missing", "noncallable", "invalid", "raises", "attribute_raises"])
+def test_unusable_generator_inspection_hint_keeps_conservative_view(tmp_path, monkeypatch, capsys, caplog, hint):
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [source.sv, timing.xdc]\n")
+    for name in ("source.sv", "timing.xdc"):
+        (tmp_path / name).write_text("source")
+
+    class OtherGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without --generate must not execute generators")
+
+    if hint == "noncallable":
+        OtherGenerator.accepts_inspection_input = "not callable"
+    elif hint == "invalid":
+        OtherGenerator.accepts_inspection_input = lambda self, file, flow: None
+    elif hint == "raises":
+
+        def broken(self, file, flow):
+            raise ValueError("bad hint")
+
+        OtherGenerator.accepts_inspection_input = broken
+    elif hint == "attribute_raises":
+
+        def broken_attribute(self):
+            raise ValueError("bad hint attribute")
+
+        OtherGenerator.accepts_inspection_input = property(broken_attribute)
+
+    class SimFlow(FlowBase):
+        supported_file_types = (SystemVerilogFile,)
+
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("sim")
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"simplhdl_parser": SimplHdlParser, "other": OtherGenerator, "sim": SimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "sim", "--files"],
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert "source.sv" in output and "timing.xdc" in output
+    assert "incomplete" in caplog.text.lower()
