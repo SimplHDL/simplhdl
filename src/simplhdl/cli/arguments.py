@@ -109,7 +109,7 @@ def _track_actions(parser: argparse.ArgumentParser, explicit: set[str], destinat
 
 
 def parse_arguments(
-    args: Sequence[str] = None, namespace: None = None, *, context: RunContext | None = None
+    args: Sequence[str] = None, namespace: argparse.Namespace | None = None, *, context: RunContext | None = None
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="simpl",
