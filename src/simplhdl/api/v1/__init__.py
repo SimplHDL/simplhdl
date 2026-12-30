@@ -573,6 +573,7 @@ class DiagnosticRegistry:
             "simplhdl.plugin_registration": "fatal",
             "simplhdl.plugin_error": "fatal",
             "simplhdl.model_validation": "error",
+            "simplhdl.order_override": "warning",
             "simplhdl.unmatched_severity_override": "warning",
             "simplhdl.invalid_cli_option": "error",
             "simplhdl.invalid_config_option": "warning",
@@ -842,6 +843,8 @@ class Fileset:
         file_type: str | None = None,
         usage: Sequence[str] | None = None,
         source_location: SourceLocation | None = None,
+        order: float | None = None,
+        before: Sequence[FileReference] = (),
     ) -> FileReference:
         """Add a file reference to this fileset.
 
@@ -864,6 +867,9 @@ class Fileset:
             file_type: Explicit type identifier from the project specification, if supplied.
             usage: Intended usages, such as simulation or implementation; file types provide defaults.
             source_location: Location of the file declaration, if available.
+            order: Optional numeric compile-order override; lower values compile first. Conflicts with dependencies
+                produce a warning. This interface is provisional.
+            before: References that must compile after this declaration. The signature is provisional.
 
         Returns:
             The reference created for this declaration.
@@ -1154,8 +1160,9 @@ class Project:
 
         The identifier is scoped to the project and may include context such as a specification path and library.
         When a compatible fileset already exists, return it without populating it again. Reusing an identifier for
-        incompatible configurations is an error, and the diagnostic identifies both declarations. The detailed
-        compatibility rules are still under review.
+        incompatible configurations is an error, and the diagnostic identifies both declarations. Provisionally,
+        explicit default libraries must match; display names do not affect compatibility. The detailed compatibility
+        rules are still under review.
 
         A parser must link the returned fileset to each parent, whether newly created or reused. It should populate the
         fileset only when created is True. Use add_fileset for a new fileset that has no source identifier. Plugin
