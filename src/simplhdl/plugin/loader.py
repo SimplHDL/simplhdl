@@ -9,7 +9,8 @@ except ImportError:
 
 from typing import Iterator
 
-from ..api.v1 import Flow, Generator, Parser, RunContext
+from ..api.v1 import DiagnosticFailure, Flow, Generator, Parser, RunContext
+from ..api.v1._runtime import plugin_config
 from ..cli.info import Info
 from ..cli.run import Run
 from .flow import FlowBase, FlowFactory
@@ -68,6 +69,11 @@ def load_external_plugins(context: RunContext | None = None) -> None:
                 register = getattr(PluginClass, "register_diagnostics", None)
                 if register is not None:
                     register(context.diagnostic_registry)
+                register_types = getattr(PluginClass, "register_file_types", None)
+                if register_types is not None:
+                    # The core mapping must be available before conflicting defaults are activated.
+                    plugin_config(context, "parser", "")
+                    register_types(context.file_types)
 
             if issubclass(PluginClass, (ParserBase, Parser)):
                 ParserFactory.register(plugin.name, PluginClass)
@@ -81,6 +87,8 @@ def load_external_plugins(context: RunContext | None = None) -> None:
                 FlowFactory.register(plugin.name, PluginClass)
                 logger.debug(f"Registered external flow: {plugin.name}")
 
+        except DiagnosticFailure:
+            raise
         except Exception as e:
             if context is None:
                 logger.error(f"Failed to load or register plugin {plugin.name}: {e}")
