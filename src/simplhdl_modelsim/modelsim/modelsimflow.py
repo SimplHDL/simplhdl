@@ -345,12 +345,6 @@ class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
             raise FlowError("ModelSim is not setup correctly")
         files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
         self.cocotb = SiemensCocotb(self, files)
-        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
-        outputs = [self.builddir / name for name in ("Makefile", "modelsim.tcl", "run.do")]
-        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
-            outputs.append(self.builddir / ini[-1].path.name)
-        preflight_outputs(self, outputs)
-        self.copy_memory_files()
         self.libraries = list(project.libraries)
         known_libraries = {library.name for library in self.libraries}
         for file in files:
@@ -358,6 +352,17 @@ class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
             if name not in known_libraries:
                 self.libraries.append(SimpleNamespace(name=name, path=name, external=False))
                 known_libraries.add(name)
+        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
+        outputs = [self.builddir / name for name in ("Makefile", "modelsim.tcl", "run.do")]
+        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            outputs.append(self.builddir / ini[-1].path.name)
+        if self.args.step != "generate" and files:
+            outputs.extend(self.builddir / f".simplhdl-lib-{index}" for index in range(len(self.libraries)))
+            outputs.extend(self.builddir / f".simplhdl-compile-{index}" for index in range(len(files)))
+        if self.args.step not in ("generate", "compile"):
+            outputs.append(self.builddir / "simvopt")
+        preflight_outputs(self, outputs)
+        self.copy_memory_files()
         globals_ = {
             "libraries": self.libraries,
             "files": files,

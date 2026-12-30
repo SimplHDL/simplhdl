@@ -606,6 +606,39 @@ def test_generated_scripts_cannot_alias_one_another(tmp_path, monkeypatch, flow,
     assert not (build / other).exists()
 
 
+def test_modelsim_compile_stamp_cannot_alias_memory_destination(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "image.hex").write_text("01\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, image.hex]\n")
+    build = tmp_path / "build/modelsim"
+    build.mkdir(parents=True)
+    (build / ".simplhdl-compile-0").symlink_to("image.hex")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--step", "compile"],
+    )
+
+    assert main() == 1
+    assert not (build / "image.hex").exists()
+    assert (build / ".simplhdl-compile-0").is_symlink()
+
+
 @pytest.mark.parametrize(
     "flow,flow_class,output",
     [("questasim", QuestaSimFlow, "project.qrun"), ("modelsim", ModelSimFlow, "Makefile")],
