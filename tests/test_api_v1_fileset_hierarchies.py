@@ -11,7 +11,6 @@ from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
-from simplhdl.project.project import ProjectError
 
 
 def install_plugins(monkeypatch, tmp_path, classes):
@@ -472,7 +471,7 @@ def test_v1_symlink_references_keep_legacy_flow_path_behavior(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("first_is_alias", [True, False])
-def test_duplicate_symlink_alias_is_explicitly_rejected(tmp_path, monkeypatch, first_is_alias):
+def test_duplicate_symlink_alias_warns_and_preserves_declaration_paths(tmp_path, monkeypatch, first_is_alias):
     target = tmp_path / "target.txt"
     target.write_text("source")
     alias = tmp_path / "alias.txt"
@@ -485,19 +484,24 @@ def test_duplicate_symlink_alias_is_explicitly_rejected(tmp_path, monkeypatch, f
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit():
+            with project.edit() as edit:
                 fileset = project.add_fileset("inputs")
-                fileset.add_file(first)
-                with pytest.raises(ProjectError, match="Cannot faithfully represent another file reference"):
-                    fileset.add_file(second)
+                fileset.add_file(first, source_location=SourceLocation(spec_path, line=1))
+                fileset.add_file(second, source_location=SourceLocation(spec_path, line=2))
+            observed.append(edit.result)
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            observed.extend(file.path for file in project.files())
+            observed.append([file.path for file in project.files()])
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
     assert main() is None
-    assert observed == [first]
+    result, paths = observed
+    assert len(paths) == 1 and paths[0] in (first, second)
+    (warning,) = result.diagnostics
+    assert warning.severity == "warning"
+    assert {location.source_location.line for location in warning.locations} == {1, 2}
+    assert {location.model_object.path for location in warning.locations} == {first, second}
