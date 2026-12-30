@@ -36,13 +36,23 @@ class Info(Flow):
             self.print_info()
 
     def print_files(self) -> None:
-        inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
+        inspector = Inspector(
+            self.model,
+            files=getattr(self, "selected", None),
+            console=self.console,
+            protected_outputs=[self.builddir / "simplhdl.log"],
+        )
         inspector.print_source_view(force=self.args.generate)
         inspector.print_files()
         inspector.graph_files(self.builddir)
 
     def print_filesets(self) -> None:
-        inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
+        inspector = Inspector(
+            self.model,
+            files=getattr(self, "selected", None),
+            console=self.console,
+            protected_outputs=[self.builddir / "simplhdl.log"],
+        )
         inspector.print_source_view(force=self.args.generate)
         inspector.print_filesets()
         inspector.graphs(self.builddir)
@@ -54,5 +64,10 @@ class Info(Flow):
         Inspector(self.model, files=(), console=self.console).print_libraries()
 
     def print_info(self) -> None:
-        inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
+        inspector = Inspector(
+            self.model,
+            files=getattr(self, "selected", None),
+            console=self.console,
+            protected_outputs=[self.builddir / "simplhdl.log"],
+        )
         inspector.print_info(self.builddir, force_source=self.args.generate)

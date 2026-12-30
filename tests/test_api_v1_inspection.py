@@ -87,10 +87,11 @@ def test_info_inspects_v1_flow_with_normal_context_without_running_it(
 def test_generated_inspection_distinguishes_source_and_active_references(
     tmp_path, monkeypatch, capsys, view, legacy_flow
 ):
+    monkeypatch.setenv("COLUMNS", "40")
     spec = tmp_path / "project.spec"
     spec.write_text("")
-    original = tmp_path / "original.rdl"
-    relocated = tmp_path / "original.ip"
+    original = tmp_path / "original[bold].rdl"
+    relocated = tmp_path / "original[bold].ip"
     original.write_text("")
     relocated.write_text("")
 
@@ -135,7 +136,7 @@ def test_generated_inspection_distinguishes_source_and_active_references(
     )
 
     assert main() is None
-    output = capsys.readouterr().out.replace("\n", "")
+    output = capsys.readouterr().out
     source, active = output.split("ACTIVE FILES:")
     assert "SOURCE FILES:" in source
     assert str(original) in source and str(relocated) in source
@@ -211,6 +212,37 @@ def test_info_preserves_declared_symlink_path(tmp_path, monkeypatch, capsys, vie
     output = capsys.readouterr().out.replace("\n", "")
     assert str(declared) in output
     assert str(source) not in output
+
+
+def test_info_filesets_prints_literal_names_and_unbroken_paths_at_narrow_width(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "40")
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    declared = tmp_path / ("long_filename_" * 8 + "rtl[bold].sv")
+    declared.write_text("module top; endmodule")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs[bold]", library="lib[bold]").add_file(declared)
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--filesets"]
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out
+    assert "inputs[bold]" in output
+    assert "lib[bold]" in output
+    assert str(declared) in output
 
 
 def test_info_filesets_visits_shared_diamond_once_and_keeps_model_usable(tmp_path, monkeypatch, capsys):
@@ -1104,6 +1136,11 @@ def test_static_generator_hints_preserve_legacy_inspection_without_construction(
     assert not marker.exists()
     assert str(source) in capsys.readouterr().out
     assert ("conservative view" in caplog.text) == (hinted != "type")
+    if hinted != "type":
+        warning = (tmp_path / "build/info/simplhdl.log").read_text().lower()
+        assert "may be incomplete" in warning
+        assert "possible inputs" in warning
+        assert "may not be selected by the flow" in warning
 
 
 @pytest.mark.parametrize("legacy_generator", [False, True])
