@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import os
+import sys
+from importlib.metadata import EntryPoint
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import Generator, Parser
+from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Library
+from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.fileset import Fileset
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_jinja2.jinja2 import Jinja2Generator
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_rivierapro.rivierapro.rivieraproflow import RivieraProFlow
+from simplhdl_vcs.vcs.vcsflow import VcsFlow
+
+
+def test_vcs_cli_compiles_parsed_and_generated_inputs_in_order(tmp_path, monkeypatch):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: libchild\nfiles: [child.vhd]\n")
+    (tmp_path / "child.vhd").write_text("entity child is end;\n")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "defs.vh").write_text("`define LOCAL 1\n")
+    (tmp_path / "image.hex").write_text("01\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: libtop.top\nlibrary: libtop\ndependencies: [child.yml]\n"
+        "files: [defs.vh, top.sv.j2, image.hex]\ndefines: {FEATURE: 1, SPECIAL: 'a#b'}\n"
+        "parameters: {WIDTH: 8}\ngenerics: {DEPTH: 4}\nplusargs: {TEST: smoke}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, script in {
+        "vhdlan": 'echo vhdl >> order; printf "%s\\n" "$@" > vhdlan.args; while [ "$1" != -f ]; do shift; done; cat "$2" > vhdlan.inputs',
+        "vlogan": 'echo verilog >> order; printf "%s\\n" "$@" > vlogan.args; while [ "$1" != -f ]; do shift; done; cat "$2" > vlogan.inputs',
+        "vcs": 'printf "%s\\n" "$@" > vcs.args; printf "#!/bin/sh\\nprintf \\"%%s\\\\n\\" \\"\\$@\\" > simv.args\\n" > simv; chmod +x simv',
+    }.items():
+        executable = bindir / name
+        executable.write_text(f"#!/bin/sh\n{script}\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "vcs": VcsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "vcs",
+            "--seed",
+            "42",
+            "--vlogan-args=-vlogextra",
+            "--vhdlan-args=-vhdlextra",
+            "--vcs-args=-vcsextra",
+            "--simv-args=+simextra",
+        ],
+    )
+
+    assert main() is None
+    build = tmp_path / "build/vcs"
+    assert (build / "order").read_text().splitlines() == ["vhdl", "verilog"]
+    assert str(tmp_path / "child.vhd") in (build / "vhdlan.inputs").read_text()
+    assert "-work libchild" in (build / "vhdlan.inputs").read_text()
+    assert str(build / "jinja2/top.sv") in (build / "vlogan.inputs").read_text()
+    assert "-work libtop" in (build / "vlogan.inputs").read_text()
+    assert f"+incdir+{tmp_path}" in (build / "vlogan.inputs").read_text()
+    assert "+define+FEATURE=1" in (build / "vlogan.args").read_text()
+    assert "+define+SPECIAL=a#b\n" in (build / "vlogan.args").read_text()
+    assert "-vlogextra" in (build / "vlogan.args").read_text()
+    assert "-vhdlextra" in (build / "vhdlan.args").read_text()
+    assert "-vcsextra" in (build / "vcs.args").read_text()
+    assert "libtop.top" in (build / "vcs.args").read_text()
+    assert "assign 8 WIDTH" in (build / "vcs.parameters").read_text()
+    assert "assign 4 DEPTH" in (build / "vcs.parameters").read_text()
+    assert "+TEST=smoke" in (build / "simv.args").read_text()
+    assert "+simextra" in (build / "simv.args").read_text()
+    assert (build / "image.hex").read_text() == "01\n"
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_simulators_keep_cocotb_environment_and_build_files(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "child.vhd").write_text("entity child is end;\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top test_top\nfiles: [child.vhd, top.sv, test_top.py]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vlib", "vmap", "vlog", "vcom", "vdir"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    for name in ("vsim", "simv"):
+        tool = bindir / name
+        tool.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$COCOTB_TEST_MODULES" "$COCOTB_TOPLEVEL" > cocotb.env\n'
+            'printf "%s\\n" "$@" > simulator.args\n'
+            'printf "%s" "$GPI_EXTRA" > gpi_extra\n'
+        )
+        tool.chmod(0o755)
+    compiler = bindir / "vcs"
+    compiler.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > vcs.args\ncp {bindir / "simv"} simv\n')
+    compiler.chmod(0o755)
+    config = bindir / "cocotb-config"
+    config.write_text('#!/bin/sh\nprintf "%s\\n" /dev/null\n')
+    config.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    assert (build / "cocotb.env").read_text().splitlines() == ["test_top", "top"]
+    assert (build / "Makefile").exists()
+    if flow == "vcs":
+        assert "-vpi" in (build / "vcs.args").read_text() or "+vpi" in (build / "vcs.args").read_text()
+        assert "-load\n/dev/null\n" in (build / "vcs.args").read_text()
+    else:
+        assert "-pli\n/dev/null\n" in (build / "simulator.args").read_text()
+        assert (build / "gpi_extra").read_text() == "/dev/null:cocotbvhpi_entry_point"
+
+
+def test_riviera_cli_compiles_parsed_and_generated_inputs_in_order(tmp_path, monkeypatch):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: libchild\nfiles: [child.vhd]\n")
+    (tmp_path / "child.vhd").write_text("entity child is end;\n")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "defs.vh").write_text("`define LOCAL 1\n")
+    (tmp_path / "image.hex").write_text("01\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: libtop.top\nlibrary: libtop\ndependencies: [child.yml]\n"
+        "files: [defs.vh, top.sv.j2, image.hex]\ndefines: {FEATURE: 1, SPECIAL: 'a#b'}\n"
+        "parameters: {WIDTH: 8}\ngenerics: {DEPTH: 4}\nplusargs: {TEST: smoke}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, script in {
+        "vcom": 'echo vhdl >> order; printf "%s\\n" "$@" > vcom.args; while [ "$1" != -f ]; do shift; done; cat "$2" > vcom.inputs',
+        "vlog": 'echo verilog >> order; printf "%s\\n" "$@" > vlog.args; while [ "$1" != -f ]; do shift; done; cat "$2" > vlog.inputs',
+        "vsim": 'printf "%s\\n" "$@" > vsim.args',
+        "vlib": 'printf "%s\\n" "$@" >> vlib.args',
+        "vmap": 'printf "%s\\n" "$@" >> vmap.args',
+        "vdir": "exit 0",
+    }.items():
+        executable = bindir / name
+        executable.write_text(f"#!/bin/sh\n{script}\n")
+        executable.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "rivierapro",
+            "--seed",
+            "42",
+            "--vlog-args=-vlogextra",
+            "--vcom-args=-vcomextra",
+            "--vmap-args=-vmapextra",
+            "--vsim-args=-simextra",
+            "--wave",
+        ],
+    )
+
+    assert main() is None
+    build = tmp_path / "build/rivierapro"
+    assert (build / "order").read_text().splitlines() == ["vhdl", "verilog"]
+    assert str(tmp_path / "child.vhd") in (build / "vcom.inputs").read_text()
+    assert "-work libchild" in (build / "vcom.inputs").read_text()
+    assert str(build / "jinja2/top.sv") in (build / "vlog.inputs").read_text()
+    assert "-work libtop" in (build / "vlog.inputs").read_text()
+    assert f"+incdir+{tmp_path}" in (build / "vlog.inputs").read_text()
+    assert "+define+FEATURE=1" in (build / "vlog.args").read_text()
+    assert "+define+SPECIAL=a#b\n" in (build / "vlog.args").read_text()
+    assert "-vlogextra" in (build / "vlog.args").read_text()
+    assert "-vcomextra" in (build / "vcom.args").read_text()
+    args = (build / "vsim.args").read_text()
+    assert "-gWIDTH=8" in args
+    assert "-gDEPTH=4" in args
+    assert "+TEST=smoke" in args
+    assert "-sv_seed\n42\n" in args
+    assert "-simextra" in args
+    assert "libtop.top" in args
+    assert "+access\n+r\n" in args
+    assert "log -rec" in args
+    assert "-vmapextra" in (build / "vmap.args").read_text()
+    assert "libchild" in (build / "vmap.args").read_text()
+    assert "libtop" in (build / "vmap.args").read_text()
+    assert (build / "image.hex").read_text() == "01\n"
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_simulators_refuse_memory_copy_over_declared_source(tmp_path, monkeypatch, capsys, flow, flow_class):
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs/image.hex").write_text("memory\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    build = tmp_path / "build" / flow
+    build.mkdir(parents=True)
+    protected = build / "image.hex"
+    protected.write_text("protected\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, inputs/image.hex, build/{flow}/image.hex]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs", "vlib", "vmap", "vlog", "vcom", "vsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\ntouch executed\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow])
+
+    assert main() == 1
+    assert "memory" in capsys.readouterr().err.lower()
+    assert protected.read_text() == "protected\n"
+    assert (tmp_path / "inputs/image.hex").read_text() == "memory\n"
+    assert not (build / "executed").exists()
+
+
+def test_riviera_elaborate_initializes_design_without_running_it(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {name}.args\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro", "--step", "elaborate"],
+    )
+
+    assert main() is None
+    args = (tmp_path / "build/rivierapro/vsim.args").read_text().splitlines()
+    assert "top" in args
+    assert args[args.index("-do") + 1] == "quit"
+
+
+def test_riviera_reuses_existing_library_on_second_run(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        script = 'mkdir "$1"' if name == "vlib" else "exit 0"
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro", "--step", "compile"],
+    )
+    for _ in range(2):
+        for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+            monkeypatch.setattr(factory, "registry", {})
+        monkeypatch.setattr(CoreProject, "_instance", None)
+        assert main() is None
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_simulators_use_search_directories_and_run_generators_despite_inspection_hints(
+    tmp_path, monkeypatch, flow, flow_class
+):
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    top = tmp_path / "top.sv"
+    top.write_text("module top; endmodule\n")
+    search = tmp_path / "includes"
+    search.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs", "vlib", "vmap", "vlog", "vcom", "vsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(Parser):
+        def recognize(self, context, config, requested):
+            return requested.absolute()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs", library="custom")
+                fileset.add_file(search, file_type="hdlsearchpath", usage="simulation")
+                fileset.add_file(top, usage="simulation")
+                project.top_levels = ["custom.top"]
+
+    class HintedGenerator(Generator):
+        inspection_input_type = "memoryfile"
+
+        def accepts_inspection_input(self, file, flow):
+            return False
+
+        def run(self, context, config, project, info, generator_dir):
+            (generator_dir / "executed").write_text("yes")
+
+    classes = {"parser": Inputs, "hinted": HintedGenerator, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "compile"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    assert (build / "hinted/executed").read_text() == "yes"
+    inputs = (build / "input-0.f").read_text()
+    assert f"+incdir+{search}" in inputs
+    assert "-work custom" in inputs
+    assert str(top) in inputs
+
+
+@pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
+def test_simulators_keep_legacy_precompiled_library_mapping(tmp_path, monkeypatch, flow, flow_class):
+    spec = tmp_path / "project.legacy"
+    spec.write_text("project")
+    top = tmp_path / "top.sv"
+    top.write_text("module top; endmodule\n")
+    precompiled = tmp_path / "vendorlib"
+    precompiled.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs", "vlib", "vmap", "vlog", "vcom", "vsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {name}.args\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.add_toplevel("top")
+            project.defaultDesign.add_library(Library("vendor", path=precompiled, external=True))
+            fileset = Fileset("inputs")
+            fileset.add_file(SystemVerilogFile(top))
+            return fileset
+
+    classes = {"parser": Inputs, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "compile"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    if flow == "vcs":
+        assert f"vendor: {precompiled}" in (build / "synopsys_sim.setup").read_text()
+    else:
+        assert f"vendor\n{precompiled}\n" in (build / "vmap.args").read_text()
+        assert "vendor" not in (build / "vlib.args").read_text()
+
+
+def test_vcs_does_not_accumulate_compiler_options_between_sources(tmp_path, monkeypatch):
+    (tmp_path / "first.v").write_text("module first; endmodule\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [first.v, top.sv]\ndefines: {FEATURE: 1}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> compile.args\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "vcs": VcsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "vcs",
+            "--step",
+            "compile",
+            "--vlogan-args=-extra",
+        ],
+    )
+
+    assert main() is None
+    args = (tmp_path / "build/vcs/compile.args").read_text().splitlines()
+    assert args.count("+define+FEATURE=1") == 2
+    assert args.count("-extra") == 2
+    assert args.count("-q") == 2
