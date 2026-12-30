@@ -202,6 +202,82 @@ def test_encrypt_inplace_preserves_source(tmp_path, monkeypatch):
     assert source.read_text() == "source"
 
 
+@pytest.mark.parametrize("mode", ["inspect", "normal", "copy", "inplace"])
+def test_encrypt_processes_and_inspects_both_usages(tmp_path, monkeypatch, capsys, mode):
+    monkeypatch.setenv("COLUMNS", "240")
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    sim = tmp_path / "simulation.sv"
+    sim_plain = tmp_path / "simulation_plain.vhd"
+    implementation = tmp_path / "implementation.sv"
+    both = tmp_path / "both.vhd"
+    implementation_plain = tmp_path / "implementation_plain.vhd"
+    unrelated = tmp_path / "unrelated.txt"
+    constraint = tmp_path / "timing.sdc"
+    sources = (sim, sim_plain, implementation, both, implementation_plain)
+    for source in (*sources, unrelated, constraint):
+        source.write_text(f"source:{source.name}")
+    out = tmp_path / "output"
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(sim, file_type="systemverilogfile", usage=["simulation"])
+                plain_sim_ref = fileset.add_file(sim_plain, file_type="vhdlfile", usage=["simulation"])
+                fileset.add_file(implementation, file_type="systemverilogfile", usage=["implementation"])
+                fileset.add_file(both, file_type="vhdlfile", usage=["simulation", "implementation"])
+                plain_impl_ref = fileset.add_file(implementation_plain, file_type="vhdlfile", usage=["implementation"])
+                fileset.add_file(unrelated, usage=["implementation"])
+                fileset.add_file(constraint, file_type="sdcfile", usage=["implementation"])
+                project.update_file(plain_sim_ref, properties={"encrypt": False})
+                project.update_file(plain_impl_ref, properties={"encrypt": False})
+
+    options = {
+        "inspect": ["--flow", "encrypt", "--files"],
+        "normal": ["--vendors", "mentor", "--outputdir", str(out)],
+        "copy": ["--no-encrypt", "--outputdir", str(out)],
+        "inplace": ["--inplace", "--vendors", "mentor"],
+    }[mode]
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            "encrypt",
+            EncryptFlow,
+            options,
+            cli_flow="info" if mode == "inspect" else None,
+        )
+        is None
+    )
+    calls = log.read_text().splitlines() if log.exists() else []
+    if mode == "inspect":
+        output = capsys.readouterr().out.split("ACTIVE FILES:")[-1]
+        for source in sources:
+            assert str(source) in output
+        assert str(unrelated) not in output and str(constraint) not in output
+        assert calls == []
+    elif mode == "copy":
+        assert calls == []
+        assert {file.name for file in out.iterdir()} == {source.name for source in sources}
+        for source in sources:
+            assert (out / source.name).read_text() == f"source:{source.name}"
+    else:
+        destination = out if mode == "normal" else tmp_path
+        assert calls == [
+            f"encrypt_1735 {sim} --language systemverilog --quartus --simulation=mentor -of {destination / 'simulation.svp'}",
+            f"encrypt_1735 {implementation} --language systemverilog --quartus --simulation=mentor -of {destination / 'implementation.svp'}",
+            f"encrypt_1735 {both} --language vhdl --quartus --simulation=mentor -of {destination / 'both.vhdp'}",
+        ]
+        assert (destination / "implementation_plain.vhdp").read_text() == "source:implementation_plain.vhd"
+        assert (destination / "simulation_plain.vhdp").read_text() == "source:simulation_plain.vhd"
+    for source in (*sources, unrelated, constraint):
+        assert source.read_text() == f"source:{source.name}"
+
+
 def test_encrypt_rejects_conflicting_options_before_generation(tmp_path, monkeypatch):
     calls = []
 
@@ -297,7 +373,7 @@ def test_info_flow_encrypt_lists_generated_files(tmp_path, monkeypatch, capsys):
             output = generator_dir / "generated.sv"
             output.write_text("generated")
             with project.edit():
-                project.add_generated_file(output, fileset=project.files()[0].fileset, file_type=None)
+                project.add_generated_file(output, fileset=project.files()[0].fileset, file_type="systemverilogfile")
 
     assert (
         run_flow(
@@ -404,7 +480,7 @@ def test_info_flow_encrypt_preserves_declared_symlink_path(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("generate", [False, True])
-def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch, capsys, generate):
+def test_info_flow_encrypt_includes_both_usages(tmp_path, monkeypatch, capsys, generate):
     simulation, implementation, both = (tmp_path / name for name in ("sim.sv", "impl.sv", "both.sv"))
     ran = []
     for source in (simulation, implementation, both):
@@ -440,11 +516,42 @@ def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch
         output = output.split("ACTIVE FILES:", 1)[1]
     assert str(implementation) in output
     assert str(both) in output
-    assert str(simulation) not in output
+    assert str(simulation) in output
     assert ran == ([True] if generate else [])
 
 
-def test_info_flow_encrypt_ignores_unselected_alias(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("generate", [False, True])
+def test_info_flow_encrypt_selects_only_consumed_hdl_types(tmp_path, monkeypatch, capsys, generate):
+    implementation = tmp_path / "implementation.sv"
+    specialized = tmp_path / "special.custom"
+    unrelated = tmp_path / "unrelated.txt"
+    sim = tmp_path / "simulation.vhd"
+    for source in (implementation, specialized, unrelated, sim):
+        source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            context.file_types.register(FileType("custom.sv", parents=["systemverilogfile"]))
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(implementation, file_type="systemverilogfile", usage=["implementation"])
+                fileset.add_file(specialized, file_type="custom.sv", usage=["simulation", "implementation"])
+                fileset.add_file(unrelated, usage=["implementation"])
+                fileset.add_file(sim, file_type="vhdlfile", usage=["simulation"])
+
+    options = ["--flow", "encrypt", "--files"] + (["--generate"] if generate else [])
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options, cli_flow="info") is None
+    output = capsys.readouterr().out
+    if generate:
+        output = output.split("ACTIVE FILES:", 1)[1]
+    assert str(implementation) in output and str(specialized) in output
+    assert str(sim) in output and str(unrelated) not in output
+
+
+def test_info_flow_encrypt_preserves_simulation_alias(tmp_path, monkeypatch, capsys):
     source = tmp_path / "source.sv"
     source.write_text("source")
     simulation = tmp_path / "sim.sv"
@@ -470,7 +577,7 @@ def test_info_flow_encrypt_ignores_unselected_alias(tmp_path, monkeypatch, capsy
     )
     output = capsys.readouterr().out
     assert str(source) in output
-    assert str(alias) not in output and str(simulation) not in output
+    assert str(alias) in output and str(simulation) not in output
 
 
 def test_info_flow_encrypt_includes_unknown_generator_inputs_conservatively(tmp_path, monkeypatch, capsys, caplog):

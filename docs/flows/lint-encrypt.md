@@ -31,6 +31,8 @@ simpl lint -f rtl/alu.sv rtl/add.sv
 
 The `encrypt` flow encrypts HDL source files (`HdlFile` with `encrypt=True`, which is the default for `.sv`, `.v`,
 `.vh`, `.svh`, `.vhd`) for multi-vendor IP delivery using `encrypt_1735` (Quartus IEEE-1735 encryption tool).
+It processes supported HDL references regardless of simulation or implementation usage, including when using
+`--no-encrypt` or `--inplace`.
 
 ```bash
 # Encrypt project HDL files into _build/encrypt/

@@ -15,6 +15,24 @@ logger = logging.getLogger(__name__)
 VENDORS = ["cadence", "mentor", "synopsys", "spyglass", "dsim", "veloce", "dcfcf"]
 
 
+def _hdl_sources(context, project):
+    """Select the HDL references the Flow can process and their tool languages."""
+    types = context.file_types
+    for file in project.files():
+        kind = file.file_type
+        if kind is None:
+            continue
+        if types.is_kind_of(kind, "systemverilogfile") or types.is_kind_of(kind, "verilogincludefile"):
+            language = "systemverilog"
+        elif types.is_kind_of(kind, "verilogfile"):
+            language = "verilog"
+        elif types.is_kind_of(kind, "vhdlfile"):
+            language = "vhdl"
+        else:
+            continue
+        yield file, language
+
+
 class EncryptFlow(Flow):
     @classmethod
     def parse_args(cls, subparsers):
@@ -36,7 +54,7 @@ class EncryptFlow(Flow):
 
     @staticmethod
     def inspection_files(context, config, project, info):
-        return project.files(usage="implementation")
+        return [file for file, _ in _hdl_sources(context, project)]
 
     def run(self, context, config, project, info):
         args = context.cli.args
@@ -48,19 +66,7 @@ class EncryptFlow(Flow):
             return
         outputdir = args.outdir or info.build_dir
         outputdir.mkdir(parents=True, exist_ok=True)
-        for file in project.files():
-            kind = file.file_type
-            if kind is None:
-                continue
-            types = context.file_types
-            if types.is_kind_of(kind, "systemverilogfile") or types.is_kind_of(kind, "verilogincludefile"):
-                language = "systemverilog"
-            elif types.is_kind_of(kind, "verilogfile"):
-                language = "verilog"
-            elif types.is_kind_of(kind, "vhdlfile"):
-                language = "vhdl"
-            else:
-                continue
+        for file, language in _hdl_sources(context, project):
             if args.no_encrypt:
                 dest = outputdir / file.path.name
             elif args.inplace:
