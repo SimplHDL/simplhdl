@@ -1,23 +1,14 @@
 from __future__ import annotations
 
-from argparse import Namespace
-from pathlib import Path
-
 from rich.console import Console
 
+from ..api.v1 import Flow, FlowInfo
 from ..api.v1.inspection import Inspector
-from ..plugin.flow import FlowBase
-from ..project.project import Project
 
 
-class Info(FlowBase):
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
-        super().__init__(name, args, project, builddir)
-        self.console = Console()
-
+class Info(Flow):
     @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("info", help="Project infomations")
+    def add_arguments(cls, parser) -> None:
         parser.add_argument("--files", action="store_true", help="List files in project")
         parser.add_argument("--filesets", action="store_true", help="List files sets in project")
         parser.add_argument("--libraries", action="store_true", help="List libraries in project")
@@ -25,13 +16,14 @@ class Info(FlowBase):
         parser.add_argument("--flow", dest="infoflow", help="List project based on flow")
         parser.add_argument("-g", "--generate", action="store_true", help="Run generators before listing files")
 
-    def selected_files(self, fileset=None):
-        select = getattr(self, "legacy_selection", None)
-        selected = select() if select is not None else self.model.files()
-        return [file for file in selected if fileset is None or file.fileset == fileset]
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"default"}, build_dir=build_dir)
 
-    def run(self) -> None:
-        self.project.validate()
+    def run(self, context, config, project, info) -> None:
+        self.console = Console()
+        self.args = context.cli.args
+        self.model = project
+        self.builddir = info.build_dir
         if self.args.files:
             self.print_files()
         elif self.args.filesets:
@@ -44,71 +36,76 @@ class Info(FlowBase):
             self.print_info()
 
     def print_source_files(self) -> None:
-        if self.args.generate:
+        def fields(file):
+            return (file.path, file.fileset, file.library, file.usage, file.file_type, file.generated, file.properties)
+
+        source = self.model.files(view="source")
+        active = self.model.files(view="active")
+        if self.args.generate or [fields(file) for file in source] != [fields(file) for file in active]:
             self.console.print("SOURCE FILES:")
             Inspector(self.model, console=self.console).print_source_files()
             self.console.print("ACTIVE FILES:")
 
     def print_files(self) -> None:
         self.print_source_files()
-        inspector = Inspector(self.model, files=self.selected_files(), console=self.console)
+        inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
         inspector.print_files()
         inspector.graph_files(self.builddir)
 
     def print_filesets(self) -> None:
         self.print_source_files()
-        inspector = Inspector(self.model, files=self.selected_files(), console=self.console)
+        inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
         inspector.print_filesets()
         inspector.graph_files(self.builddir)
         inspector.graph_filesets(self.builddir)
 
     def print_hooks(self) -> None:
         self.console.print("HOOKS:")
-        for name, value in self.project.hooks.items():
-            self.console.print(f"  - {name}: {value}")
+        for name, value in self.model.hooks.items():
+            self.console.print(f"  - {name}: {list(value)}")
 
     def print_libraries(self) -> None:
         self.console.print("LIBRARIES:")
-        for library in self.project.defaultDesign.libraries:
+        for library in self.model.libraries:
             self.console.print(f"  - {library.name}")
 
     def print_parameters(self) -> None:
         self.console.print("PARAMETERS")
-        for name, value in self.project.parameters.items():
+        for name, value in self.model.parameters.items():
             self.console.print(f"  - {name}: {value}")
 
     def print_generics(self) -> None:
         self.console.print("GENERICS")
-        for name, value in self.project.generics.items():
+        for name, value in self.model.generics.items():
             self.console.print(f"  - {name}: {value}")
 
     def print_defines(self) -> None:
         self.console.print("DEFINES")
-        for name, value in self.project.defines.items():
+        for name, value in self.model.defines.items():
             self.console.print(f"  - {name}: {value}")
 
     def print_plusargs(self) -> None:
         self.console.print("PLUSARGS")
-        for name, value in self.project.plusargs.items():
+        for name, value in self.model.plusargs.items():
             self.console.print(f"  - {name}: {value}")
 
     def print_toplevels(self) -> None:
         self.console.print("TOPLEVELS")
-        for top in self.project.defaultDesign.toplevels:
+        for top in self.model.top_levels:
             self.console.print(f"  - {top}")
 
     def print_resources(self) -> None:
         self.console.print("RESOURCES")
-        for resource in [lib for lib in self.project.defaultDesign.libraries if lib.external is True]:
+        for resource in (lib for lib in self.model.libraries if lib.external):
             self.console.print(f"  - {resource.name}: {resource.path}")
 
     def print_project(self) -> None:
         self.console.print("PROJECTNAME")
-        self.console.print(f"  - {self.project.name}")
+        self.console.print(f"  - {self.model.name}")
 
     def print_part(self) -> None:
         self.console.print("PART")
-        self.console.print(f"  - {self.project.part}")
+        self.console.print(f"  - {self.model.part}")
 
     def print_info(self) -> None:
         self.print_project()

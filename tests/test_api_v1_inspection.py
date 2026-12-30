@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import json
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -10,7 +11,9 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
-from simplhdl.plugin.parser import ParserFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.attributes import Library
+from simplhdl.project.fileset import Fileset
 
 
 @pytest.mark.parametrize("named_target", [False, True])
@@ -322,3 +325,225 @@ def test_utility_flow_can_inspect_shared_filesets_without_core_graphs(tmp_path, 
     assert all(name in output for name in ("root", "left", "right", "shared"))
     assert (tmp_path / "build" / "utility" / "files.png").is_file()
     assert (tmp_path / "build" / "utility" / "filesets.png").is_file()
+
+
+def test_inspection_distinguishes_same_name_filesets_and_compilation_contexts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    real = tmp_path / "real.vhd"
+    real.write_text("")
+    aliases = [tmp_path / f"alias{index}.vhd" for index in range(3)]
+    for alias in aliases:
+        alias.symlink_to(real)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                one = project.add_fileset("same", library="lib_a")
+                two = project.add_fileset("same", library="lib_b")
+                three = project.add_fileset("same", library="lib_a")
+                one.add_file(aliases[0])
+                two.add_file(aliases[1])
+                three.add_file(aliases[2])
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--filesets", "-g"]
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out
+    source, active = output.split("ACTIVE FILES:")
+    assert all(str(alias) in source for alias in aliases)
+    assert str(aliases[1]) in active
+    assert sum(str(alias) in active for alias in (aliases[0], aliases[2])) == 1
+    assert "lib_a" in active and "lib_b" in active
+    assert "same (shared)" not in active
+
+
+def test_utility_flow_reads_project_hooks_and_libraries(tmp_path, monkeypatch):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    resource = tmp_path / "compiled-lib"
+    seen = []
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.add_hook("pre-build", "run-check")
+            project.defaultDesign.add_library(Library("vendor", path=resource, external=True))
+            return Fileset("inputs")
+
+    class UtilityFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            seen.append((dict(project.hooks), [(lib.name, lib.external, lib.path) for lib in project.libraries]))
+
+    classes = {"parser": LegacyParser, "utility": UtilityFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "utility"])
+
+    assert main() is None
+    assert seen == [({"pre-build": ("run-check",)}, [("work", False, "work"), ("vendor", True, resource)])]
+
+
+def test_target_listing_is_json_and_does_not_run_generators(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_target("inspect", flow="info", args=["--hooks"], cwd=tmp_path)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("listing Targets must not run Generators")
+
+    classes = {"parser": TestParser, "generator": TestGenerator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "run", "--list", "json"]
+    )
+
+    assert main() is None
+    assert json.loads(capsys.readouterr().out) == ["inspect"]
+
+
+def test_inspection_shows_parser_replacement_without_generation(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "declared.rdl"
+    source.write_text("")
+    replacement = tmp_path / "prepared.sv"
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                original = fileset.add_file(source)
+                project.add_generated_file(replacement, fileset=fileset, file_type=None, replaces=original)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            raise AssertionError("inspection without --generate must not run Generators")
+
+    classes = {"parser": TestParser, "generator": TestGenerator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--files"]
+    )
+
+    assert main() is None
+    declarations, active = capsys.readouterr().out.split("ACTIVE FILES:")
+    assert str(source) in declarations and str(replacement) in active
+
+
+def test_utility_inspection_keeps_ordering_of_equivalent_declarations(tmp_path, monkeypatch):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    real = tmp_path / "real.sv"
+    real.write_text("")
+    first, alias = tmp_path / "first.sv", tmp_path / "alias.sv"
+    first.symlink_to(real)
+    alias.symlink_to(real)
+    later = tmp_path / "later.sv"
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("one").add_file(first)
+                other = project.add_fileset("two")
+                other.add_file(alias)
+                other.add_file(later)
+
+    class UtilityFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
+            inspector = Inspector(project)
+            observed.extend((dependent.path, predecessor.path) for dependent, predecessor in inspector.ordering())
+            inspector.graph_files(info.build_dir)
+
+    classes = {"parser": TestParser, "utility": UtilityFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "utility"])
+
+    assert main() is None
+    assert observed == [(later, first)]
+
+
+@pytest.mark.parametrize("option", ["--hooks", "--libraries", None])
+def test_info_preserves_legacy_hooks_and_library_metadata(tmp_path, monkeypatch, capsys, option):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    resource = tmp_path / "compiled-lib"
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            project.add_hook("pre-build", "run-check")
+            project.defaultDesign.add_library(Library("vendor", path=resource, external=True))
+            return Fileset("inputs")
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: LegacyParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    argv = ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info"]
+    if option:
+        argv.append(option)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert main() is None
+    output = capsys.readouterr().out
+    if option != "--libraries":
+        assert "pre-build" in output and "run-check" in output
+    if option != "--hooks":
+        assert "vendor" in output
+    if option is None:
+        assert str(resource) in output

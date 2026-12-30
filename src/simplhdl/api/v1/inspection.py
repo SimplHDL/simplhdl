@@ -51,6 +51,10 @@ class Inspector:
         for file in self.project.files(view="source"):
             self.console.print(str(file.path))
 
+    def ordering(self) -> Sequence[tuple[FileReference, FileReference]]:
+        """Return selected ordering pairs, including constraints from equivalent declarations."""
+        return self.project.ordering(self.files)
+
     def print_filesets(self) -> None:
         """Print Fileset hierarchy and selected references; shared Filesets are visited once."""
         tree = Tree("FILESETS:")
@@ -90,8 +94,7 @@ class Inspector:
 
         graph = nx.DiGraph()
         graph.add_nodes_from(self.files)
-        selected = set(self.files)
-        graph.add_edges_from((file, dep) for file in self.files for dep in file.dependencies if dep in selected)
+        graph.add_edges_from(self.ordering())
         labels = {}
         for layer, nodes in enumerate(nx.topological_generations(graph)):
             for node in sorted(nodes, key=lambda item: item.fileset.name):

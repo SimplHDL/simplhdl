@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 import networkx as nx
 
-from . import DiagnosticLocation, EditSession, FileReference, Fileset, Project, ValidationResult
+from . import DiagnosticLocation, EditSession, FileReference, Fileset, LibraryInfo, Project, ValidationResult
 from ._values import detached, property_entries
 from ._target import Target
 from ...project.attributes import Library
@@ -359,6 +359,14 @@ class ProjectView(Project):
         return _Settings(self, self._core.defines)
 
     @property
+    def libraries(self):
+        return tuple(LibraryInfo(item.name, item.path, item.external) for item in self._core.defaultDesign.libraries)
+
+    @property
+    def hooks(self):
+        return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks.items()})
+
+    @property
     def parameters(self):
         return _Settings(self, self._core.parameters)
 
@@ -380,6 +388,9 @@ class ProjectView(Project):
         if name in self._core.targets:
             raise ProjectError(f"Target '{name}' already exists")
         self._core.add_target(Target(name, flow, tuple(args), cwd))
+
+    def target_names(self):
+        return tuple(self._core.targets)
 
     def _require_edit(self):
         if self._failed or not self._editing:
@@ -719,6 +730,24 @@ class ProjectView(Project):
 
     def filesets(self):
         return tuple(_Fileset(self, item) for item in self._core.defaultDesign.filesets(order=FilesetOrder.HIERARCHY))
+
+    def ordering(self, files):
+        files = tuple(files)
+        selected = {self._active_reference(reference): reference for reference in files}
+        graph, groups = self._compilation_graph()
+
+        def choices(node):
+            if node in selected:
+                return (selected[node],)
+            return tuple(selected[item] for item in groups[node] if item in selected)
+
+        result = []
+        for dependent, predecessor in graph.edges:
+            for first in choices(dependent):
+                for second in choices(predecessor):
+                    if first != second and (first, second) not in result:
+                        result.append((first, second))
+        return tuple(result)
 
     def _references_for_core_selection(self, files):
         """Adapt a temporary legacy selector to public active model references."""

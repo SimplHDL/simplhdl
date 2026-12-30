@@ -13,6 +13,7 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Collection, Hashable, Mapping, MutableMapping, Sequence, Set
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Generic, TypeVar, cast
@@ -38,6 +39,7 @@ __all__ = [
     "Generator",
     "InvalidOptionValue",
     "InvalidPluginDefaultError",
+    "LibraryInfo",
     "OptionResolution",
     "OptionResolver",
     "OptionSourceLabels",
@@ -1206,6 +1208,15 @@ class FlowInfo:
         self.build_dir = build_dir
 
 
+@dataclass(frozen=True)
+class LibraryInfo:
+    """An HDL library and its optional externally compiled resource path."""
+
+    name: str
+    path: Path | str
+    external: bool
+
+
 class Project:
     """The Project Model shared by parsers, generators, and flows.
 
@@ -1277,6 +1288,16 @@ class Project:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
+    def libraries(self) -> Sequence[LibraryInfo]:
+        """Return a snapshot of the project's libraries and external resources."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def hooks(self) -> Mapping[str, Sequence[str]]:
+        """Return a detached snapshot of named project hook commands."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
     def parameters(self) -> MutableMapping[str, object]:
         """Managed Verilog and SystemVerilog parameters; changes require project.edit()."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
@@ -1302,6 +1323,10 @@ class Project:
         The representation and default-Target policy are provisional. When legacy implicit selection would choose a
         v1 Target, the runner currently requires explicit selection instead, before running any Generator or Flow.
         """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def target_names(self) -> Sequence[str]:
+        """Return the declared Target names in declaration order."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def edit(self) -> AbstractContextManager[EditSession]:
@@ -1338,6 +1363,13 @@ class Project:
 
     def filesets(self) -> Sequence[Fileset]:
         """Return each project Fileset once, in hierarchy order, including empty Filesets."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def ordering(self, files: Sequence[FileReference]) -> Sequence[tuple[FileReference, FileReference]]:
+        """Return selected (dependent, predecessor) ordering pairs, accounting for equivalent declarations.
+
+        This exploratory projection omits unselected references; it does not replace final compile-plan validation.
+        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def add_fileset(
