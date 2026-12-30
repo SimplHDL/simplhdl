@@ -1415,7 +1415,8 @@ class Project:
 
         The result's membership is a snapshot of the selection at query time. Its active references remain live, so a
         reference can reflect later completed edits, such as relocation. Query again to see changes to the selection,
-        including added or removed files or references that no longer match the filters.
+        including added or removed files or references that no longer match the filters. A source-view reference retains
+        its declared path and properties; while it reports active, it can also identify that active use for model edits.
 
         Args:
             view: Select the active files or the originally declared inputs.
@@ -1502,6 +1503,10 @@ class Project:
         replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
         source_location: SourceLocation | None = None,
+        library: str | None = None,
+        usage: Sequence[str] | str | None = None,
+        properties: Mapping[str, object] | None = None,
+        order: float | None = None,
     ) -> FileReference:
         """Record a generated file and its input references.
 
@@ -1524,10 +1529,11 @@ class Project:
         directives where supported. The generator decides what input information it can report; the core does not
         discover every format-specific dependency or independently verify completeness. Inputs set to None mean
         unknown provenance; a supplied input list is partial by default and can be marked complete. The draft input
-        list accepts model file references; representation of other contributing files is still under review. The
-        detailed operations for choosing output properties and ordering relationships remain under review. Recording
-        provenance does not automatically
-        consume or replace an input: it remains available to other generators and may remain a source for the flow,
+        list accepts model file references, including source-view and inactive historical references. A source-view input
+        retains its declared path; an active-view input reflects its own path. Representation of other contributing files
+        and detailed operations for choosing output properties and ordering relationships remain under review. Recording
+        provenance does not automatically consume or replace an input: it remains available to other generators and may
+        remain a source for the flow,
         including when that input was itself generated. A generator may produce final artifacts without registering them
         in the Project Model. Plugin mutations must occur inside the project's edit context.
 
@@ -1545,6 +1551,10 @@ class Project:
             replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
             source_location: Location of the output declaration, if available.
+            library: Optional library override; None uses the Fileset default.
+            usage: Output usages; None selects the type default.
+            properties: Type-defined property overrides for the output.
+            order: Optional numeric compile-order override.
 
         Returns:
             A reference to the generated file.

@@ -198,6 +198,15 @@ class Fileset:
         graph.remove_node(file)
         self._roots = [new_file if item is file else item for item in self._roots]
         self._leafs = [new_file if item is file else item for item in self._leafs]
+        # Preserve v1's explicit final-plan requirements across this interim
+        # legacy replacement, including requirements on the replaced file.
+        if hasattr(file, "_v1_required_after"):
+            new_file._v1_required_after = file._v1_required_after
+        for dependent in graph:
+            if hasattr(dependent, "_v1_required_after"):
+                dependent._v1_required_after = tuple(
+                    new_file if item is file else item for item in dependent._v1_required_after
+                )
         new_file._parent = self
         new_file.usedin = list(file.usedin)
         new_file.order = file.order

@@ -48,6 +48,113 @@ def test_model_validation_rejects_subset_order_conflict_before_generator_or_flow
     assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
 
 
+def test_source_view_and_relocation_keep_coalesced_declarations(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                for name in ("first", "second"):
+                    project.add_fileset(name).add_file(tmp_path / "source")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            selected = project.files()[0]
+            observed.append([ref.fileset.name for ref in project.files(view="source")])
+            with project.edit():
+                project.relocate_file(selected, path=tmp_path / "staged")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append([(ref.fileset.name, ref.path) for ref in project.files(view="source")])
+            observed.append({ref.path for ref in project.files()})
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() is None
+    assert set(observed[0]) == {"first", "second"}
+    assert set(observed[1]) == {("first", tmp_path / "source"), ("second", tmp_path / "source")}
+    assert observed[2] == {tmp_path / "source", tmp_path / "staged"}
+
+
+def test_final_plan_accepts_a_coalesced_required_predecessor(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("first").add_file(tmp_path / "package.sv")
+                fileset = project.add_fileset("second")
+                observed.append((fileset, fileset.add_file(tmp_path / "package.sv")))
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            fileset, predecessor = observed[0]
+            with project.edit():
+                project.add_generated_file(
+                    tmp_path / "module.sv", file_type="systemverilogfile", fileset=fileset, after=[predecessor]
+                )
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            selected = project.files()
+            observed.append(([ref.path.name for ref in selected], project.validate_compile_plan(selected)))
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() is None
+    paths, result = observed[1]
+    assert paths == ["package.sv", "module.sv"]
+    assert result.can_continue
+
+
+def test_final_plan_checks_dependencies_of_coalesced_declarations(tmp_path, monkeypatch):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                observed.append((fileset, fileset.add_file(tmp_path / "predecessor.sv")))
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            fileset, predecessor = observed[0]
+            with project.edit():
+                project.add_generated_file(tmp_path / "output.sv", file_type="systemverilogfile", fileset=fileset)
+                project.add_generated_file(
+                    tmp_path / "output.sv", file_type="systemverilogfile", fileset=fileset, after=[predecessor]
+                )
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            selected = project.files(generated=True)
+            observed.append(([ref.path.name for ref in selected], project.validate_compile_plan(selected)))
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    paths, result = observed[1]
+    assert paths == ["output.sv"]
+    assert not result.can_continue
+    assert any("missing required predecessor" in diagnostic.message for diagnostic in result.diagnostics)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_ordered_union_contains_the_individually_selected_live_references(tmp_path, monkeypatch, reverse):
     observed = []
