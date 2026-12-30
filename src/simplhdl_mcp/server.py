@@ -15,17 +15,20 @@ from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
 from .context import (
     build_flow_cli_args,
     build_server_instructions,
+    ensure_plugins_loaded,
     get_skill_data,
     load_project,
     read_log_file,
     register_external_mcp_extensions,
     run_simpl_cli,
     serialize_files,
+    serialize_model_files,
     serialize_fileset_tree,
     serialize_flows,
     serialize_plugins,
     serialize_project_info,
     serialize_targets,
+    verify_loaded_v1_plugins,
 )
 
 
@@ -69,6 +72,7 @@ def list_files(
     outputdir: str = "_build",
     flow: str | None = None,
     generate: bool = False,
+    view: str = "active",
 ) -> list[dict[str, Any]]:
     """
     List files in the SimplHDL project in 'compile' or 'hierarchy' order.
@@ -81,6 +85,7 @@ def list_files(
     - run_generators_for_flow: flow name (e.g., 'questasim' or 'vivado') to run code/IP generators before listing files
     - flow: inspect files in the context of this flow, including generator inputs before generation
     - generate: run generators before listing files (requires flow; may run external tools and write files)
+    - view: 'active' or 'source' for non-flow model inspection
     """
     project_options = dict(
         project_dir=project_dir,
@@ -91,8 +96,13 @@ def list_files(
         generate=generate,
     )
     file_options = dict(order=order, usedin=usedin, file_type=file_type, library=library, fileset=fileset)
+    if (flow or run_generators_for_flow) and view != "active":
+        raise ValueError("source view for flow-specific inspection is not available yet")
     if generate or run_generators_for_flow:
         return _generated_inspection("files", project_options, file_options)
+    if not flow:
+        project, model = load_project(**project_options, return_view=True)
+        return serialize_model_files(project, model, **file_options, view=view)
     project = load_project(**project_options)
     return serialize_files(project, **file_options)
 
@@ -268,6 +278,10 @@ def create_server(
             raise
         raise ImportError('MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"') from exc
 
+    startup = RunContext(sink=diagnostic_sink, severity_overrides=severity_overrides)
+    definitions_registered = ensure_plugins_loaded(startup)
+    if not definitions_registered:
+        verify_loaded_v1_plugins(startup)
     instructions = build_server_instructions()
     mcp = MCPServer("simplhdl", instructions=instructions)
 
@@ -285,7 +299,7 @@ def create_server(
 
     mcp.resource("simplhdl://skills/project-spec")(project_spec_skill_resource)
 
-    register_external_mcp_extensions(mcp, RunContext(sink=diagnostic_sink, severity_overrides=severity_overrides))
+    register_external_mcp_extensions(mcp, startup, definitions_registered=definitions_registered)
     return mcp
 
 

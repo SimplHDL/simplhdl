@@ -5,15 +5,18 @@ import os
 import subprocess
 import sys
 from importlib.metadata import EntryPoint
+from pathlib import Path
 
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import DiagnosticFailure, Flow, FlowInfo, Parser
-from simplhdl.plugin.flow import FlowFactory
+from simplhdl.api.v1 import DiagnosticFailure, FileType, Flow, FlowInfo, Parser
+from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
-from simplhdl.plugin.parser import ParserFactory
-from simplhdl_mcp.server import create_server, main as server_main
+from simplhdl.plugin.parser import ParserBase, ParserFactory
+from simplhdl.project.files import File, FileFactory
+from simplhdl.project.fileset import Fileset
+from simplhdl_mcp.server import create_server, list_flows, main as server_main
 
 
 def test_v1_extension_registers_on_public_server_with_startup_configuration(tmp_path, monkeypatch):
@@ -47,6 +50,48 @@ def test_v1_extension_registers_on_public_server_with_startup_configuration(tmp_
     assert {"get_project_info", "list_files", "extension_tool"} <= {tool.name for tool in tools}
     assert observed[0][0] == {"message": "configured"}
     assert (observed[0][1].identifier, observed[0][1].severity) == ("example.startup", "warning")
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+@pytest.mark.parametrize("legacy_collision", [False, True])
+def test_duplicate_v1_plugin_registration_fails_server_startup(monkeypatch, preloaded, legacy_collision):
+    pytest.importorskip("mcp.server.mcpserver")
+
+    class First(Flow):
+        pass
+
+    class Second(Flow):
+        pass
+
+    class Legacy(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("duplicate")
+
+        def run(self):
+            pass
+
+    entries = [
+        EntryPoint(name="duplicate", value="tests:first", group="simplhdl.plugins"),
+        EntryPoint(name="duplicate", value="tests:second", group="simplhdl.plugins"),
+    ]
+    monkeypatch.setattr(
+        EntryPoint,
+        "load",
+        lambda entry: First if entry.value.endswith("first") else Legacy if legacy_collision else Second,
+    )
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    if preloaded:
+        list_flows()
+    diagnostics = []
+    with pytest.raises(DiagnosticFailure):
+        create_server(diagnostic_sink=diagnostics.append)
+    assert diagnostics[-1].identifier == "simplhdl.plugin_registration"
+    assert diagnostics[-1].severity == "fatal"
+    assert "duplicate" in diagnostics[-1].message
 
 
 def test_server_and_run_use_independent_diagnostic_configuration(tmp_path, monkeypatch):
@@ -141,6 +186,179 @@ def test_public_server_inspects_project_from_v1_parser(tmp_path, monkeypatch):
     assert targets.structured_content["targets"]["smoke"]["args"] == ["--check"]
 
 
+def test_public_file_inspection_uses_v1_type_and_library(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    source = tmp_path / "custom.dat"
+    source.write_text("source")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_file_types(registry):
+            registry.register(FileType("custom.hdl", parents=("hdlfile",)))
+            registry.register(FileType("custom.data"))
+
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("sources")
+                fileset.add_file(source, file_type="custom.hdl", library="custom_lib")
+                fileset.add_file(tmp_path / "other.dat", file_type="custom.data", library="data_lib")
+
+    entry = EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+
+    async def inspect(**filters):
+        result = await server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), **filters}
+        )
+        assert not result.is_error
+        return result.structured_content["result"]
+
+    files = asyncio.run(inspect())
+    assert [(item["type"], item["library"]) for item in files] == [
+        ("custom.hdl", "custom_lib"),
+        ("custom.data", "data_lib"),
+    ]
+    assert asyncio.run(inspect(file_type="hdlfile", library="custom_lib")) == files[:1]
+    assert asyncio.run(inspect(file_type="custom.data", library="data_lib")) == files[1:]
+    assert asyncio.run(inspect(file_type="custom.hdl", library="other")) == []
+
+
+def test_public_file_inspection_preserves_source_and_provenance(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fs = project.add_fileset("sources")
+                first = fs.add_file(tmp_path / "first.rdl")
+                second = fs.add_file(tmp_path / "second.rdl")
+                project.relocate_file(second, path=tmp_path / "staged.rdl")
+                project.add_generated_file(
+                    tmp_path / "complete.sv",
+                    fileset=fs,
+                    file_type=None,
+                    inputs=[first, second],
+                    inputs_complete=True,
+                    replaces=first,
+                )
+                project.add_generated_file(tmp_path / "partial.sv", fileset=fs, file_type=None, inputs=[second])
+                project.add_generated_file(tmp_path / "unknown.sv", fileset=fs, file_type=None)
+
+    entry = EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+
+    async def inspect(view):
+        result = await server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), "view": view}
+        )
+        assert not result.is_error
+        return {Path(item["path"]).name: item for item in result.structured_content["result"]}
+
+    source = asyncio.run(inspect("source"))
+    assert set(source) == {"first.rdl", "second.rdl"}
+    active = asyncio.run(inspect("active"))
+    assert set(active) == {"staged.rdl", "complete.sv", "partial.sv", "unknown.sv"}
+    assert [Path(item["path"]).name for item in active["complete.sv"]["inputs"]] == ["first.rdl", "staged.rdl"]
+    assert active["complete.sv"]["inputs_complete"] is True
+    assert [Path(item["path"]).name for item in active["partial.sv"]["inputs"]] == ["staged.rdl"]
+    assert active["partial.sv"]["inputs_complete"] is False
+    assert active["unknown.sv"]["inputs"] is None
+    assert active["unknown.sv"]["inputs_complete"] is False
+
+
+def test_public_file_inspection_keeps_compilation_contexts_after_coalescing(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    path = tmp_path / "design.vhd"
+    path.write_text("-- design")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fs = project.add_fileset("sources")
+                fs.add_file(path, library="alpha")
+                fs.add_file(path, library="alpha")
+                fs.add_file(path, library="beta")
+
+    entry = EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+
+    async def inspect(view):
+        result = await server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), "view": view}
+        )
+        assert not result.is_error
+        return result.structured_content["result"]
+
+    assert [item["library"] for item in asyncio.run(inspect("active"))] == ["alpha", "beta"]
+    assert [item["library"] for item in asyncio.run(inspect("source"))] == ["alpha", "alpha", "beta"]
+
+
+def test_public_file_inspection_retains_legacy_custom_type_filter(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "custom.dat"
+    source.write_text("source")
+
+    class CustomFile(File):
+        pass
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return filename == spec
+
+        def parse(self, filename, project, args):
+            fs = Fileset("sources")
+            fs.add_file(CustomFile(source))
+            return fs
+
+    entry = EntryPoint(name="legacy", value="tests:legacy", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: LegacyParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    monkeypatch.setitem(FileFactory._registered_types, "customfile", CustomFile)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+    result = asyncio.run(
+        server.call_tool(
+            "list_files", {"project_dir": str(tmp_path), "projectspec": str(spec), "file_type": "CustomFile"}
+        )
+    )
+    assert not result.is_error
+    assert [item["path"] for item in result.structured_content["result"]] == [str(source)]
+
+
 @pytest.mark.parametrize("unexpected", [False, True])
 def test_startup_failures_are_reported_and_stop_the_server(monkeypatch, capsys, unexpected):
     pytest.importorskip("mcp.server.mcpserver")
@@ -216,6 +434,9 @@ except ImportError as exc:
 else:
     raise AssertionError('server unexpectedly started without MCP')
 from simplhdl.__main__ import main
+import simplhdl.cli.info as info
+from rich.console import Console
+info.Console = lambda: Console(width=20, force_terminal=False)
 sys.argv = ['simpl', 'info', '--files']
 raise SystemExit(main())
 """
@@ -223,7 +444,7 @@ raise SystemExit(main())
     env.pop("SIMPLHDL_CONFIG", None)
     result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "top.sv" in result.stdout
+    assert str(tmp_path / "top.sv") in "".join(result.stdout.split())
 
 
 def test_public_server_inspects_v1_generated_files_in_isolated_worker(tmp_path):

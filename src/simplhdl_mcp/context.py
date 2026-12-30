@@ -15,10 +15,11 @@ from simplhdl.api.v1 import Flow, Generator as V1Generator, Parser, RunContext
 from simplhdl.api.v1._runtime import plugin_config, plugin_errors
 from simplhdl.api.v1._target import Target as V1Target
 from simplhdl.plugin.flow import FlowBase, FlowFactory, inspection_files
-from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.implementationflow import ImplementationFlow
+from simplhdl.plugin import loader as plugin_loader
 from simplhdl.plugin.loader import get_external_plugins, load_plugins
-from simplhdl.plugin.parser import ParserFactory
+from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.plugin.simulationflow import SimulationFlow
 from simplhdl.project.files import File, FileFactory
 from simplhdl.project.fileset import FileOrder, Fileset, FilesetOrder
@@ -27,10 +28,12 @@ from simplhdl.simplhdl import Simplhdl
 from simplhdl.utils import chdir
 
 
-def ensure_plugins_loaded() -> None:
+def ensure_plugins_loaded(context: RunContext | None = None) -> bool:
     """Load SimplHDL built-in and entry-point plugins if not already loaded."""
     if not FlowFactory.get_flows():
-        load_plugins()
+        load_plugins(context)
+        return True
+    return False
 
 
 def _iter_all_subclasses(cls: type) -> set[type]:
@@ -154,7 +157,9 @@ def load_project(
     run_generators_for_flow: str | None = None,
     flow: str | None = None,
     generate: bool = False,
-) -> Project:
+    *,
+    return_view: bool = False,
+) -> Any:
     """
     Parse, elaborate, and validate a SimplHDL project in-process.
 
@@ -221,7 +226,7 @@ def load_project(
             if should_generate:
                 simpl.run_generators(flow_instance, generators)
 
-        return project
+        return (project, simpl.project_view) if return_view else project
 
 
 def serialize_project_info(project: Project) -> dict[str, Any]:
@@ -345,6 +350,99 @@ def serialize_files(
             entry["include_dir"] = str(getattr(file, "includeDir"))
         results.append(entry)
 
+    return results
+
+
+def serialize_model_files(
+    project: Project,
+    model: Any,
+    *,
+    order: str = "compile",
+    usedin: str | None = None,
+    file_type: str | None = None,
+    library: str | None = None,
+    fileset: str | None = None,
+    view: str = "active",
+) -> list[dict[str, Any]]:
+    """Inspect public model references without pairing them to legacy graph positions."""
+    if view not in {"active", "source"}:
+        raise ValueError("view must be 'active' or 'source'")
+    _resolve_order_files(order)
+    normalized_order = order.strip().lower()
+    references = model.files(view=view, order=normalized_order, usage=usedin.lower() if usedin else None)
+    matching = None
+    if file_type is not None and file_type.lower() != "unknownfile":
+        matches = model.files(
+            view=view, order=normalized_order, usage=usedin.lower() if usedin else None, file_type=file_type
+        )
+        if not matches and file_type != file_type.lower():
+            matches = model.files(
+                view=view, order=normalized_order, usage=usedin.lower() if usedin else None, file_type=file_type.lower()
+            )
+        matching = set(matches)
+
+    # Legacy-only fields have no public v1 equivalent. Retain them only when a
+    # single legacy object matches, never by position in a coalesced query.
+    legacy_by_path: dict[tuple[str, str], list[File]] = {}
+    if project.defaultDesign is not None:
+        for item in project.defaultDesign.files(order=_resolve_order_files(order)):
+            key = (str(item.path), item.parent.name if item.parent else "")
+            legacy_by_path.setdefault(key, []).append(item)
+
+    def input_info(ref: Any) -> dict[str, Any]:
+        return {
+            "path": str(ref.path),
+            "file_type": ref.file_type,
+            "library": ref.library,
+            "fileset": ref.fileset.name,
+            "usedin": sorted(ref.usage),
+            "is_active": ref.is_active,
+        }
+
+    results = []
+    for reference in references:
+        if library is not None and (reference.library is None or reference.library.lower() != library.lower()):
+            continue
+        if fileset is not None and reference.fileset.name != fileset:
+            continue
+        candidates = legacy_by_path.get((str(reference.path), reference.fileset.name), [])
+        legacy = candidates[0] if len(candidates) == 1 else None
+        effective = reference.file_type
+        registered_class = FileFactory._registered_types.get(effective) if effective is not None else None
+        display_type = registered_class.__name__ if registered_class is not None else effective
+        if display_type is None:
+            display_type = type(legacy).__name__ if legacy is not None else "UnknownFile"
+        if file_type is not None:
+            if matching is not None:
+                if reference not in matching and not (
+                    reference.file_type is None and display_type.lower() == file_type.lower()
+                ):
+                    continue
+            elif display_type.lower() != "unknownfile":
+                continue
+        properties = reference.properties
+        inputs = reference.inputs
+        entry = {
+            "path": str(reference.path),
+            "type": display_type,
+            "file_type": effective,
+            "declared_file_type": reference.declared_file_type,
+            "library": reference.library,
+            "fileset": reference.fileset.name,
+            "usedin": sorted(reference.usage),
+            "encrypt": bool(properties.get("encrypt", legacy.encrypt if legacy is not None else False)),
+            "order": float(legacy.order) if legacy is not None else None,
+            "generated": reference.generated,
+            "parent_file": str(legacy.parent_file.path) if legacy is not None and legacy.parent_file else None,
+            "inputs": None if inputs is None else [input_info(item) for item in inputs],
+            "inputs_complete": reference.inputs_complete,
+            "selection_declared": True,
+        }
+        if properties.get("scope") is not None:
+            entry["scope"] = properties["scope"]
+        if legacy is not None and hasattr(legacy, "includeDir"):
+            entry["include_dir"] = str(legacy.includeDir)
+        results.append(entry)
     return results
 
 
@@ -644,7 +742,39 @@ def _v1_plugins() -> list[tuple[str, str, type]]:
     return plugins
 
 
-def register_external_mcp_extensions(mcp: Any, startup: RunContext | None = None) -> list[str]:
+def verify_loaded_v1_plugins(startup: RunContext) -> None:
+    """Detect v1 registrations lost when another public operation loaded plugins first."""
+    seen: dict[tuple[str, str], type] = {}
+    roles = (
+        ("parser", Parser, ParserBase, ParserFactory.registry),
+        ("generator", V1Generator, GeneratorBase, GeneratorFactory.registry),
+        ("flow", Flow, FlowBase, FlowFactory.get_flows()),
+    )
+    for entry in plugin_loader.get_external_plugins("simplhdl.plugins"):
+        try:
+            plugin_cls = entry.load()
+        except Exception:
+            # An unloadable entry point has no knowable API version.
+            continue
+        if not isinstance(plugin_cls, type):
+            continue
+        for role, base, legacy_base, registry in roles:
+            if not issubclass(plugin_cls, (base, legacy_base)):
+                continue
+            key = (role, entry.name)
+            previous = seen.get(key)
+            is_v1 = issubclass(plugin_cls, base)
+            collision = previous is not None and (is_v1 or issubclass(previous, base))
+            if collision or (is_v1 and registry.get(entry.name) is not plugin_cls):
+                error = ValueError(f"Failed to register {role} plugin '{entry.name}': duplicate or lost registration")
+                startup.diagnostics.emit("simplhdl.plugin_registration", message=str(error), cause=error)
+                startup.check_diagnostics()
+            seen[key] = plugin_cls
+
+
+def register_external_mcp_extensions(
+    mcp: Any, startup: RunContext | None = None, *, definitions_registered: bool = False
+) -> list[str]:
     """
     Allow third-party plugins to register additional MCP tools/resources on `mcp`:
     1. V1 plugins defining `register_mcp(server, config, diagnostics)`.
@@ -660,11 +790,17 @@ def register_external_mcp_extensions(mcp: Any, startup: RunContext | None = None
 
     startup = startup or RunContext()
     v1_plugins = _v1_plugins()
-    for _, _, plugin_cls in v1_plugins:
-        register = getattr(plugin_cls, "register_diagnostics", None)
-        if callable(register):
-            with plugin_errors(startup):
-                register(startup.diagnostic_registry)
+    if not definitions_registered:
+        for _, _, plugin_cls in v1_plugins:
+            register = getattr(plugin_cls, "register_diagnostics", None)
+            if callable(register):
+                with plugin_errors(startup):
+                    register(startup.diagnostic_registry)
+            register_types = getattr(plugin_cls, "register_file_types", None)
+            if callable(register_types):
+                plugin_config(startup, "parser", "")
+                with plugin_errors(startup):
+                    register_types(startup.file_types)
     startup.diagnostics.validate_overrides()
     startup.check_diagnostics()
     for role, name, plugin_cls in v1_plugins:
