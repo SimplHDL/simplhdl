@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 try:
@@ -7,7 +9,7 @@ except ImportError:
 
 from typing import Iterator
 
-from ..api.v1 import Flow, Generator, Parser
+from ..api.v1 import Flow, Generator, Parser, RunContext
 from ..cli.info import Info
 from ..cli.run import Run
 from .flow import FlowBase, FlowFactory
@@ -41,7 +43,7 @@ def get_external_plugins(group_name: str) -> Iterator[EntryPoint]:
     return plugins
 
 
-def load_external_plugins() -> None:
+def load_external_plugins(context: RunContext | None = None) -> None:
     """
     Loads external plugins.
     """
@@ -56,6 +58,11 @@ def load_external_plugins() -> None:
                 logger.warning(f"Plugin {plugin.name} is not a valid ParserBase, GeneratorBase, FlowBase.")
                 continue
 
+            if context is not None and issubclass(PluginClass, (Parser, Generator, Flow)):
+                register = getattr(PluginClass, "register_diagnostics", None)
+                if register is not None:
+                    register(context.diagnostic_registry)
+
             if issubclass(PluginClass, (ParserBase, Parser)):
                 ParserFactory.register(plugin.name, PluginClass)
                 logger.debug(f"Registered external parser: {plugin.name}")
@@ -69,13 +76,20 @@ def load_external_plugins() -> None:
                 logger.debug(f"Registered external flow: {plugin.name}")
 
         except Exception as e:
-            logger.error(f"Failed to load or register plugin {plugin.name}: {e}")
+            if context is None:
+                logger.error(f"Failed to load or register plugin {plugin.name}: {e}")
+            else:
+                logger.debug("Plugin loading or registration failed", exc_info=True)
+                context.diagnostics.emit(
+                    "simplhdl.plugin_registration", message=f"Failed to load or register plugin {plugin.name}: {e}"
+                )
+                context.check_diagnostics()
 
 
-def load_plugins() -> None:
+def load_plugins(context: RunContext | None = None) -> None:
     """
     Loads all plugins, both builtin and external.
     """
     FlowFactory.register("info", Info)
     FlowFactory.register("run", Run)
-    load_external_plugins()
+    load_external_plugins(context)

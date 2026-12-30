@@ -1,6 +1,6 @@
 """Draft plugin API v1.
 
-This module describes a proposed interface under incremental implementation. Only the lifecycle slice is connected;
+This module describes a proposed interface under incremental implementation. The lifecycle and diagnostics are connected;
 other operations still raise NotImplementedError. Names and signatures can change before API v1 is released.
 Plugins select an API version through their imports and declare compatible SimplHDL
 package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
@@ -18,6 +18,7 @@ from typing import Generic, TypeVar
 __all__ = [
     "CliArguments",
     "Diagnostic",
+    "DiagnosticFailure",
     "DiagnosticLocation",
     "DiagnosticReporter",
     "DiagnosticRegistry",
@@ -46,6 +47,10 @@ _OptionValue = TypeVar("_OptionValue")
 
 UNSET = object()
 """Marker for an option candidate that was not supplied."""
+
+
+class DiagnosticFailure(Exception):
+    """Execution stopped after a diagnostic was already reported."""
 
 
 class CliArguments:
@@ -295,7 +300,9 @@ class SourceLocation:
             line: Line number, if available.
             column: Column number, if available.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.path = Path(path)
+        self.line = line
+        self.column = column
 
 
 class Diagnostic:
@@ -311,6 +318,7 @@ class Diagnostic:
         severity: Effective severity: info, warning, error, or fatal.
         message: Human-readable explanation.
         locations: Relevant model objects and source locations, when available.
+        severity_note: Explanation when a requested demotion was refused, if applicable.
     """
 
     identifier: str
@@ -318,8 +326,20 @@ class Diagnostic:
     message: str
     locations: Sequence[DiagnosticLocation]
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(
+        self,
+        identifier: str,
+        severity: str,
+        message: str,
+        locations: Sequence[DiagnosticLocation] = (),
+        *,
+        severity_note: str | None = None,
+    ) -> None:
+        self.identifier = identifier
+        self.severity = severity
+        self.message = message
+        self.locations = tuple(locations)
+        self.severity_note = severity_note
 
 
 class DiagnosticLocation:
@@ -348,7 +368,8 @@ class DiagnosticLocation:
             model_object: Relevant model object, such as a file reference or fileset, if available.
             source_location: Location of the declaration, if available.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self.model_object = model_object
+        self.source_location = source_location
 
 
 class DiagnosticReporter:
@@ -358,14 +379,42 @@ class DiagnosticReporter:
     interface, such as the CLI or MCP. The CLI displays each diagnostic as it is reported, without printing it again
     when the validation result is returned. The same diagnostics remain available in structured results. Ordinary
     progress and debug logging can continue to use Python logging. The reporter belongs to a run context that exists
-    before the project. The core passes the context explicitly to plugin hooks, including registration hooks. Severity
-    configuration can target a namespace, such as vivado.*, or a complete identifier. The most specific matching
+    before the project. Diagnostic registration receives a registry, independent of any particular run or server.
+    Severity configuration can target a namespace, such as vivado.*, or a complete identifier. The most specific matching
     namespace takes precedence over broader namespaces, and the complete identifier takes precedence over all
     namespaces. Fatal and error-demotion rules still apply.
     """
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(
+        self,
+        registry: DiagnosticRegistry,
+        *,
+        sink: Callable[[Diagnostic], None] | None = None,
+        severity_overrides: Mapping[str, str] | None = None,
+    ) -> None:
+        self.registry = registry
+        self.sink = sink
+        self._diagnostics: list[Diagnostic] = []
+        self._failed = False
+        self._overrides: dict[str, str] = {}
+        self.configure(severity_overrides or {})
+
+    def configure(self, overrides: Mapping[str, str]) -> None:
+        """Add provisional identifier or dotted namespace wildcard severity overrides."""
+        for pattern, severity in overrides.items():
+            if not pattern or severity not in ("info", "warning", "error", "fatal"):
+                raise ValueError(f"Invalid diagnostic severity setting: {pattern}={severity}")
+        self._overrides.update(overrides)
+
+    @property
+    def diagnostics(self) -> Sequence[Diagnostic]:
+        """Diagnostics emitted in this scope, in reporting order."""
+        return tuple(self._diagnostics)
+
+    @property
+    def failed(self) -> bool:
+        """Whether an effective error or fatal diagnostic has been emitted."""
+        return self._failed
 
     def emit(
         self,
@@ -393,7 +442,39 @@ class DiagnosticReporter:
         Returns:
             The structured diagnostic after applying severity configuration.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        try:
+            default = self.registry.default_severity(identifier)
+        except ValueError as exc:
+            if identifier == "simplhdl.plugin_error":
+                raise
+            self.emit("simplhdl.plugin_error", message=str(exc))
+            raise DiagnosticFailure from exc
+        levels = ("info", "warning", "error", "fatal")
+        base = severity or default
+        if base not in levels:
+            raise ValueError(f"Invalid diagnostic severity: {base}")
+        if default == "fatal":
+            base = "fatal"
+        matches = [
+            pattern for pattern in self._overrides if pattern.endswith(".*") and identifier.startswith(pattern[:-1])
+        ]
+        setting = self._overrides.get(identifier)
+        if setting is None and matches:
+            setting = self._overrides[max(matches, key=len)]
+        effective = setting or base
+        note = None
+        if levels.index(effective) < levels.index(base) and (
+            base == "fatal" or (base == "error" and not allow_error_demotion)
+        ):
+            note = f"cannot demote {base} diagnostic"
+            effective = base
+        diagnostic = Diagnostic(identifier, effective, message, locations, severity_note=note)
+        self._diagnostics.append(diagnostic)
+        if effective in ("error", "fatal"):
+            self._failed = True
+        if self.sink:
+            self.sink(diagnostic)
+        return diagnostic
 
 
 class DiagnosticRegistry:
@@ -407,14 +488,13 @@ class DiagnosticRegistry:
     or a per-run context.
     User severity overrides are core configuration because they can apply across plugins.
     Emitting an unregistered identifier is a plugin error; the core does not silently register it or invent a
-    severity. An override for an unregistered identifier or an unmatched namespace pattern instead produces a warning
-    by default. Like other warnings, it can be promoted by user configuration. Related plugins may share a namespace,
+    severity. Warning for unmatched overrides is planned but not yet implemented. Related plugins may share a namespace,
     but each complete identifier is registered only once; multiple plugins may emit that registered diagnostic.
     Namespace allocation is still under review.
     """
 
     def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        self._definitions: dict[str, str] = {}
 
     def register(self, identifier: str, *, default_severity: str) -> None:
         """Register a diagnostic identifier and its default severity.
@@ -423,16 +503,28 @@ class DiagnosticRegistry:
             identifier: Stable, namespaced identifier, such as vivado.unsupported_library.
             default_severity: Default severity: info, warning, error, or fatal.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        if not identifier or identifier in self._definitions:
+            raise ValueError(f"Duplicate or invalid diagnostic identifier: {identifier}")
+        if default_severity not in ("info", "warning", "error", "fatal"):
+            raise ValueError(f"Invalid diagnostic severity: {default_severity}")
+        self._definitions[identifier] = default_severity
+
+    def default_severity(self, identifier: str) -> str:
+        """Return the default for a registered identifier; unknown identifiers are errors."""
+        try:
+            return self._definitions[identifier]
+        except KeyError as exc:
+            raise ValueError(f"Unregistered diagnostic identifier: {identifier}") from exc
 
 
 class RunContext:
     """State shared for one SimplHDL run, independent of the Project Model.
 
     The core creates the run context before loading plugins, so diagnostics can be reported before a project exists.
-    It is run-scoped rather than a global singleton. The core passes it explicitly to each run-scoped plugin hook,
-    including registration hooks. MCP extension registration is a separate server-startup hook and does not receive a
-    per-run context. The core loads TOML configuration and explicitly passes each plugin's section to its run-scoped
+    It is run-scoped rather than a global singleton. The core passes it explicitly to run-scoped execution hooks.
+    Diagnostic registration receives the registry directly. MCP extension registration is a separate server-startup
+    hook and does not receive a per-run context. TOML plugin configuration is not yet implemented; the planned core
+    configuration will explicitly pass each plugin's section to its run-scoped
     hooks alongside the run context. A missing section is an empty mapping; the plugin interprets and validates its own
     options. When a setting is available from multiple sources, precedence is an explicit command-line option,
     environment variable, TOML configuration, then plugin default. A command-line parser's default is not an explicit
@@ -464,8 +556,26 @@ class RunContext:
     file_types: FileTypeRegistry
     options: OptionResolver
 
-    def __init__(self, args: Namespace) -> None:
-        self.cli = CliArguments(args)
+    def __init__(
+        self,
+        args: Namespace | None = None,
+        *,
+        sink: Callable[[Diagnostic], None] | None = None,
+        severity_overrides: Mapping[str, str] | None = None,
+    ) -> None:
+        self.cli = CliArguments(args or Namespace())
+        self.diagnostic_registry = DiagnosticRegistry()
+        self.diagnostic_registry.register("simplhdl.plugin_registration", default_severity="fatal")
+        self.diagnostic_registry.register("simplhdl.plugin_error", default_severity="fatal")
+        self.diagnostic_registry.register("simplhdl.model_validation", default_severity="error")
+        self.diagnostics = DiagnosticReporter(
+            self.diagnostic_registry, sink=sink, severity_overrides=severity_overrides
+        )
+
+    def check_diagnostics(self) -> None:
+        """Stop execution if any effective error or fatal diagnostic has been emitted."""
+        if self.diagnostics.failed:
+            raise DiagnosticFailure
 
 
 class ValidationResult:
@@ -484,8 +594,9 @@ class ValidationResult:
     diagnostics: Sequence[Diagnostic]
     can_continue: bool
 
-    def __init__(self) -> None:
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+    def __init__(self, diagnostics: Sequence[Diagnostic] = ()) -> None:
+        self.diagnostics = tuple(diagnostics)
+        self.can_continue = not any(item.severity in ("error", "fatal") for item in self.diagnostics)
 
 
 class EditSession:

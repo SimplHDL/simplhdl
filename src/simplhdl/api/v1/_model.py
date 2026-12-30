@@ -8,7 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import EditSession, FileReference, Fileset, Project
+from . import EditSession, FileReference, Fileset, Project, ValidationResult
 from ...project.files import File, FileFactory, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
 from ...project.project import ProjectError
@@ -16,11 +16,11 @@ from ...project.project import ProjectError
 
 class _EditSession(EditSession):
     def __init__(self):
-        pass
+        self._result = None
 
     @property
     def result(self):
-        raise NotImplementedError("v1 structured validation results are not implemented")
+        return self._result
 
 
 class _Reference(FileReference):
@@ -53,6 +53,14 @@ class _Fileset(Fileset):
         self._fileset = fileset
         self.name = fileset.name
 
+    def depends_on(self, other, *, source_location=None):
+        self._project._require_edit()
+        if source_location is not None:
+            raise NotImplementedError("v1 fileset dependency locations are not implemented")
+        if not isinstance(other, _Fileset) or other._project is not self._project:
+            raise ProjectError("Fileset does not belong to this project")
+        self._fileset.add_fileset(other._fileset)
+
     def add_file(self, path, *, library=None, file_type=None, usage=None, source_location=None):
         self._project._require_edit()
         if any(value is not None for value in (library, file_type, usage, source_location)):
@@ -66,10 +74,12 @@ class _Fileset(Fileset):
 class ProjectView(Project):
     """Adapt v1 operations to the core-created model used by legacy plugins."""
 
-    def __init__(self, core):
+    def __init__(self, core, context):
         self._core = core
+        self._context = context
         self._editing = False
         self._failed = False
+        self.validated_edits = 0
 
     @property
     def name(self):
@@ -93,17 +103,32 @@ class ProjectView(Project):
             raise ProjectError("Nested or failed v1 project edits are not supported yet")
         self._editing = True
         try:
-            yield _EditSession()
-            self._core.elaborate()
-            self._core.validate()
+            session = _EditSession()
+            yield session
+            session._result = self.validate()
+            self.validated_edits += 1
+            if not session.result.can_continue:
+                self._failed = True
         except BaseException:
             self._failed = True
             raise
         finally:
             self._editing = False
 
+    def validate(self):
+        start = len(self._context.diagnostics.diagnostics)
+        try:
+            # Detect cycles before preparation performs a topological traversal.
+            self._core.validate()
+            self._core.elaborate()
+            self._core.validate()
+        except ProjectError as exc:
+            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc))
+        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+
     def check_healthy(self):
         if self._failed:
+            self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
 
     def add_fileset(self, name, *, library=None, source_location=None):

@@ -149,6 +149,7 @@ class ParserFactory:
             if isinstance(parser, Parser):
                 require_unconfigured_v1()
                 path = parser.recognize(context, {}, filename)
+                context.check_diagnostics()
                 if path is not None:
                     if not isinstance(path, Path) or not path.is_absolute():
                         raise ParserError("A v1 parser must recognize an absolute Path")

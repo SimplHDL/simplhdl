@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 
 import networkx as nx
@@ -20,10 +22,10 @@ logger = logging.getLogger(__name__)
 
 
 class Simplhdl:
-    def __init__(self, args: Namespace):
+    def __init__(self, args: Namespace, context: RunContext | None = None):
         self.args = args
         self.builddir: Path = args.outputdir
-        self.context = RunContext(args)
+        self.context = context or RunContext(args)
 
     def create_project(self, builddir: Path) -> Project:
         filename = self.args.projectspec
@@ -32,16 +34,22 @@ class Simplhdl:
         design = Design("default")
         project.add_design(design)
         project.defaultDesign.defaultLibrary = Library("work")
-        self.project_view = ProjectView(project)
+        self.project_view = ProjectView(project, self.context)
         parser, spec_path = ParserFactory.select_for_run(filename, self.context)
         if isinstance(parser, V1Parser):
             parser.parse(self.context, {}, self.project_view, spec_path)
+            self.context.check_diagnostics()
             self.project_view.check_healthy()
         else:
             fileset = parser.parse(spec_path, project, self.args)
             project.defaultDesign.add_fileset(fileset)
-        project.elaborate()
-        project.validate()
+        if isinstance(parser, V1Parser):
+            if not self.project_view.validated_edits:
+                self.project_view.validate()
+                self.context.check_diagnostics()
+        else:
+            project.elaborate()
+            project.validate()
         return project
 
     def run(self):
@@ -110,16 +118,20 @@ class Simplhdl:
         require_unconfigured_v1()
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
+        previous_edits = self.project_view.validated_edits
         generator.run(self.context, {}, self.project_view, info, generator_dir)
+        self.context.check_diagnostics()
         self.project_view.check_healthy()
-        self.project_view._core.elaborate()
-        self.project_view._core.validate()
+        if previous_edits == self.project_view.validated_edits:
+            self.project_view.validate()
+            self.context.check_diagnostics()
 
     def run_v1_flow(self, flow_class, project, builddir):
         require_unconfigured_v1()
         flow = flow_class()
         builddir.mkdir(parents=True, exist_ok=True)
         info = flow.describe(self.context, {}, self.project_view, builddir)
+        self.context.check_diagnostics()
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
@@ -153,4 +165,5 @@ class Simplhdl:
                 project.elaborate()
                 project.validate()
         flow.run(self.context, {}, self.project_view, info)
+        self.context.check_diagnostics()
         self.project_view.check_healthy()
