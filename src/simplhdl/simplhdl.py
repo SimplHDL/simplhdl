@@ -130,6 +130,12 @@ class Simplhdl:
                 self.run_v1_generator(generator, info)
                 continue
             if getattr(flow, "_v1_inspection", False) and (flow.category is None or flow.tools is None):
+                # A declared type mismatch proves this legacy generator cannot apply;
+                # do not pass it a description that the legacy interface cannot express.
+                if generator.supported_file_types is not None and not any(
+                    isinstance(file, generator.supported_file_types) for file in flow.project.defaultDesign.files()
+                ):
+                    continue
                 raise FlowError("Cannot represent v1 flow purposes or tools for a legacy generator")
             if generator.supported_file_types is not None and not generator.get_files(flow):
                 continue

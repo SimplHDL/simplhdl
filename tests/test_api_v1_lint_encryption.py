@@ -10,10 +10,10 @@ import pytest
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import FileType, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowFactory
-from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.attributes import Library
-from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.files import SystemVerilogFile, VhdlFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
 from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
@@ -522,6 +522,44 @@ def test_info_flow_preserves_generic_v1_description_for_generator(tmp_path, monk
         is None
     )
     assert observed == [({"simulation", "implementation"}, {"custom-tool"}, "custom")]
+    assert str(source) in capsys.readouterr().out
+
+
+def test_generic_v1_inspection_skips_inapplicable_legacy_generator(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="systemverilogfile")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation", "implementation"}, tools={"custom-tool"}, build_dir=build_dir)
+
+    class UnrelatedGenerator(GeneratorBase):
+        supported_file_types = (VhdlFile,)
+
+        def run(self, flow):
+            raise AssertionError("a generator without matching inputs must not run")
+
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            "custom",
+            TestFlow,
+            ["--flow", "custom", "--files", "--generate"],
+            UnrelatedGenerator,
+            cli_flow="info",
+        )
+        is None
+    )
     assert str(source) in capsys.readouterr().out
 
 
