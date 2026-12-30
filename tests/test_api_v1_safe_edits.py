@@ -355,3 +355,182 @@ def test_target_preserves_deferred_validation_mode(tmp_path, monkeypatch):
     )
     assert main() is None
     assert results == [None]
+
+
+def test_edit_validation_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):
+    validating, reported = Event(), Event()
+    results = []
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.peer", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            original_sink = context.diagnostics.sink
+
+            def sink(diagnostic):
+                if diagnostic.identifier == "simplhdl.order_override":
+                    validating.set()
+                    assert reported.wait(5)
+                if original_sink is not None:
+                    original_sink(diagnostic)
+
+            def peer():
+                assert validating.wait(5)
+                try:
+                    context.diagnostics.emit("example.peer", message="independent worker")
+                finally:
+                    reported.set()
+
+            context.diagnostics.sink = sink
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    worker = pool.submit(peer)
+                    with project.edit() as edit:
+                        fileset = project.add_fileset("inputs")
+                        fileset.add_file(tmp_path / "first.txt", order=90)
+                        fileset.add_file(tmp_path / "second.txt", order=10)
+                    worker.result(timeout=5)
+                results.append((edit.result, tuple(context.diagnostics.diagnostics)))
+            finally:
+                context.diagnostics.sink = original_sink
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() is None
+    result, all_diagnostics = results[0]
+    assert result.can_continue
+    assert [item.identifier for item in result.diagnostics] == ["simplhdl.order_override"]
+    assert {item.identifier for item in all_diagnostics} == {"simplhdl.order_override", "example.peer"}
+
+
+@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
+def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monkeypatch):
+    first_done, release_first = Event(), Event()
+    outcomes = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            def first():
+                try:
+                    with project.edit():
+                        project.defines["first"] = 1
+                        with project.edit():
+                            project.defines["nested"] = 2
+                    first_done.set()
+                    assert release_first.wait(5)
+                finally:
+                    first_done.set()
+
+            def second():
+                assert first_done.wait(5)
+                try:
+                    with project.edit():
+                        project.defines["second"] = 3
+                except ProjectError:
+                    outcomes.append("rejected")
+                else:
+                    outcomes.append("accepted")
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                one = pool.submit(first)
+                try:
+                    assert first_done.wait(5)
+                    pool.submit(second).result(timeout=5)
+                finally:
+                    release_first.set()
+                one.result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            outcomes.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    assert outcomes == ["rejected"]
+
+
+def test_compile_plan_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):
+    validating, reported = Event(), Event()
+    results = []
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.peer", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(tmp_path / "source.rdl")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            source = project.files()[0]
+            with project.edit():
+                predecessor = project.add_generated_file(
+                    generator_dir / "package.sv", fileset=source.fileset, file_type=None
+                )
+                project.add_generated_file(
+                    generator_dir / "module.sv", fileset=source.fileset, file_type=None, after=[predecessor]
+                )
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            original_sink = context.diagnostics.sink
+
+            def sink(diagnostic):
+                if diagnostic.identifier == "simplhdl.model_validation":
+                    validating.set()
+                    assert reported.wait(5)
+                if original_sink is not None:
+                    original_sink(diagnostic)
+
+            def peer():
+                assert validating.wait(5)
+                try:
+                    context.diagnostics.emit("example.peer", message="independent worker")
+                finally:
+                    reported.set()
+
+            context.diagnostics.sink = sink
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    worker = pool.submit(peer)
+                    result = project.validate_compile_plan([project.files(generated=True)[1]])
+                    worker.result(timeout=5)
+                results.append((result, tuple(context.diagnostics.diagnostics)))
+            finally:
+                context.diagnostics.sink = original_sink
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    result, all_diagnostics = results[0]
+    assert not result.can_continue
+    assert [item.identifier for item in result.diagnostics] == ["simplhdl.model_validation"]
+    assert {item.identifier for item in all_diagnostics} == {"simplhdl.model_validation", "example.peer"}

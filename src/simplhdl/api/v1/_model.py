@@ -531,9 +531,11 @@ class ProjectView(Project):
     @_stable_read
     def validate(self):
         self._context.file_types._check_mapping_conflicts()
-        start = len(self._context.diagnostics.diagnostics)
+        diagnostics = []
         for message, locations in self._pending_diagnostics:
-            self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
+            diagnostics.append(
+                self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
+            )
         self._pending_diagnostics.clear()
         try:
             # Hierarchies must be acyclic before preparation can traverse them.
@@ -547,17 +549,19 @@ class ProjectView(Project):
                 key = (dependent, predecessor, dependent.order, predecessor.order)
                 if dependent.order < predecessor.order and key not in self._warned_order_overrides:
                     self._warned_order_overrides.add(key)
-                    self._context.diagnostics.emit(
-                        "simplhdl.order_override",
-                        message=f"File order override places '{dependent}' before dependency '{predecessor}'",
-                        locations=[
-                            DiagnosticLocation(
-                                model_object=_Reference(self, file),
-                                source_location=getattr(file, "_source_location", None),
-                            )
-                            for file in (dependent, predecessor)
-                        ]
-                        + self._fileset_dependency_locations(((dependent, predecessor),)),
+                    diagnostics.append(
+                        self._context.diagnostics.emit(
+                            "simplhdl.order_override",
+                            message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                            locations=[
+                                DiagnosticLocation(
+                                    model_object=_Reference(self, file),
+                                    source_location=getattr(file, "_source_location", None),
+                                )
+                                for file in (dependent, predecessor)
+                            ]
+                            + self._fileset_dependency_locations(((dependent, predecessor),)),
+                        )
                     )
         except ProjectError as exc:
             locations = []
@@ -586,8 +590,10 @@ class ProjectView(Project):
                 elif exc.objects and isinstance(exc.objects[0], File):
                     cycle = (*exc.objects, exc.objects[0])
                     locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
-            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
-        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+            diagnostics.append(
+                self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
+            )
+        return ValidationResult(diagnostics)
 
     def check_healthy(self):
         self._context.check_diagnostics()
@@ -704,7 +710,7 @@ class ProjectView(Project):
     def validate_compile_plan(self, files):
         files = tuple(files)
         positions = {self._active_reference(reference): index for index, reference in enumerate(files)}
-        start = len(self._context.diagnostics.diagnostics)
+        diagnostics = []
         for file in positions:
             for predecessor in getattr(file, "_v1_required_after", ()):
                 if predecessor not in positions:
@@ -713,15 +719,17 @@ class ProjectView(Project):
                     message = f"Compile plan places '{file}' before required predecessor '{predecessor}'"
                 else:
                     continue
-                self._context.diagnostics.emit(
-                    "simplhdl.model_validation",
-                    message=message,
-                    locations=[
-                        DiagnosticLocation(model_object=_Reference(self, file)),
-                        DiagnosticLocation(model_object=_Reference(self, predecessor)),
-                    ],
+                diagnostics.append(
+                    self._context.diagnostics.emit(
+                        "simplhdl.model_validation",
+                        message=message,
+                        locations=[
+                            DiagnosticLocation(model_object=_Reference(self, file)),
+                            DiagnosticLocation(model_object=_Reference(self, predecessor)),
+                        ],
+                    )
                 )
-        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+        return ValidationResult(diagnostics)
 
     def add_generated_file(
         self,
