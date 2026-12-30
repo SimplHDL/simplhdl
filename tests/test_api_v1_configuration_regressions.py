@@ -7,9 +7,10 @@ from importlib.metadata import EntryPoint
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import UNSET, DiagnosticFailure, Flow, FlowInfo, Generator, Parser, RunContext
-from simplhdl.plugin.flow import FlowFactory
-from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.api.v1 import UNSET, DiagnosticFailure, Flow, FlowInfo, Generator, InvalidOptionValue, Parser, RunContext
+from simplhdl.cli.arguments import parse_arguments
+from simplhdl.plugin.flow import FlowBase, FlowFactory
+from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.loader import load_plugins
 from simplhdl.plugin.parser import ParserFactory
 
@@ -253,3 +254,336 @@ def test_argparse_invalid_input_remains_a_usage_error(tmp_path, monkeypatch, cap
     assert exc.value.code == 2
     stderr = capsys.readouterr().err
     assert "usage:" in stderr and "invalid int value" in stderr and "simplhdl.plugin_error" not in stderr
+
+
+def test_v1_argparse_converter_failure_is_structured(tmp_path, monkeypatch):
+    cause = FileNotFoundError("argument converter failed")
+    root = RuntimeError("underlying cause")
+    observed = []
+
+    def convert(value):
+        raise cause from root
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value", type=convert)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    context = RunContext(sink=observed.append)
+    load_plugins(context)
+    with pytest.raises(DiagnosticFailure):
+        parse_arguments(context=context)
+    (diagnostic,) = context.diagnostics.diagnostics
+    assert observed == [diagnostic]
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.severity == "fatal"
+    assert diagnostic.cause is cause and cause.__cause__ is root and cause.__traceback__ is not None
+
+
+def test_v1_argparse_converter_failure_is_displayed_once(tmp_path, monkeypatch, capsys, caplog):
+    events = []
+
+    def convert(value):
+        events.append(value)
+        raise FileNotFoundError("argument converter failed")
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value", type=convert)
+
+        def run(self, context, config, project, info):
+            events.append("flow ran")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    assert main() == 1
+    output = capsys.readouterr().err
+    assert output.count("argument converter failed") == 1 and "simplhdl.plugin_error" in output
+    assert events == ["x"]
+    assert not any("argument converter failed" in record.message for record in caplog.records)
+
+
+def test_v1_custom_action_failure_is_structured(tmp_path, monkeypatch):
+    cause = FileNotFoundError("argument action failed")
+
+    class FinalAction(argparse.Action):
+        def __init_subclass__(cls, **kwargs):
+            raise TypeError("action cannot be subclassed")
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            raise cause
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value", action=FinalAction)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(DiagnosticFailure):
+        parse_arguments(context=context)
+    (diagnostic,) = context.diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is cause
+    assert cause.__traceback__ is not None
+
+
+def test_v1_custom_action_keeps_argparse_semantics(tmp_path, monkeypatch, capsys):
+    events = []
+
+    class FinalAction(argparse.Action):
+        def __init_subclass__(cls, **kwargs):
+            raise TypeError("action cannot be subclassed")
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            events.append((parser.get_default(self.dest), self.option_strings, option_string))
+            setattr(namespace, self.dest, values.upper())
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            group = parser.add_mutually_exclusive_group(required=True)
+            group.add_argument("--custom", action=FinalAction, default="default", help="default: %(default)s")
+            group.add_argument("--other", action="store_true")
+
+        def describe(self, context, config, project, build_dir):
+            events.append(context.cli.explicit("custom"))
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--custom", "x"])
+    assert main() is None
+    assert events == [("default", ["--custom"], "--custom"), "X"]
+
+    with pytest.raises(SystemExit) as exc:
+        parse_arguments(["test", "--help"], context=RunContext())
+    assert exc.value.code == 0 and "default: default" in capsys.readouterr().out
+
+
+def test_custom_action_argument_error_remains_a_usage_error(tmp_path, monkeypatch, capsys):
+    class RejectingAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            raise argparse.ArgumentError(self, "invalid action input")
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value", action=RejectingAction)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert "usage:" in output and "invalid action input" in output and "simplhdl.plugin_error" not in output
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("invalid"), TypeError("invalid"), argparse.ArgumentTypeError("invalid"), InvalidOptionValue("invalid")],
+)
+def test_expected_argparse_converter_errors_remain_usage_errors(tmp_path, monkeypatch, capsys, error):
+    def convert(value):
+        raise error
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value", type=convert)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    output = capsys.readouterr().err
+    assert "usage:" in output and "simplhdl.plugin_error" not in output
+
+
+def test_nested_v1_registered_type_failure_is_structured(tmp_path, monkeypatch):
+    cause = FileNotFoundError("nested type failed")
+
+    def convert(value):
+        raise cause
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            nested = parser.add_subparsers().add_parser("nested")
+            nested.register("type", "custom", convert)
+            nested.add_argument("value", type="custom")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["nested", "x"])
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(DiagnosticFailure):
+        parse_arguments(context=context)
+    (diagnostic,) = context.diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is cause
+
+
+def test_v1_registered_default_type_failure_is_structured(tmp_path, monkeypatch):
+    cause = FileNotFoundError("default type failed")
+
+    def convert(value):
+        raise cause
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.register("type", None, convert)
+            parser.add_argument("--value")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow}, arguments=["--value", "x"])
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(DiagnosticFailure):
+        parse_arguments(context=context)
+    (diagnostic,) = context.diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is cause
+
+
+def test_legacy_argparse_converter_failure_is_not_classified_as_v1(tmp_path, monkeypatch):
+    cause = FileNotFoundError("legacy converter failure")
+
+    def convert(value):
+        raise cause
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy").add_argument("--value", type=convert)
+
+        def run(self):
+            pass
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "legacy": LegacyFlow}, "legacy", ["--value", "x"])
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(FileNotFoundError) as exc:
+        parse_arguments(context=context)
+    assert exc.value is cause and not context.diagnostics.diagnostics
+
+
+def test_legacy_custom_action_failure_is_not_classified_as_v1(tmp_path, monkeypatch):
+    cause = FileNotFoundError("legacy action failure")
+
+    class LegacyAction(argparse.Action):
+        def __call__(self, parser, namespace, values, option_string=None):
+            raise cause
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy").add_argument("--value", action=LegacyAction)
+
+        def run(self):
+            pass
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "legacy": LegacyFlow}, "legacy", ["--value", "x"])
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(FileNotFoundError) as exc:
+        parse_arguments(context=context)
+    assert exc.value is cause and not context.diagnostics.diagnostics
+
+
+def test_core_argparse_failure_is_not_classified_as_v1(tmp_path, monkeypatch):
+    cause = FileNotFoundError("core namespace failure")
+
+    class BrokenNamespace(argparse.Namespace):
+        def __setattr__(self, name, value):
+            if name == "value" and value == "x":
+                raise cause
+            super().__setattr__(name, value)
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--value")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "test": TestFlow})
+    context = RunContext()
+    load_plugins(context)
+    with pytest.raises(FileNotFoundError) as exc:
+        parse_arguments(["test", "--value", "x"], namespace=BrokenNamespace(), context=context)
+    assert exc.value is cause and not context.diagnostics.diagnostics
+
+
+def test_v1_generator_constructor_failure_is_structured(tmp_path, monkeypatch, capsys):
+    contexts = []
+    events = []
+    cause = FileNotFoundError("generator constructor failed")
+    root = RuntimeError("underlying cause")
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            raise cause from root
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            contexts.append(context)
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow ran")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "generator": TestGenerator, "test": TestFlow})
+    assert main() == 1
+    (diagnostic,) = contexts[0].diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.severity == "fatal"
+    assert diagnostic.cause is cause and cause.__cause__ is root and cause.__traceback__ is not None
+    assert not events
+    assert capsys.readouterr().err.count("generator constructor failed") == 1
+
+
+@pytest.mark.parametrize("flow", ["legacy", "info"])
+def test_v1_generator_constructor_failure_is_structured_in_legacy_flows(tmp_path, monkeypatch, capsys, flow):
+    contexts = []
+    cause = FileNotFoundError("v1 generator constructor failed")
+
+    class TestParser(ExampleParser):
+        def recognize(self, context, config, requested):
+            contexts.append(context)
+            return requested.resolve()
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            raise cause
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("the flow must not run")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    install_plugins(monkeypatch, tmp_path, classes, flow)
+    assert main() == 1
+    (diagnostic,) = contexts[0].diagnostics.diagnostics
+    assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is cause
+    assert capsys.readouterr().err.count("v1 generator constructor failed") == 1
+
+
+def test_legacy_generator_constructor_failure_is_not_classified_as_v1(tmp_path, monkeypatch, caplog):
+    contexts = []
+
+    class LegacyGenerator(GeneratorBase):
+        def __init__(self, name, args, project, builddir):
+            raise FileNotFoundError("legacy generator failed")
+
+        def run(self, flow):
+            pass
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            contexts.append(context)
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+    install_plugins(monkeypatch, tmp_path, {"parser": ExampleParser, "generator": LegacyGenerator, "test": TestFlow})
+    assert main() == 1
+    assert not contexts[0].diagnostics.diagnostics
+    assert "legacy generator failed" in caplog.text

@@ -86,7 +86,11 @@ class Simplhdl:
                             "Flow '%s' has not declared file selection; the inspection may be incomplete", target
                         )
                 flow.view_flow = target_flow if target else None
-                flow.generators = list(GeneratorFactory.get_generators(target_flow.args, project, target_flow.builddir))
+                flow.generators = list(
+                    GeneratorFactory.get_generators(
+                        target_flow.args, project, target_flow.builddir, context=self.context
+                    )
+                )
                 if getattr(self.args, "generate", False):
                     self.run_generators(target_flow, flow.generators)
             else:
@@ -98,7 +102,7 @@ class Simplhdl:
 
     def run_generators(self, flow, generators=None):
         if generators is None:
-            generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir)
+            generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
         for generator in generators:
             if isinstance(generator, V1Generator):
                 info = FlowInfo(
@@ -142,7 +146,7 @@ class Simplhdl:
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
-        for generator in GeneratorFactory.get_generators(self.args, project, builddir):
+        for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
             else:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Generator
 from abc import ABCMeta, abstractmethod
@@ -8,7 +9,8 @@ from abc import ABCMeta, abstractmethod
 from ..project.files import File, UsedIn
 from ..project.fileset import FileOrder, Fileset
 from ..project.project import Project
-from ..api.v1 import Generator as V1Generator
+from ..api.v1 import Generator as V1Generator, RunContext
+from ..api.v1._runtime import plugin_errors
 from .flow import FlowBase, FlowCategory
 from .parser import _load_priority_overrides
 
@@ -73,19 +75,24 @@ class GeneratorFactory:
         cls.registry[name] = _class
 
     @classmethod
-    def get_generator(cls, name: str, args: Namespace, project: Project, builddir: Path) -> "GeneratorBase":
+    def get_generator(
+        cls, name: str, args: Namespace, project: Project, builddir: Path, *, context: RunContext | None = None
+    ) -> "GeneratorBase":
         if name in cls.registry:
             if issubclass(cls.registry[name], V1Generator):
-                generator = cls.registry[name]()
+                with plugin_errors(context) if context is not None else nullcontext():
+                    generator = cls.registry[name]()
                 generator.name = name
                 return generator
             return cls.registry[name](name, args, project, builddir)
         raise Exception(f"Couldn't find Generator named {name}")
 
     @classmethod
-    def get_generators(cls, args: Namespace, project: Project, builddir: Path) -> Generator[GeneratorBase, None, None]:
+    def get_generators(
+        cls, args: Namespace, project: Project, builddir: Path, *, context: RunContext | None = None
+    ) -> Generator[GeneratorBase, None, None]:
         for name, _, _ in cls.get_ordered_generators():
-            yield cls.get_generator(name, args, project, builddir)
+            yield cls.get_generator(name, args, project, builddir, context=context)
 
     @classmethod
     def get_ordered_generators(cls):
