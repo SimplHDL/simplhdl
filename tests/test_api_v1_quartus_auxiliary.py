@@ -1412,3 +1412,71 @@ def test_export_preserves_record_replaced_during_quartus_invocation(tmp_path, re
         assert os.path.samefile(marker, source)
     else:
         assert marker.read_text() == "user record"
+
+
+def test_qsys_export_retries_after_failed_tool_and_removed_related_file(tmp_path):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "system.qsys").write_text("<system/>\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, system.qsys]\n"
+    )
+    related = tmp_path / "memory/input.hex"
+    related.parent.mkdir()
+    related.write_text("01\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f"#!/bin/sh\nexit {1 if name == 'quartus_sh' else 0}\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", "quartus-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode != 0
+    related.unlink()
+    (bindir / "quartus_sh").write_text("#!/bin/sh\nexit 0\n")
+    for _ in range(2):
+        result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        with ZipFile(tmp_path / "build/quartus-export/demo.zip") as archive:
+            assert archive.read("demo/src/top.sv") == b"module top; endmodule\n"
+
+
+@pytest.mark.parametrize("change", ["replace", "add-file"])
+def test_qsys_retry_preserves_changed_staging_directory(tmp_path, change):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "system.qsys").write_text("<system/>\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, system.qsys]\n"
+    )
+    related = tmp_path / "memory/input.hex"
+    related.parent.mkdir()
+    related.write_text("01\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text(f"#!/bin/sh\nexit {1 if name == 'quartus_sh' else 0}\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", "quartus-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode != 0
+    stage = tmp_path / "build/quartus-export/quartus_generator/qsys/system/memory"
+    if change == "replace":
+        stage.rename(tmp_path / "saved-stage")
+        stage.mkdir()
+    unowned = stage / "user.txt"
+    unowned.write_text("user data")
+    related.unlink()
+    (bindir / "quartus_sh").write_text("#!/bin/sh\nexit 0\n")
+    result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert result.returncode != 0
+    assert "Unknown ownership" in result.stderr
+    assert unowned.read_text() == "user data"

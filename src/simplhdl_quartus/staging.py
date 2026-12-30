@@ -82,6 +82,7 @@ def _check_workspace(directory: Path, owner: Path, source: Path, forbidden=()) -
     allowed_dirs = {
         parent for path in allowed for parent in path.parents if parent == directory or directory in parent.parents
     }
+    allowed_dirs.update(root / name for name in recorded.get("dir_ids", {}))
     for path in directory.rglob("*"):
         if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
             raise GeneratorError(f"Unsafe staging workspace path: {path}")
@@ -330,7 +331,7 @@ def _stage(source: Path, directory: Path, contents: dict[str, bytes], *, workspa
     current_digest = digest.hexdigest()
     changed = previous_digest != current_digest
     obsolete = owned - contents.keys()
-    owned_dirs = set()
+    owned_dirs = {_owned_path(directory, name) for name in recorded.get("dir_ids", {})}
     for name in (*owned, *recorded.get("tool_paths", [])):
         path = _owned_path(directory, name)
         if path.is_dir():
@@ -377,7 +378,10 @@ def _stage(source: Path, directory: Path, contents: dict[str, bytes], *, workspa
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists() or target.read_bytes() != data:
             target.write_bytes(data)
-    directories = set()
+    # Keep verified, still-existing directories even when their last staged
+    # input disappeared. A failed tool run may not have recorded them as
+    # tool paths, and they remain ours on the next retry.
+    directories = {path for name in recorded.get("dir_ids", {}) if (path := _owned_path(directory, name)).is_dir()}
     for name in contents:
         for parent in (directory / name).parents:
             if parent == directory:
