@@ -86,9 +86,7 @@ class Simplhdl:
                     if target:
                         target_class = FlowFactory.get_flows()[target]
                         if issubclass(target_class, V1Flow):
-                            target_flow = self._encryption_inspection_target(
-                                target_class, target_args, project, builddir
-                            )
+                            target_flow = self._v1_inspection_target(target_class, target_args, project, builddir)
                         else:
                             target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
                         if target_flow.supported_file_types is None:
@@ -107,7 +105,7 @@ class Simplhdl:
                     self.context.cli = original_cli
                 if target and issubclass(FlowFactory.get_flows()[target], V1Flow):
                     if self.args.files or self.args.filesets or not (self.args.hooks or self.args.libraries):
-                        self._check_legacy_inspection_paths(project)
+                        self._check_legacy_inspection_paths(project, selected=flow.selected_files())
                     if not self.args.files and (self.args.filesets or not (self.args.hooks or self.args.libraries)):
                         self._check_legacy_inspection_hierarchy(project)
             else:
@@ -122,13 +120,17 @@ class Simplhdl:
             generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
         for generator in generators:
             if isinstance(generator, V1Generator):
-                info = FlowInfo(
-                    categories={flow.category.name.lower()},
-                    tools={tool.name.lower() for tool in flow.tools},
-                    build_dir=flow.builddir,
-                )
+                info = getattr(flow, "_v1_description", None)
+                if info is None:
+                    info = FlowInfo(
+                        categories={flow.category.name.lower()},
+                        tools={tool.name.lower() for tool in flow.tools},
+                        build_dir=flow.builddir,
+                    )
                 self.run_v1_generator(generator, info)
                 continue
+            if getattr(flow, "_v1_inspection", False) and (flow.category is None or flow.tools is None):
+                raise FlowError("Cannot represent v1 flow purposes or tools for a legacy generator")
             if generator.supported_file_types is not None and not generator.get_files(flow):
                 continue
             generator.run(flow)
@@ -213,11 +215,13 @@ class Simplhdl:
         args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
         Info("encrypt", args, project, builddir).run()
 
-    def _check_legacy_inspection_paths(self, project):
+    def _check_legacy_inspection_paths(self, project, selected=None):
         """Reject references whose declared paths would be rewritten by legacy inspection."""
         references = self.project_view.files()
         files = project.defaultDesign.files()
-        if len(references) != len(files) or any(ref.path != file.path for ref, file in zip(references, files)):
+        if len(references) != len(files) or any(
+            ref.path != file.path for ref, file in zip(references, files) if selected is None or file in selected
+        ):
             raise FlowError("Cannot faithfully inspect file paths with the legacy inspector")
 
     @staticmethod
@@ -226,36 +230,36 @@ class Simplhdl:
         graph = project.defaultDesign._filesets
         if any(graph.in_degree(node) > 1 for node in graph):
             raise FlowError("Cannot faithfully inspect a shared Fileset hierarchy with the legacy inspector")
-        names = [fileset.name for fileset in graph]
-        if len(set(names)) != len(names):
-            raise FlowError("Cannot faithfully inspect distinct Filesets with the same name using the legacy inspector")
 
-    def _encryption_inspection_target(self, flow_class, args, project, builddir):
-        """Temporarily adapt the bundled v1 encryption Flow for legacy inspection only."""
-        from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
-
-        if flow_class is not EncryptFlow:
-            raise FlowError("Legacy inspection cannot faithfully describe this v1 Flow")
+    def _v1_inspection_target(self, flow_class, args, project, builddir):
+        """Temporarily adapt a v1 Flow for core-owned legacy inspection."""
         target_dir = builddir / args.flow
         config = plugin_config(self.context, "flow", args.flow)
         with plugin_errors(self.context):
             description = flow_class().describe(self.context, config, self.project_view, target_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
-        if (
-            not isinstance(description, FlowInfo)
-            or description.build_dir != target_dir
-            or description.categories != {"implementation"}
-            or description.tools != {"quartus"}
-        ):
-            raise FlowError("Cannot faithfully represent this encryption Flow for legacy inspection")
+        if not isinstance(description, FlowInfo) or description.build_dir != target_dir:
+            raise FlowError("A v1 flow must describe the supplied build directory")
+        categories = {
+            "default": FlowCategory.DEFAULT,
+            "simulation": FlowCategory.SIMULATION,
+            "implementation": FlowCategory.IMPLEMENTATION,
+        }
+        category = categories.get(next(iter(description.categories))) if len(description.categories) == 1 else None
+        try:
+            tools = {FlowTools[name.upper()] for name in description.tools}
+        except KeyError:
+            tools = None
         return SimpleNamespace(
             name=args.flow,
             args=args,
             project=project,
             builddir=target_dir,
-            category=FlowCategory.IMPLEMENTATION,
-            tools={FlowTools.QUARTUS},
-            usedin=None,
+            category=category,
+            tools=tools,
+            usedin=getattr(flow_class, "_legacy_inspection_usage", None),
             supported_file_types=None,
+            _v1_inspection=True,
+            _v1_description=description,
         )

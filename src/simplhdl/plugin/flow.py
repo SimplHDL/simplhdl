@@ -106,7 +106,9 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
         for generator in generators:
             if isinstance(generator, V1Generator):
                 # V1 generators decide their own inputs at run time, so preserve a conservative view.
-                selected.update(ordered)
+                # The temporary v1 inspection adapter may carry an explicit Flow usage selection.
+                usage = flow.usedin if getattr(flow, "_v1_inspection", False) else None
+                selected.update(file for file in ordered if usage is None or usage in file.usedin)
             elif generator.supported_file_types is not None:
                 selected.update(generator.get_files(flow, fileset))
     return [file for file in ordered if file in selected]

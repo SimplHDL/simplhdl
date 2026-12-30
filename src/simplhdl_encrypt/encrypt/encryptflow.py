@@ -15,6 +15,9 @@ VENDORS = ["cadence", "mentor", "synopsys", "spyglass", "dsim", "veloce", "dcfcf
 
 
 class EncryptFlow(Flow):
+    # Temporary input-selection hint for the core's legacy inspection bridge.
+    _legacy_inspection_usage = "implementation"
+
     @classmethod
     def parse_args(cls, subparsers):
         # Temporary bridge for the legacy MCP argument introspector (ticket 27).

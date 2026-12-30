@@ -8,7 +8,7 @@ from importlib.metadata import EntryPoint
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import FileType, Flow, Generator, Parser
+from simplhdl.api.v1 import FileType, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
@@ -351,9 +351,8 @@ def test_info_flow_encrypt_without_generate_keeps_original_inputs(tmp_path, monk
     assert (tmp_path / "build/info/files.png").is_file()
 
 
-@pytest.mark.parametrize("hierarchy", ["shared", "duplicate-names"])
 @pytest.mark.parametrize("inspection", ["encrypt", "info"])
-def test_encrypt_info_rejects_unrepresentable_hierarchies(tmp_path, monkeypatch, caplog, hierarchy, inspection):
+def test_encrypt_info_rejects_shared_hierarchy(tmp_path, monkeypatch, caplog, inspection):
     fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
 
     class TestParser(Parser):
@@ -363,11 +362,10 @@ def test_encrypt_info_rejects_unrepresentable_hierarchies(tmp_path, monkeypatch,
         def parse(self, context, config, project, spec_path):
             with project.edit():
                 first = project.add_fileset("first")
-                second = project.add_fileset("first" if hierarchy == "duplicate-names" else "second")
-                if hierarchy == "shared":
-                    shared = project.add_fileset("shared")
-                    first.depends_on(shared)
-                    second.depends_on(shared)
+                second = project.add_fileset("second")
+                shared = project.add_fileset("shared")
+                first.depends_on(shared)
+                second.depends_on(shared)
                 first.add_file(tmp_path / "source.sv", file_type="systemverilogfile")
 
     options = ["--info"] if inspection == "encrypt" else ["--flow", "encrypt", "--filesets"]
@@ -398,3 +396,154 @@ def test_info_flow_encrypt_rejects_paths_legacy_inspection_would_rewrite(tmp_pat
     )
     assert "Cannot faithfully inspect" in caplog.text
     assert not (tmp_path / "build/info/files.png").exists()
+
+
+@pytest.mark.parametrize("generate", [False, True])
+def test_info_flow_encrypt_excludes_simulation_only_inputs(tmp_path, monkeypatch, capsys, generate):
+    simulation, implementation, both = (tmp_path / name for name in ("sim.sv", "impl.sv", "both.sv"))
+    for source in (simulation, implementation, both):
+        source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(simulation, file_type="systemverilogfile", usage=["simulation"])
+                fileset.add_file(implementation, file_type="systemverilogfile", usage=["implementation"])
+                fileset.add_file(both, file_type="systemverilogfile")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            assert flow.categories == {"implementation"}
+
+    options = ["--flow", "encrypt", "--files"] + (["--generate"] if generate else [])
+    assert (
+        run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options, TestGenerator, cli_flow="info")
+        is None
+    )
+    output = capsys.readouterr().out
+    assert str(implementation) in output
+    assert str(both) in output
+    assert str(simulation) not in output
+
+
+def test_info_flow_encrypt_ignores_unselected_alias(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+    simulation = tmp_path / "sim.sv"
+    simulation.write_text("simulation")
+    alias = tmp_path / "sim_alias.sv"
+    alias.symlink_to(simulation)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="systemverilogfile", usage=["implementation"])
+                fileset.add_file(alias, file_type="systemverilogfile", usage=["simulation"])
+
+    assert (
+        run_flow(
+            tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--flow", "encrypt", "--files"], cli_flow="info"
+        )
+        is None
+    )
+    output = capsys.readouterr().out
+    assert str(source) in output
+    assert str(alias) not in output and str(simulation) not in output
+
+
+def test_info_flow_lint_lists_project_files(tmp_path, monkeypatch, capsys):
+    vhdl, python = tmp_path / "design.vhd", tmp_path / "test.py"
+    for source in (vhdl, python):
+        source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(vhdl, file_type="vhdlfile")
+                fileset.add_file(python, file_type="cocotbpythonfile", usage=["simulation"])
+
+    assert (
+        run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, ["--flow", "lint", "--files"], cli_flow="info")
+        is None
+    )
+    output = capsys.readouterr().out
+    assert str(vhdl) in output
+    assert str(python) in output
+    assert (tmp_path / "build/info/files.png").is_file()
+
+
+def test_info_flow_preserves_generic_v1_description_for_generator(tmp_path, monkeypatch, capsys):
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="systemverilogfile")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation", "implementation"}, tools={"custom-tool"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the target flow")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append((flow.categories, flow.tools, context.cli.args.flow))
+
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            "custom",
+            TestFlow,
+            ["--flow", "custom", "--files", "--generate"],
+            TestGenerator,
+            cli_flow="info",
+        )
+        is None
+    )
+    assert observed == [({"simulation", "implementation"}, {"custom-tool"}, "custom")]
+    assert str(source) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("inspection", ["encrypt", "info"])
+def test_inspection_renders_distinct_filesets_with_same_name(tmp_path, monkeypatch, capsys, inspection):
+    fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    first, second = tmp_path / "first.sv", tmp_path / "second.sv"
+    first.write_text("first")
+    second.write_text("second")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("same").add_file(first, file_type="systemverilogfile")
+                project.add_fileset("same").add_file(second, file_type="systemverilogfile")
+
+    options = ["--info"] if inspection == "encrypt" else ["--flow", "encrypt", "--filesets"]
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options, cli_flow=inspection) is None
+    output = capsys.readouterr().out
+    assert output.count("same (work)") == 2
+    assert str(first) in output and str(second) in output
+    assert (tmp_path / "build" / inspection / "filesets.png").is_file()
