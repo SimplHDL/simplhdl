@@ -16,7 +16,17 @@ from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
 from .api.v1._runtime import plugin_config, plugin_errors
 from .api.v1._target import Target as V1Target
-from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools, inspection_files
+from .plugin.flow import (
+    FlowCategory,
+    FlowError,
+    FlowFactory,
+    FlowTools,
+    _acquire_flow_log,
+    _check_input_collisions,
+    _record_flow_failure,
+    _release_flow_log,
+    inspection_files,
+)
 from .plugin.generator import GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
@@ -28,38 +38,36 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _flow_log(builddir):
+def _flow_log(builddir, project):
     """Keep the v1 Flow log scoped to its invocation."""
+    log_path = builddir / "simplhdl.log"
+    sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
+    _check_input_collisions([log_path], sources, "Flow log")
     builddir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(builddir / "simplhdl.log", mode="w")
-    handler.setLevel(logging.NOTSET)
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
-    root = logging.getLogger()
-    root.addHandler(handler)
+    handler = _acquire_flow_log(log_path)
     try:
         yield
+    except Exception as exc:
+        _record_flow_failure(handler, exc)
+        raise
     finally:
-        root.removeHandler(handler)
-        handler.close()
+        _release_flow_log(handler)
 
 
 @contextmanager
 def _legacy_inspection_flow(name, args, project, builddir):
     """Close only log handlers installed for the temporary legacy Flow instance."""
-    root = logging.getLogger()
-    previous = set(root.handlers)
-    log_path = (builddir / "simplhdl.log").absolute()
+    flow = None
     try:
-        yield FlowFactory.get_flow(name, args, project, builddir)
+        flow = FlowFactory.get_flow(name, args, project, builddir)
+        yield flow
+    except Exception as exc:
+        if flow is not None:
+            flow._log_failure(exc)
+        raise
     finally:
-        for handler in tuple(root.handlers):
-            if (
-                handler not in previous
-                and isinstance(handler, logging.FileHandler)
-                and Path(handler.baseFilename) == log_path
-            ):
-                root.removeHandler(handler)
-                handler.close()
+        if flow is not None:
+            flow._close_log()
 
 
 class Simplhdl:
@@ -96,7 +104,9 @@ class Simplhdl:
         return project
 
     def run(self):
-        builddir = self.builddir.joinpath(self.args.flow)
+        # Keep the caller's path spelling (including symlinks), but supply absolute
+        # directories to both legacy and v1 plugins.
+        builddir = self.builddir.absolute().joinpath(self.args.flow)
         project = self.create_project(builddir)
         if self.args.flow == "run" and not getattr(self.args, "list", None):
             name = getattr(self.args, "target", None)
@@ -124,24 +134,29 @@ class Simplhdl:
         """Dispatch a Flow against the project already prepared for this run."""
         flow_class = FlowFactory.get_flows()[self.args.flow]
         if self.args.flow == "info":
-            with _flow_log(builddir):
+            with _flow_log(builddir, self.project_view):
                 self.run_info(flow_class, project, builddir)
             return
         if issubclass(flow_class, V1Flow):
-            with _flow_log(builddir):
+            with _flow_log(builddir, self.project_view):
                 self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
-        # Temporary opt-in bridge for legacy Flows needing the same v1 model view.
-        attach_model = getattr(flow, "_attach_v1_project_view", None)
-        if attach_model is not None:
-            attach_model(self.project_view)
         try:
+            # Temporary opt-in bridge for legacy Flows needing the same v1 model view.
+            attach_model = getattr(flow, "_attach_v1_project_view", None)
+            if attach_model is not None:
+                attach_model(self.project_view)
             self.run_generators(flow)
             flow.run()
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
+        except Exception as exc:
+            flow._log_failure(exc)
+            raise
+        finally:
+            flow._close_log()
 
     def run_info(self, flow_class, project, builddir):
         """Inspect through the v1 model, adapting only temporary legacy selectors."""
@@ -183,12 +198,18 @@ class Simplhdl:
                             "Flow '%s' has not declared file selection; the inspection may be incomplete", target
                         )
                     if generate:
-                        generators = list(
-                            GeneratorFactory.get_generators(
-                                target_args, project, target_flow.builddir, context=self.context
+                        original_args, original_cli = self.args, self.context.cli
+                        self.args = target_args
+                        self.context.cli = CliArguments(target_args)
+                        try:
+                            generators = list(
+                                GeneratorFactory.get_generators(
+                                    target_args, project, target_flow.builddir, context=self.context
+                                )
                             )
-                        )
-                        self.run_generators(target_flow, generators)
+                            self.run_generators(target_flow, generators)
+                        finally:
+                            self.args, self.context.cli = original_args, original_cli
                     else:
                         generators = GeneratorFactory.inspection_generators()
                     selected = inspection_files(
@@ -226,7 +247,8 @@ class Simplhdl:
                     args._simplhdl_explicit.add(name)
             self.args = args
             self.context.cli = CliArguments(args)
-            builddir = args.outputdir / args.flow
+            # Relative Target output roots belong to the Target's working context.
+            builddir = args.outputdir.absolute() / args.flow
             project.buildDir = builddir
             self.run_prepared_flow(project, builddir)
 

@@ -35,7 +35,7 @@ from simplhdl.project.files import (
     VerilogFile,
     VhdlFile,
 )
-from simplhdl.utils import jinja2_copy, md5check, md5write, sh
+from simplhdl.utils import jinja2_copy, md5check, md5write, same_path, sh
 
 logger = logging.getLogger(__name__)
 
@@ -321,6 +321,14 @@ class QuartusGenerator(V1Generator):
         selected_root = getattr(context.cli.args, "outputdir", None)
         generator_dir = anchor_output_root(generator_dir, selected_root)
         source_paths = {reference.path.resolve() for reference in project.files(view="source")}
+        flow_log = flow.build_dir / "simplhdl.log"
+        active_log = any(
+            isinstance(handler, logging.FileHandler) and same_path(Path(handler.baseFilename), flow_log)
+            for handler in logging.getLogger().handlers
+        )
+        transient_outputs = (
+            (flow_log,) if active_log and not any(same_path(flow_log, source) for source in source_paths) else ()
+        )
         staged = []
         for reference, kind in references:
             simulate_reference = simulation and "simulation" in reference.usage
@@ -347,6 +355,7 @@ class QuartusGenerator(V1Generator):
                     selected_roots=() if selected_root is None else (Path(selected_root),),
                     related=related,
                     forbidden=source_paths,
+                    transient_outputs=transient_outputs,
                 )
                 for relative in related:
                     if not (path.parent / relative).is_file():

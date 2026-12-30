@@ -641,6 +641,40 @@ def test_v1_flow_info_graph_preflights_all_outputs(tmp_path, monkeypatch, capsys
     assert not (output / "simulate/files.png").exists()
 
 
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_v1_info_flow_log_refuses_to_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    output = tmp_path / "build"
+    log_path = output / "info/simplhdl.log"
+    log_path.parent.mkdir(parents=True)
+    source = log_path if alias == "direct" else tmp_path / "declared.txt"
+    source.write_text("protected source")
+    if alias == "symlink":
+        log_path.symlink_to(source)
+    elif alias == "hardlink":
+        os.link(source, log_path)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "info", "--libraries"])
+
+    assert main() == 1
+    assert "overwrite" in caplog.text.lower()
+    assert source.read_text() == log_path.read_text() == "protected source"
+
+
 def test_inspection_distinguishes_same_name_filesets_and_compilation_contexts(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("COLUMNS", "240")
     spec = tmp_path / "project.spec"

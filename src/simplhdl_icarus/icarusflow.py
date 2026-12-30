@@ -80,6 +80,10 @@ class IcarusFlow(SimulationFlowV1):
         ]
         if shutil.which("iverilog") is None:
             raise FlowError("Icarus is not setup correctly")
+        templates = ["Makefile.j2", "simplhdl_iverilog_dump.v.j2", "cmds.f.j2", "sources.mk.j2"]
+        if self.cocotb_top is not None:
+            templates.append("cocotb.mk.j2")
+        self.check_output_destinations([self.builddir / Path(name).with_suffix("") for name in templates])
         self.copy_memory_files()
         env = Environment(loader=FileSystemLoader(resources_files(icarustemplates)), trim_blocks=True)
         tops = " ".join(shlex.quote(top) for top in self.toplevels)
@@ -102,9 +106,6 @@ class IcarusFlow(SimulationFlowV1):
             "cocotbtop": self.cocotb_top,
             "cocotbdut": self.toplevels[0],
         }
-        templates = ["Makefile.j2", "simplhdl_iverilog_dump.v.j2", "cmds.f.j2", "sources.mk.j2"]
-        if self.cocotb_top is not None:
-            templates.append("cocotb.mk.j2")
         for name in templates:
             generate_from_template(env.get_template(name), self.builddir, globals_)
         execution_env = self.environment()

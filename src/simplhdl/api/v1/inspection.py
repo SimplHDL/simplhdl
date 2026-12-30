@@ -6,7 +6,6 @@ It renders shared Filesets once and constructs plotting graphs locally without m
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +13,8 @@ import networkx as nx
 from rich.console import Console
 from rich.style import Style
 from rich.tree import Tree
+
+from ...utils import same_path
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -228,11 +229,5 @@ class Inspector:
             destination = Path(output_dir) / name
             for reference in references:
                 source = reference.path
-                same = destination.resolve() == source.resolve()
-                if not same:
-                    try:
-                        same = os.path.samefile(destination, source)
-                    except FileNotFoundError:
-                        pass
-                if same:
+                if same_path(destination, source):
                     raise ValueError(f"Graph output '{destination}' would overwrite a project input '{source}'")
