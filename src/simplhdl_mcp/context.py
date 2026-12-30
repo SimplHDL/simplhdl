@@ -197,14 +197,17 @@ def load_project(
 
         if flow or run_generators_for_flow:
             flow_instance = FlowFactory.get_flow(flow_name, args, project, builddir)
-            generators = list(GeneratorFactory.get_generators(args, project, builddir))
-            # The legacy option generated files without filtering the result.
-            project._inspection_flow = flow_instance if flow else None
-            project._inspection_generators = generators
-            project._inspection_generated = should_generate
-            project._inspection_file_types = simpl.context.file_types
-            if should_generate:
-                simpl.run_generators(flow_instance, generators)
+            try:
+                generators = list(GeneratorFactory.get_generators(args, project, builddir))
+                # The legacy option generated files without filtering the result.
+                project._inspection_flow = flow_instance if flow else None
+                project._inspection_generators = generators
+                project._inspection_generated = should_generate
+                project._inspection_file_types = simpl.context.file_types
+                if should_generate:
+                    simpl.run_generators(flow_instance, generators)
+            finally:
+                flow_instance._close_log()
 
         return project
 

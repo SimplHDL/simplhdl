@@ -20,6 +20,104 @@ from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_peakrdl.systemrdl import PeakRdlGenerator
 
 
+@pytest.mark.parametrize("output_args, root", [([], "_build"), (["-o", "relative-build"], "relative-build")])
+def test_info_generate_with_relative_output_root(tmp_path, monkeypatch, capsys, output_args, root):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [top.sv.j2]\n")
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), *output_args, "info", "--generate", "--files"]
+    )
+
+    assert main() is None
+    output = tmp_path / root / "info/jinja2/top.sv"
+    assert output.read_text() == "module top; endmodule"
+    assert str(output) in capsys.readouterr().out.replace("\n", "")
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_info_generate_with_symlink_output_root_preserves_sources(tmp_path, monkeypatch, conflict):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    (tmp_path / "build-link").symlink_to(actual, target_is_directory=True)
+    output = actual / "info/jinja2/top.sv"
+    if conflict:
+        output.parent.mkdir(parents=True)
+        output.write_text("module protected; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nfiles: [top.sv.j2" + (", actual-build/info/jinja2/top.sv" if conflict else "") + "]\n"
+    )
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", "build-link", "info", "--generate", "--files"]
+    )
+
+    assert main() == (1 if conflict else None)
+    assert output.read_text() == ("module protected; endmodule\n" if conflict else "module top; endmodule")
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
+def test_v1_flow_receives_absolute_paths_without_resolving_source_symlink(tmp_path, monkeypatch):
+    actual = tmp_path / "actual.sv.j2"
+    actual.write_text("module {{ 'top' }}; endmodule\n")
+    source = tmp_path / "selected.sv.j2"
+    source.symlink_to(actual)
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [selected.sv.j2]\n")
+    seen = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            assert build_dir == tmp_path / "relative-build/inspect"
+            assert project.files(view="source")[0].path == source
+            seen.append(project)
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            (output,) = project.files()
+            assert project is seen[0]
+            assert output.path == tmp_path / "relative-build/inspect/jinja2/selected.sv"
+            assert output.file_type == "systemverilogfile"
+            assert output.inputs[0].path == source
+            assert output.path.read_text() == "module top; endmodule"
+            seen.append(project)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", "relative-build", "inspect"])
+
+    assert main() is None
+    assert len(seen) == 2
+    assert source.is_symlink()
+    assert actual.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
 def test_bundled_parser_and_generator_render_with_user_mapping_and_source_provenance(tmp_path, monkeypatch):
     template = tmp_path / "design.custom.j2"
     template.write_text("module {{ 'example' }}; endmodule\n")
