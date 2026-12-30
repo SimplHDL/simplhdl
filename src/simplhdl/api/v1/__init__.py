@@ -578,6 +578,7 @@ class DiagnosticRegistry:
             "simplhdl.plugin_error": "fatal",
             "simplhdl.model_validation": "error",
             "simplhdl.order_override": "warning",
+            "simplhdl.duplicate_reference": "warning",
             "simplhdl.unmatched_severity_override": "warning",
             "simplhdl.invalid_cli_option": "error",
             "simplhdl.invalid_config_option": "warning",
@@ -725,6 +726,9 @@ class FileReference:
     to a replacement. Operations requiring an active reference reject it. Properties are read-only to callers; changes
     use explicit model operations inside project.edit(). Instances are provided by the project model; direct
     construction is not implemented.
+
+    Provisionally, active-view wrappers for the same model reference compare equal and have the same hash across
+    queries; distinct declarations remain distinct. Source-view snapshots are separate from active-view references.
 
     Attributes:
         path: Absolute path for this reference in its selected view, used for diagnostics and tool invocation.
@@ -1214,6 +1218,15 @@ class Project:
     the IP staging workaround, which can relocate an existing active reference to a copy. Flows consume the model for
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
 
+    The part and top_levels attributes use the shared model's device part and default design top levels. Assignments
+    require an edit. Part must be text or None, including when read from a legacy-populated model; string subclasses
+    are interpreted by their underlying text and exposed as ordinary strings. Top levels accept a single text value or
+    a sequence, but reject bytes, bytearray, and memoryview rather than interpreting their bytes as top-level values.
+    Top levels are detached on assignment and read, so changes to a retrieved collection must be reassigned inside an
+    edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other values use the same
+    provisional safe detachment rules as settings; unsupported values are rejected rather than exposing a mutable
+    alias. Their exact value representations remain provisional. Legacy plugins do not use these v1 guards.
+
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
     mutable value, edit a detached copy and reassign it inside an edit; in-place changes to a retrieved value alone do
@@ -1262,6 +1275,19 @@ class Project:
     @property
     def plusargs(self) -> MutableMapping[str, object]:
         """Managed simulation runtime plusargs; changes require project.edit()."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def add_target(self, name: str, *, flow: str, args: Sequence[str] = (), cwd: str | Path) -> None:
+        """Declare a named Flow invocation inside an edit.
+
+        ``args`` contains Flow-subcommand tokens, parsed like command-line arguments when explicitly selected with
+        ``simpl run -t NAME``. Tokens count as explicit invocation arguments, not parser defaults. ``cwd`` must be
+        absolute and is the working directory during Flow description, generation, and execution. The invocation
+        inherits the outer command's global options. Additional Flow tokens following ``run -t NAME --`` are parsed
+        after the Target tokens, so ordinary argparse action behavior applies (for example, later store options win).
+        The representation and default-Target policy are provisional. When legacy implicit selection would choose a
+        v1 Target, the runner currently requires explicit selection instead, before running any Generator or Flow.
+        """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def edit(self) -> AbstractContextManager[EditSession]:
@@ -1383,6 +1409,16 @@ class Project:
 
         Separate duplicate declarations with equivalent properties normally result in one active use. References
         with different meaningful properties can remain distinct. The exact equivalence rules are still under review.
+
+        The current provisional implementation compares resolved path where possible, effective type, library,
+        generated status, and properties marked as affecting compilation. Descriptive properties do not distinguish
+        uses. An unavailable declared type remains distinct from other unavailable or unspecified types. For each
+        usage, the current implementation selects a representative for equivalent declarations,
+        preferring one applicable to more usages and breaking ties by declaration order. Queries for multiple usages
+        return the ordered union of those individually selected live references. A shared compilation plan retains
+        declaration constraints and is validated independently of the selected usages. The selected representative
+        supplies the path and descriptive properties, while declaration contexts are retained in the model.
+        These comparison and representative-selection rules are not a released compatibility contract.
 
         When a usage is selected, two declarations that differ only in applicability but have identical effective
         compilation properties are normally used once. Both declarations remain inspectable. References to the same
@@ -1612,7 +1648,8 @@ class Parser:
 
         The parser updates the project through its public model operations and returns no root fileset. The core
         prepares and validates the model after parsing. Supporting targets is optional and depends on the parser's
-        project format; a project without targets can still invoke flows directly.
+        project format; a project without targets can still invoke flows directly. Parsers can add named
+        invocations using project.add_target inside an edit.
 
         Args:
             context: Run-scoped context provided by the core.

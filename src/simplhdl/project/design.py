@@ -70,8 +70,13 @@ class Design:
         Retrieves files from the design, with optional filtering.
         If no arguments are provided, all files are returned.
         """
-        all_files = list(nx.topological_sort(self._files))
+        # A v1 participant may supply a derived compile graph while the shared
+        # declaration graph remains intact for edits and diagnostics.
+        graph = self._compile_graph(filters.get("usedin"))[0] if hasattr(self, "_compile_graph") else self._files
+        all_files = list(nx.topological_sort(graph))
         all_files.sort(reverse=True, key=lambda f: f.order)
+        if hasattr(self, "_compile_graph") and filters.get("usedin") is not None:
+            all_files = [file for file in all_files if graph.nodes[file]["selected"]]
 
         if type is None and not filters:
             file_collection = all_files
