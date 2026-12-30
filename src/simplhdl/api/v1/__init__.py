@@ -578,6 +578,7 @@ class DiagnosticRegistry:
             "simplhdl.plugin_error": "fatal",
             "simplhdl.model_validation": "error",
             "simplhdl.order_override": "warning",
+            "simplhdl.duplicate_reference": "warning",
             "simplhdl.unmatched_severity_override": "warning",
             "simplhdl.invalid_cli_option": "error",
             "simplhdl.invalid_config_option": "warning",
@@ -725,6 +726,9 @@ class FileReference:
     to a replacement. Operations requiring an active reference reject it. Properties are read-only to callers; changes
     use explicit model operations inside project.edit(). Instances are provided by the project model; direct
     construction is not implemented.
+
+    Provisionally, active-view wrappers for the same model reference compare equal and have the same hash across
+    queries; distinct declarations remain distinct. Source-view snapshots are separate from active-view references.
 
     Attributes:
         path: Absolute path for this reference in its selected view, used for diagnostics and tool invocation.
@@ -1396,6 +1400,16 @@ class Project:
 
         Separate duplicate declarations with equivalent properties normally result in one active use. References
         with different meaningful properties can remain distinct. The exact equivalence rules are still under review.
+
+        The current provisional implementation compares resolved path where possible, effective type, library,
+        generated status, and properties marked as affecting compilation. Descriptive properties do not distinguish
+        uses. An unavailable declared type remains distinct from other unavailable or unspecified types. For each
+        usage, the current implementation selects a representative for equivalent declarations,
+        preferring one applicable to more usages and breaking ties by declaration order. Queries for multiple usages
+        return the ordered union of those individually selected live references. A shared compilation plan retains
+        declaration constraints and is validated independently of the selected usages. The selected representative
+        supplies the path and descriptive properties, while declaration contexts are retained in the model.
+        These comparison and representative-selection rules are not a released compatibility contract.
 
         When a usage is selected, two declarations that differ only in applicability but have identical effective
         compilation properties are normally used once. Both declarations remain inspectable. References to the same
