@@ -14,26 +14,129 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 
-def _strings(value):
+class UnverifiedObsoleteInput(ValueError):
+    """An older staging record cannot prove an obsolete copy's current contents."""
+
+
+def _local_name(value: str) -> str:
+    return value.rsplit("}", 1)[-1]
+
+
+def _field_kind(name: str) -> str | None:
+    """Recognize IP-XACT/Vivado file parameters and generation directories."""
+    name = name.rsplit(".", 1)[-1].lower().replace("-", "_")
+    compact = name.replace("_", "")
+    if compact in {"outputdir", "outputdirectory", "gendirectory", "elaborationdir", "celaborationdir", "shareddir"}:
+        return "output"
+    if re.search(r"(?:^|_)file(?:_|$)", name) or compact.endswith(("filename", "filepath")):
+        return "input"
+    return None
+
+
+def _looks_like_path(value: str) -> bool:
+    value = value.strip()
+    return bool(
+        value.startswith(("/", "\\", "../", "..\\", "./", ".\\", "$", "~"))
+        or value.lower().startswith("file:")
+        or re.match(r"^[A-Za-z]:[/\\]", value)
+        or Path(value.replace("\\", "/")).suffix.lower()
+        in {
+            ".bin",
+            ".coe",
+            ".csv",
+            ".dat",
+            ".hex",
+            ".mem",
+            ".mif",
+            ".txt",
+            ".xci",
+            ".xcix",
+            ".bd",
+            ".xml",
+            ".json",
+            ".sv",
+            ".svh",
+            ".v",
+            ".vh",
+            ".vhd",
+            ".vhdl",
+            ".tcl",
+        }
+    )
+
+
+def _json_paths(value, inherited=None, *, file_map=False):
     if isinstance(value, str):
-        yield value, False
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            yield key, True
-            yield from _strings(item)
+        if inherited or (file_map and _looks_like_path(value)):
+            yield value, inherited or "input"
     elif isinstance(value, list):
         for item in value:
-            yield from _strings(item)
+            yield from _json_paths(item, inherited, file_map=file_map)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if file_map and _looks_like_path(key):
+                yield key, "input"
+            kind = _field_kind(key)
+            if isinstance(item, str):
+                if file_map and key.lower() in {"name", "path"}:
+                    yield item, "input"
+                elif key.lower() == "value" and inherited:
+                    yield item, inherited
+                elif kind:
+                    yield item, kind
+            else:
+                yield from _json_paths(item, kind, file_map=key.lower() in {"files", "file_set", "fileset"})
+
+
+def _xml_paths(root):
+    def visit(element, parent=None):
+        name = _local_name(element.tag).lower()
+        parent_name = _local_name(parent.tag).lower() if parent is not None else ""
+        attributes = {_local_name(key).lower(): value for key, value in element.attrib.items()}
+        text = element.text or ""
+        if name == "configurableelementvalue":
+            reference = attributes.get("referenceid", "")
+            kind = _field_kind(reference)
+            if kind:
+                yield (
+                    text,
+                    "optional" if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.") else kind,
+                )
+        elif name == "name" and parent_name == "file":
+            yield text, "input"
+        elif name == "value" and parent_name == "parameter":
+            reference = attributes.get("id", "")
+            if not reference:
+                reference = next((child.text or "" for child in parent if _local_name(child.tag).lower() == "name"), "")
+            kind = _field_kind(reference)
+            if kind:
+                yield (
+                    text,
+                    "optional" if kind == "input" and reference.upper().startswith("MODELPARAM_VALUE.") else kind,
+                )
+        elif name == "value" and parent_name in {"component", "design"} and _looks_like_path(text):
+            # Minimal unqualified component descriptions also occur in existing projects.
+            yield text, "heuristic"
+        elif name not in {"name", "description", "value"}:
+            kind = _field_kind(name)
+            if kind and text.strip():
+                yield text, kind
+        for key, value in attributes.items():
+            kind = _field_kind(key)
+            if kind:
+                yield value, kind
+        for child in element:
+            yield from visit(child, element)
+
+    yield from visit(root)
 
 
 def _document_values(text: str, description: str):
     try:
         if text.lstrip().startswith(("{", "[")):
-            return list(_strings(json.loads(text)))
+            return list(_json_paths(json.loads(text)))
         root = ElementTree.fromstring(text)
-        return [
-            (value, False) for element in root.iter() for value in (element.text, *element.attrib.values()) if value
-        ]
+        return list(_xml_paths(root))
     except (ValueError, ElementTree.ParseError) as exc:
         raise ValueError(f"Unsupported Vivado IP description: {description}") from exc
 
@@ -46,9 +149,9 @@ def _safe_value(value: str, description: str, *, allow_parent: bool = False) -> 
         if any(character in value for character in ("/", "\\", "$")):
             raise ValueError(f"Unsafe multiline path in Vivado IP {description}: {value!r}")
         return None
-    if re.search(r"(?:^|\s)(?:/|[A-Za-z]:[/\\]|file:|~[^/\\]*[/\\])", value, re.IGNORECASE):
+    if re.search(r"(?:^|\s)(?:/|[A-Za-z]:[/\\]|file:|~[^/\\\s]*(?:[/\\]|$))", value, re.IGNORECASE):
         raise ValueError(f"Unsafe external path in Vivado IP {description}: {value}")
-    if "$" in value and ("/" in value or "\\" in value):
+    if "$" in value:
         raise ValueError(f"Unsafe unresolved path in Vivado IP {description}: {value}")
     path = Path(value.replace("\\", "/"))
     if path.is_absolute() or re.match(r"^[A-Za-z]:/", str(path)):
@@ -86,7 +189,9 @@ def validate_archive(source: Path) -> None:
                     _safe_value(value, name)
 
 
-def _dependencies(source: Path) -> tuple[dict[Path, Path], Path, set[Path]]:
+def _dependencies(
+    source: Path, *, selected_root: Path | None, generator_root: Path
+) -> tuple[dict[Path, Path], Path, set[Path]]:
     """Find local file references in supported XML/JSON IP descriptions.
 
     Parent-relative references are preserved by reproducing the necessary
@@ -109,19 +214,29 @@ def _dependencies(source: Path) -> tuple[dict[Path, Path], Path, set[Path]]:
         if len(seen) > 1024:
             raise ValueError(f"Vivado IP dependency traversal is too deep: {document}")
         text = document.read_text(encoding="utf-8-sig")
-        for value, is_key in _document_values(text, str(document)):
+        for value, kind in _document_values(text, str(document)):
+            if value.strip().lower() in {"", "true", "false", "none", "null", "no_coe_file_loaded", "no_mem_loaded"}:
+                continue
             path = _safe_value(value, str(document), allow_parent=True)
             if path is None:
                 continue
-            if is_key and "/" not in value and "\\" not in value and "." not in value:
-                continue
-            depth = len(document.parent.parts) - 1
+            depth = len(Path(os.path.abspath(document.parent)).parts) - 1
             for part in path.parts:
                 depth += -1 if part == ".." else 1
                 if depth < 0:
                     raise ValueError(f"Unsafe relative path in Vivado IP {document}: {value}")
             candidate = document.parent / path
             logical = Path(os.path.abspath(candidate))
+            if kind == "output":
+                current = document.parent
+                for part in path.parts[:-1]:
+                    current = current / part
+                    logical_directory = Path(os.path.abspath(current))
+                    directories.add(logical_directory)
+                    parents.add(logical_directory)
+                parents.add(logical)
+                directories.add(logical)
+                continue
             if ".." in path.parts:
                 parents.add(logical.parent)
             if candidate.exists() or ".." in path.parts:
@@ -134,6 +249,8 @@ def _dependencies(source: Path) -> tuple[dict[Path, Path], Path, set[Path]]:
             if candidate.is_symlink() and not candidate.exists():
                 raise ValueError(f"Unsafe Vivado IP dependency link: {candidate}")
             if not candidate.exists():
+                if kind == "input":
+                    raise FileNotFoundError(f"Vivado IP dependency not found: {candidate}")
                 continue
             if not candidate.is_file():
                 raise ValueError(f"Unsupported Vivado IP dependency: {candidate}")
@@ -145,8 +262,15 @@ def _dependencies(source: Path) -> tuple[dict[Path, Path], Path, set[Path]]:
                 pending.append(candidate)
     base = Path(os.path.commonpath(parents))
     base_identity = base.resolve(strict=True)
+    output_identity = selected_root.resolve() if selected_root is not None else None
+    generator_identity = generator_root.resolve()
     for path in files.values():
-        if not path.resolve(strict=True).is_relative_to(base_identity):
+        identity = path.resolve(strict=True)
+        if identity.is_relative_to(generator_identity):
+            raise ValueError(f"Vivado IP input is inside its Generator workspace: {path}")
+        if not identity.is_relative_to(base_identity) and (
+            output_identity is None or not identity.is_relative_to(output_identity)
+        ):
             raise ValueError(f"Unsafe Vivado IP dependency link: {path}")
     return (
         {logical.relative_to(base): path for logical, path in files.items()},
@@ -171,6 +295,41 @@ def _digest(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _identity(path: Path) -> list[int]:
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
+
+
+def _write_owner_marker(marker: Path, value: dict) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        info = os.fstat(stream.fileno())
+        json.dump({**value, "marker_identity": [info.st_dev, info.st_ino]}, stream)
+    try:
+        os.replace(temporary, marker)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _file_state(path: Path, root: Path) -> dict:
+    info = path.stat()
+    parents = {}
+    parent = path.parent
+    while True:
+        parents[str(parent.relative_to(root))] = _identity(parent)
+        if parent == root:
+            break
+        parent = parent.parent
+    return {
+        "identity": [info.st_dev, info.st_ino],
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+        "ctime_ns": info.st_ctime_ns,
+        "digest": _digest(path),
+        "parents": parents,
+    }
 
 
 def _same_contents(first: Path, second: Path) -> bool:
@@ -212,10 +371,21 @@ def check_staging_root(root: Path, protected: set[Path], *, repair_names=()) -> 
             manifest = json.loads(marker.read_text())
             owned = manifest["files"]
             outputs = {} if is_extracted else manifest.get("tool_outputs", {})
-            if not isinstance(owned, dict) or not isinstance(outputs, dict):
+            output_states = {} if is_extracted else manifest.get("tool_states", {})
+            copy_states = {} if is_extracted else manifest.get("copy_states", {})
+            if (
+                not isinstance(owned, dict)
+                or not isinstance(outputs, dict)
+                or not isinstance(output_states, dict)
+                or not isinstance(copy_states, dict)
+            ):
                 raise ValueError
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"Unknown Vivado staging ownership: {marker}") from exc
+        if "marker_identity" not in manifest:
+            raise UnverifiedObsoleteInput(f"Cannot verify prior Vivado ownership marker: {marker}")
+        if manifest["marker_identity"] != _identity(marker):
+            raise ValueError(f"Unknown Vivado staging ownership: {marker}")
         for path in directory.rglob("*"):
             if path.is_symlink():
                 raise ValueError(f"Unsafe Vivado staging destination: {path}")
@@ -227,8 +397,20 @@ def check_staging_root(root: Path, protected: set[Path], *, repair_names=()) -> 
             if relative in owned:
                 if path.stat().st_nlink > 1 and (is_extracted or directory.name not in repair_names):
                     raise ValueError(f"Unsafe Vivado staging destination: {path}")
-            elif relative not in outputs or path.stat().st_nlink > 1 or _digest(path) != outputs[relative]:
-                raise ValueError(f"Unknown Vivado staging ownership: {path}")
+                if not is_extracted and directory.name not in repair_names:
+                    if relative not in copy_states:
+                        raise UnverifiedObsoleteInput(f"Cannot verify prior Vivado staged copy: {path}")
+                    if copy_states[relative] != _file_state(path, directory):
+                        raise ValueError(f"Unknown Vivado staging ownership: {path}")
+            else:
+                if relative in outputs and relative not in output_states:
+                    raise UnverifiedObsoleteInput(f"Cannot verify prior Vivado tool output: {path}")
+                if (
+                    relative not in outputs
+                    or path.stat().st_nlink > 1
+                    or output_states.get(relative) != _file_state(path, directory)
+                ):
+                    raise ValueError(f"Unknown Vivado staging ownership: {path}")
         if not is_extracted:
             workspaces.append(directory)
     return workspaces
@@ -250,6 +432,8 @@ def require_staged(path: Path, build_dir: Path, source_paths: set[Path]) -> Path
             continue
         try:
             manifest = json.loads(marker.read_text())
+            if manifest.get("marker_identity") != _identity(marker):
+                raise ValueError(f"Unknown Vivado staging ownership: {marker}")
             source = manifest["source"]
             files = manifest["files"]
             if (
@@ -260,7 +444,13 @@ def require_staged(path: Path, build_dir: Path, source_paths: set[Path]) -> Path
                 if any(item.is_relative_to(directory.resolve()) for item in source_paths):
                     raise ValueError(f"Vivado staging workspace contains a project input: {directory}")
                 outputs = manifest.get("tool_outputs", {})
-                if not isinstance(outputs, dict):
+                copy_states = manifest.get("copy_states", {})
+                output_states = manifest.get("tool_states", {})
+                if (
+                    not isinstance(outputs, dict)
+                    or not isinstance(copy_states, dict)
+                    or not isinstance(output_states, dict)
+                ):
                     raise ValueError(f"Unknown Vivado staging ownership: {marker}")
                 for item in directory.rglob("*"):
                     if item.is_symlink():
@@ -274,6 +464,7 @@ def require_staged(path: Path, build_dir: Path, source_paths: set[Path]) -> Path
                             not original.is_file()
                             or original.resolve().is_relative_to(directory.resolve())
                             or item.stat().st_nlink > 1
+                            or copy_states.get(relative) != _file_state(item, directory)
                             or not _same_contents(original, item)
                         ):
                             raise ValueError(f"Unsafe Vivado staged copy: {item}")
@@ -281,7 +472,7 @@ def require_staged(path: Path, build_dir: Path, source_paths: set[Path]) -> Path
                         relative not in outputs
                         or not item.is_file()
                         or item.stat().st_nlink > 1
-                        or _digest(item) != outputs[relative]
+                        or output_states.get(relative) != _file_state(item, directory)
                     ):
                         raise ValueError(f"Unknown Vivado staging ownership: {item}")
                 return directory
@@ -292,14 +483,31 @@ def require_staged(path: Path, build_dir: Path, source_paths: set[Path]) -> Path
     raise ValueError(f"Vivado IP has unknown staging ownership: {path}")
 
 
+def staged_input_paths(directory: Path) -> set[Path]:
+    """Return the sources recorded by a checked plugin-owned IP workspace."""
+    marker = directory / ".simplhdl-owner.json"
+    try:
+        files = json.loads(marker.read_text())["files"]
+        if not isinstance(files, dict) or any(not isinstance(path, str) for path in files.values()):
+            raise ValueError
+        return {Path(path).resolve() for path in files.values()}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"Unknown Vivado staging ownership: {marker}") from exc
+
+
 def record_vendor_outputs(directory: Path, source_paths: set[Path]) -> None:
     """Record files created by a successful Vivado invocation in a checked workspace."""
     marker = directory / ".simplhdl-owner.json"
     if marker.is_symlink() or marker.resolve() in source_paths:
         raise ValueError(f"Unsafe Vivado staging marker: {marker}")
     manifest = json.loads(marker.read_text())
+    if manifest.get("marker_identity") != _identity(marker):
+        raise ValueError(f"Unknown Vivado staging ownership: {marker}")
     copied = manifest["files"]
     outputs = {}
+    copy_digests = {}
+    copy_states = {}
+    output_states = {}
     for path in directory.rglob("*"):
         if path.is_symlink():
             raise ValueError(f"Unsafe Vivado staging destination: {path}")
@@ -308,18 +516,21 @@ def record_vendor_outputs(directory: Path, source_paths: set[Path]) -> None:
         if path.resolve() in source_paths:
             raise ValueError(f"Vivado staging workspace contains a project input: {path}")
         relative = str(path.relative_to(directory))
-        if relative not in copied:
+        if relative in copied:
+            if not path.is_file() or path.stat().st_nlink > 1:
+                raise ValueError(f"Unsafe Vivado staged copy: {path}")
+            copy_digests[relative] = _digest(path)
+            copy_states[relative] = _file_state(path, directory)
+        else:
             if not path.is_file() or path.stat().st_nlink > 1:
                 raise ValueError(f"Unsafe Vivado tool output: {path}")
             outputs[relative] = _digest(path)
+            output_states[relative] = _file_state(path, directory)
     manifest["tool_outputs"] = outputs
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(manifest, stream)
-    try:
-        os.replace(temporary, marker)
-    finally:
-        temporary.unlink(missing_ok=True)
+    manifest["copy_digests"] = copy_digests
+    manifest["copy_states"] = copy_states
+    manifest["tool_states"] = output_states
+    _write_owner_marker(marker, manifest)
 
 
 def check_project_ownership(
@@ -371,11 +582,19 @@ def check_flow_scripts(build_dir: Path, protected: set[Path], *, required: bool 
     if marker.is_symlink() or marker.resolve() in protected:
         raise ValueError(f"Unsafe Vivado script ownership path: {marker}")
     try:
-        owned = json.loads(marker.read_text()) if marker.exists() else {}
+        manifest = json.loads(marker.read_text()) if marker.exists() else None
     except (OSError, ValueError) as exc:
         raise ValueError(f"Unknown Vivado script ownership: {marker}") from exc
-    if not isinstance(owned, dict):
+    if manifest is None:
+        owned = {}
+    elif (
+        not isinstance(manifest, dict)
+        or manifest.get("marker_identity") != _identity(marker)
+        or not isinstance(manifest.get("files"), dict)
+    ):
         raise ValueError(f"Unknown Vivado script ownership: {marker}")
+    else:
+        owned = manifest["files"]
     for name in ("project.tcl", "run.tcl"):
         path = build_dir / name
         if path.resolve() in protected or path.is_symlink():
@@ -390,13 +609,7 @@ def check_flow_scripts(build_dir: Path, protected: set[Path], *, required: bool 
 def record_flow_scripts(build_dir: Path) -> None:
     marker = build_dir / ".simplhdl-vivado-scripts.json"
     scripts = {name: _digest(build_dir / name) for name in ("project.tcl", "run.tcl")}
-    with tempfile.NamedTemporaryFile(mode="w", dir=build_dir, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump(scripts, stream)
-    try:
-        os.replace(temporary, marker)
-    finally:
-        temporary.unlink(missing_ok=True)
+    _write_owner_marker(marker, {"files": scripts})
 
 
 def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
@@ -418,7 +631,8 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
         if not isinstance(manifest, dict) or manifest.get("source") != str(source):
             raise ValueError(f"Vivado archive destination collision: {directory}")
         owned = manifest.get("files")
-        if not isinstance(owned, dict):
+        states = manifest.get("states", {})
+        if not isinstance(owned, dict) or not isinstance(states, dict):
             raise ValueError(f"Unknown Vivado archive ownership: {marker}")
         for path in directory.rglob("*"):
             if path.is_symlink():
@@ -429,6 +643,7 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Unknown Vivado archive ownership: {directory}")
         owned = {}
+        states = {}
     if marker.resolve() in protected:
         raise ValueError(f"Vivado archive destination collides with project input: {marker}")
     for name in owned:
@@ -454,6 +669,17 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
                 raise ValueError(f"Vivado archive destination collides with project input: {destination}")
             if destination.exists() and str(relative) not in owned:
                 raise ValueError(f"Unknown Vivado archive ownership: {destination}")
+            if destination.exists():
+                previous = states.get(str(relative))
+                if previous is None:
+                    raise UnverifiedObsoleteInput(f"Cannot verify prior Vivado archive member: {destination}")
+                current_state = _file_state(destination, directory)
+                if (
+                    not isinstance(previous, dict)
+                    or previous.get("identity") != current_state["identity"]
+                    or previous.get("parents") != current_state["parents"]
+                ):
+                    raise ValueError(f"Unknown Vivado archive ownership: {destination}")
             files.append((member, relative, destination))
         current = {str(relative) for _, relative, _ in files}
         obsolete = []
@@ -464,9 +690,12 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
             if path.resolve() in protected:
                 raise ValueError(f"Vivado archive destination collides with project input: {path}")
             if path.exists():
-                if not path.is_file() or _digest(path) != owned[name]:
+                previous = states.get(name)
+                if previous is None:
+                    raise UnverifiedObsoleteInput(f"Cannot verify obsolete Vivado archive member: {path}")
+                if not path.is_file() or _file_state(path, directory) != previous:
                     raise ValueError(f"Unknown Vivado archive ownership: {path}")
-                obsolete.append(path)
+                obsolete.append((path, previous))
         directory.mkdir(parents=True, exist_ok=True)
         for member, relative, destination in files:
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -479,20 +708,18 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
             finally:
                 temporary.unlink(missing_ok=True)
             owned[str(relative)] = _digest(destination)
-        for path in obsolete:
+            states[str(relative)] = _file_state(destination, directory)
+        for path, previous in obsolete:
+            if path.is_symlink() or _file_state(path, directory) != previous:
+                raise ValueError(f"Unknown Vivado archive ownership: {path}")
             path.unlink()
         owned = {name: owned[name] for name in current}
-    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
-        temporary = Path(stream.name)
-        json.dump({"source": str(source), "files": owned}, stream)
-    try:
-        os.replace(temporary, marker)
-    finally:
-        temporary.unlink(missing_ok=True)
+        states = {name: states[name] for name in current}
+    _write_owner_marker(marker, {"source": str(source), "files": owned, "states": states})
     return directory / f"{source.stem}.xml"
 
 
-def stage_ip(references, root: Path, protected: set[Path]):
+def stage_ip(references, root: Path, protected: set[Path], *, selected_root: Path | None = None):
     """Stage selected references, rejecting unknown ownership and collisions."""
     if root.is_symlink():
         raise ValueError(f"Unsafe Vivado staging directory: {root}")
@@ -502,7 +729,8 @@ def stage_ip(references, root: Path, protected: set[Path]):
     owners = {}
     for reference in references:
         source = reference.path.absolute()
-        source.resolve(strict=True)
+        if source.resolve(strict=True).is_relative_to(root.parent.resolve()):
+            raise ValueError(f"Vivado IP input is inside its Generator workspace: {source}")
         directory = root / source.stem
         if directory.is_symlink():
             raise ValueError(f"Unsafe Vivado staging directory: {directory}")
@@ -529,6 +757,15 @@ def stage_ip(references, root: Path, protected: set[Path]):
             tool_outputs = manifest.get("tool_outputs", {})
             if not isinstance(tool_outputs, dict):
                 raise ValueError(f"Unknown Vivado staging ownership: {marker}")
+            copy_digests = manifest.get("copy_digests", {})
+            copy_states = manifest.get("copy_states", {})
+            tool_states = manifest.get("tool_states", {})
+            if (
+                not isinstance(copy_digests, dict)
+                or not isinstance(copy_states, dict)
+                or not isinstance(tool_states, dict)
+            ):
+                raise ValueError(f"Unknown Vivado staging ownership: {marker}")
             for name in owned:
                 path = Path(name)
                 if path.is_absolute() or ".." in path.parts or path == Path(".") or path == Path(marker.name):
@@ -550,13 +787,18 @@ def stage_ip(references, root: Path, protected: set[Path]):
                 raise ValueError(f"Unknown Vivado staging ownership: {directory}")
             owned = {}
             tool_outputs = {}
+            copy_digests = {}
+            copy_states = {}
+            tool_states = {}
         if source.suffix.lower() == ".xcix":
             validate_archive(source)
             inputs = {Path(source.name): source}
             source_relative = Path(source.name)
             input_directories = set()
         else:
-            inputs, source_relative, input_directories = _dependencies(source)
+            inputs, source_relative, input_directories = _dependencies(
+                source, selected_root=selected_root, generator_root=root.parent
+            )
         if any(path.resolve().is_relative_to(directory.resolve()) for path in inputs.values()):
             raise ValueError(f"Vivado staging workspace contains an IP input: {directory}")
         for relative in input_directories:
@@ -575,12 +817,67 @@ def stage_ip(references, root: Path, protected: set[Path]):
                 raise ValueError(f"Vivado staging destination collides with project input: {destination}")
             if destination.exists() and owned.get(str(relative)) != str(input_file.absolute()):
                 raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+            if destination.exists() and not os.path.samefile(destination, input_file):
+                state = copy_states.get(str(relative))
+                if state is None:
+                    raise UnverifiedObsoleteInput(f"Cannot verify prior Vivado staged copy: {destination}")
+                if not isinstance(state, dict):
+                    raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+                current_state = _file_state(destination, directory)
+                if (
+                    state.get("identity") != current_state["identity"]
+                    or state.get("parents") != current_state["parents"]
+                ):
+                    raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+        current = {str(relative) for relative in inputs}
+        obsolete = {}
+        for name in owned.keys() - current:
+            destination = directory / name
+            if destination.is_symlink() or destination.resolve() in protected:
+                raise ValueError(f"Unsafe obsolete Vivado staged copy: {destination}")
+            if not destination.exists():
+                obsolete[name] = None
+                continue
+            if not destination.is_file() or destination.stat().st_nlink > 1:
+                raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+            expected = copy_states.get(name)
+            if expected is None:
+                raise UnverifiedObsoleteInput(f"Cannot verify obsolete Vivado staged copy: {destination}")
+            if _file_state(destination, directory) != expected:
+                raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+            obsolete[name] = expected
         plans.append(
-            (reference, source, directory, marker, owned, inputs, source_relative, tool_outputs, input_directories)
+            (
+                reference,
+                source,
+                directory,
+                marker,
+                inputs,
+                source_relative,
+                tool_outputs,
+                tool_states,
+                input_directories,
+                obsolete,
+            )
         )
-    for _, source, directory, marker, owned, inputs, _, tool_outputs, input_directories in plans:
+    deleted = set()
+    for _, source, directory, marker, inputs, _, tool_outputs, tool_states, input_directories, obsolete in plans:
+        for name, expected in obsolete.items():
+            destination = directory / name
+            if expected is not None and destination not in deleted:
+                if (
+                    destination.is_symlink()
+                    or destination.stat().st_nlink > 1
+                    or _file_state(destination, directory) != expected
+                ):
+                    raise ValueError(f"Unknown Vivado staging ownership: {destination}")
+                destination.unlink()
+                deleted.add(destination)
         for relative in input_directories:
             (directory / relative).mkdir(parents=True, exist_ok=True)
+        owned = {}
+        copy_digests = {}
+        copy_states = {}
         for relative, input_file in inputs.items():
             destination = directory / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -591,11 +888,17 @@ def stage_ip(references, root: Path, protected: set[Path]):
             ):
                 _atomic_copy(input_file, destination)
             owned[str(relative)] = str(input_file.absolute())
-        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump({"source": str(source), "files": owned, "tool_outputs": tool_outputs}, stream)
-        try:
-            os.replace(temporary, marker)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return [(reference, directory / relative) for reference, _, directory, _, _, _, relative, _, _ in plans]
+            copy_digests[str(relative)] = _digest(destination)
+            copy_states[str(relative)] = _file_state(destination, directory)
+        _write_owner_marker(
+            marker,
+            {
+                "source": str(source),
+                "files": owned,
+                "tool_outputs": tool_outputs,
+                "copy_digests": copy_digests,
+                "copy_states": copy_states,
+                "tool_states": tool_states,
+            },
+        )
+    return [(reference, directory / relative) for reference, _, directory, _, _, relative, _, _, _, _ in plans]

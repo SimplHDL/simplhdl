@@ -119,13 +119,19 @@ def inspection_files(project, flow=None, generators=(), fileset=None, include_ge
                 else:
                     try:
                         if input_type is not None:
-                            file_types.get(input_type)
+                            input_types = (input_type,) if isinstance(input_type, str) else tuple(input_type)
+                            if not input_types:
+                                raise ValueError("Inspection type union must not be empty")
+                            for kind in input_types:
+                                file_types.get(kind)
                         matches = []
                         for file in ordered:
                             name = getattr(file, "_v1_file_type", type(file).__name__.lower())
                             if input_type is not None and name is not None:
                                 file_types.get(name)
-                            if input_type is not None and (name is None or not file_types.is_kind_of(name, input_type)):
+                            if input_type is not None and (
+                                name is None or not any(file_types.is_kind_of(name, kind) for kind in input_types)
+                            ):
                                 matches.append((file, False))
                             else:
                                 matches.append((file, accepts(file, flow)))

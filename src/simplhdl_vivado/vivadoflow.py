@@ -47,9 +47,21 @@ from .staging import (
     record_project_ownership,
     record_vendor_outputs,
     require_staged,
+    staged_input_paths,
+)
+from .workspace import (
+    check_protected_output,
+    check_public_output,
+    copy_scripts,
+    marker_state,
+    prepare_workspace,
+    publish_output,
+    record_workspace,
+    verify_marker,
 )
 
 logger = logging.getLogger(__name__)
+PROJECT_OUTPUT_SUFFIXES = ("cache", "gen", "hw", "ip_user_files", "runs", "sim", "srcs")
 
 
 def tcl_text(value):
@@ -239,7 +251,6 @@ class VivadoFlow(Flow):
             or "\\" in project.name
         ):
             raise ValueError(f"Unsafe Vivado project name: {project.name!r}")
-        projectfile = builddir / f"{project.name}.xpr"
         references = project.files(usage="implementation")
         source_paths = {ref.path.resolve() for ref in project.files(view="source")}
         protected = set(source_paths)
@@ -260,6 +271,24 @@ class VivadoFlow(Flow):
             workspaces.add(require_staged(ref.path, builddir, protected))
         for root in {workspace.parent for workspace in workspaces}:
             workspaces.update(check_staging_root(root, protected))
+        for ip_workspace in workspaces:
+            protected.update(staged_input_paths(ip_workspace))
+        for root in {workspace.parent for workspace in workspaces}:
+            check_staging_root(root, protected)
+        workspace = prepare_workspace(builddir, protected)
+        projectfile = workspace / f"{project.name}.xpr"
+        public_project = builddir / projectfile.name
+        public_archive = builddir / f"{project.name}.zip"
+        archivefile = workspace / public_archive.name
+        check_public_output(public_project, projectfile, protected, ".simplhdl-vivado-public.json")
+        if args.archive:
+            check_public_output(public_archive, archivefile, protected, ".simplhdl-vivado-archive.json")
+        for suffix in PROJECT_OUTPUT_SUFFIXES:
+            target = workspace / f"{project.name}.{suffix}"
+            public = builddir / target.name
+            check_protected_output(public, protected)
+            if target.exists():
+                check_public_output(public, target, protected, f".simplhdl-vivado-output-{suffix}.json")
         identity = {
             "part": project.part,
             "top_levels": list(project.top_levels),
@@ -274,10 +303,34 @@ class VivadoFlow(Flow):
         check_flow_scripts(builddir, protected, required=bool(args.archive))
 
         def invoke(command, *, output=False):
-            sh(command, cwd=builddir, output=output)
-            for workspace in workspaces:
-                record_vendor_outputs(workspace, protected)
+            prepare_workspace(builddir, protected)
+            for root in {ip_workspace.parent for ip_workspace in workspaces}:
+                check_staging_root(root, protected)
+            markers = [
+                (workspace / ".simplhdl-workspace.json", workspace),
+                (workspace / ".simplhdl-vivado-project.json", workspace),
+            ]
+            markers.extend((ip_workspace / ".simplhdl-owner.json", ip_workspace) for ip_workspace in workspaces)
+            snapshots = [(path, root, marker_state(path, root)) for path, root in markers]
+            sh(command, cwd=workspace, output=output)
+            for path, root, expected in snapshots:
+                verify_marker(path, root, expected)
+            for ip_workspace in workspaces:
+                record_vendor_outputs(ip_workspace, protected)
             record_project_ownership(projectfile, identity)
+            record_workspace(workspace, protected)
+            publish_output(public_project, projectfile, protected, ".simplhdl-vivado-public.json")
+            for suffix in PROJECT_OUTPUT_SUFFIXES:
+                target = workspace / f"{project.name}.{suffix}"
+                if target.exists():
+                    publish_output(
+                        builddir / target.name,
+                        target,
+                        protected,
+                        f".simplhdl-vivado-output-{suffix}.json",
+                    )
+            if args.archive:
+                publish_output(public_archive, archivefile, protected, ".simplhdl-vivado-archive.json")
 
         if args.archive:
             steps = {
@@ -364,6 +417,7 @@ class VivadoFlow(Flow):
         )
         generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=model)
         record_flow_scripts(builddir)
+        copy_scripts(builddir, workspace, protected)
         invoke(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], output=True)
         if args.gui:
             invoke(["vivado", projectfile.name])

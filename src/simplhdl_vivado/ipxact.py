@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import hashlib
 from pathlib import Path
 from xml.etree.ElementTree import Element, parse
 from zipfile import ZipFile
@@ -27,7 +28,7 @@ from simplhdl.project.files import (
 )
 from simplhdl.utils import md5check, md5write
 
-from .staging import stage_ip, unpack_sim_archive
+from .staging import UnverifiedObsoleteInput, stage_ip, unpack_sim_archive
 
 logger = logging.getLogger(__name__)
 
@@ -246,9 +247,8 @@ class LegacyVivadoGenerator(GeneratorBase):
 class VivadoGenerator(Generator, LegacyVivadoGenerator):
     """Prepare Vivado inputs using the shared v1 model."""
 
-    # Legacy inspection cannot express a union of the three Vivado IP types.
-    # Use their shared parent as a conservative hint; execution selects exactly.
-    inspection_input_type = "ipspecificationfile"
+    # Temporary legacy inspection hint; execution queries the shared v1 model.
+    inspection_input_type = ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
 
     def __new__(cls, *args, **kwargs):
         # Temporary support for direct legacy construction during migration.
@@ -318,7 +318,13 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
             protected = {ref.path.resolve() for ref in (*project.files(), *project.files(view="source"))}
             for ref in refs:
                 if ref.path.suffix.lower() == ".xcix":
-                    component = unpack_sim_archive(ref.path, generator_dir / "ips", protected)
+                    try:
+                        component = unpack_sim_archive(ref.path, generator_dir / "ips", protected)
+                    except UnverifiedObsoleteInput as exc:
+                        fallback_id = hashlib.sha256(str(ref.path.absolute()).encode()).hexdigest()[:16]
+                        root = generator_dir / f"ips-preserved-{fallback_id}"
+                        logger.warning("%s; leaving it untouched and using %s", exc, root)
+                        component = unpack_sim_archive(ref.path, root, protected)
                 else:
                     component = ref.path.with_suffix(".xml")
                 outputs.extend((ref, *output) for output in self.component_outputs(component))
@@ -353,11 +359,24 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
             return
         sources = project.files(view="source")
         processed = set()
+        root = generator_dir / "ips"
+        selected_root = getattr(context.cli.args, "outputdir", None)
+        selected_root = Path(selected_root).absolute() if selected_root is not None else None
+        fallback_id = hashlib.sha256(
+            "\0".join(sorted(str(ref.path.absolute()) for ref in references)).encode()
+        ).hexdigest()[:16]
         with project.edit():
             while references:
                 protected = {ref.path.resolve() for ref in sources}
                 protected.update(ref.path.resolve() for ref in project.files() if ref not in processed)
-                plans = stage_ip(references, generator_dir / "ips", protected)
+                try:
+                    plans = stage_ip(references, root, protected, selected_root=selected_root)
+                except UnverifiedObsoleteInput as exc:
+                    if root != generator_dir / "ips":
+                        raise
+                    root = generator_dir / f"ips-preserved-{fallback_id}"
+                    logger.warning("%s; leaving it untouched and using %s", exc, root)
+                    plans = stage_ip(references, root, protected, selected_root=selected_root)
                 for ref, destination in plans:
                     project.relocate_file(ref, path=destination)
                     processed.add(ref)

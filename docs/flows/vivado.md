@@ -37,10 +37,17 @@ simpl vivado [options]
 
 ## IP staging
 
+Vivado runs in a checked, plugin-owned working directory below the flow build directory. Ordinary files elsewhere in the
+build directory are not used as Vivado's working files. The Flow publishes links to its generated `.xpr`, standard
+project output directories, and archive at the usual build-directory paths when those outputs exist; an existing
+unowned destination is reported instead of being replaced. A symlink selected as the output root is supported. This
+organization protects known normal tool outputs but does not sandbox Vivado or arbitrary Tcl scripts.
+
 For implementation, the Vivado Generator copies `.xci`, `.xcix`, and `.bd` inputs into its build workspace before the
 Flow starts Vivado. The Project Model retains the declared source paths while the Flow uses the staged references.
-Recognized local paths in XML or JSON IP descriptions are copied with their relative layout; a same-input staged copy is
-refreshed if either the source or copy changes. Internal source symlinks and hard links are copied as independent files.
+Recognized file parameters and file-set entries in XML or JSON IP descriptions are copied with their relative layout;
+ordinary names and descriptions are not interpreted as paths. A same-input staged copy is refreshed if either the source
+or copy changes. Internal source symlinks and hard links are copied as independent files.
 The Generator reports destination conflicts, unowned workspace contents, unsafe links, and inputs that would overlap a
 staging workspace instead of overwriting them.
 
@@ -48,8 +55,10 @@ Staging currently rejects absolute and environment-dependent paths embedded in I
 remain inside the archive; archive metadata with parent traversal that would escape its immediate location is also
 rejected. These are conservative plugin-specific limits, not a filesystem sandbox or a guarantee about arbitrary Tcl
 scripts. A successful Vivado invocation records newly created files under each owned IP directory; unrecognized or
-externally modified files are not treated as tool-owned on a later run. Removed, verified-owned simulation archive
-members are discarded during archive refresh, while unrelated files are never removed.
+externally modified files are not treated as tool-owned on a later run. Obsolete staged inputs and removed simulation
+archive members are discarded only when their ownership and contents can be verified; unrelated files are never removed.
+If an older staging record cannot verify an obsolete file, the Generator leaves it untouched and uses a separate staging
+location for the active inputs.
 
 For `--gui` and `--archive`, the existing `.xpr` must have been produced by this Flow and match the current input
 selection. Unowned or externally changed project and generated script files are reported rather than overwritten.

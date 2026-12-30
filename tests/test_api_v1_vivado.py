@@ -824,7 +824,8 @@ def test_vivado_ip_expands_for_legacy_simulation_workflows(tmp_path, monkeypatch
     assert order == [hdl, dependent]
 
 
-def test_legacy_inspection_includes_specialized_vivado_ip_inputs(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("first_parent", ["file", "quartusipfile"])
+def test_legacy_inspection_includes_specialized_vivado_ip_inputs(tmp_path, monkeypatch, capsys, first_parent):
     ip = tmp_path / "core.custom"
     ip.write_text("source")
     spec = tmp_path / "project.spec"
@@ -833,7 +834,7 @@ def test_legacy_inspection_includes_specialized_vivado_ip_inputs(tmp_path, monke
     class Inputs(Parser):
         @classmethod
         def register_file_types(cls, registry):
-            registry.register(FileType("custom.ip", parents=["file", "vivadoxcifile"]), extensions=[".custom"])
+            registry.register(FileType("custom.ip", parents=[first_parent, "vivadoxcifile"]), extensions=[".custom"])
 
         def recognize(self, context, config, requested):
             return requested.resolve()
@@ -1403,11 +1404,6 @@ def test_simulation_refresh_removes_only_owned_obsolete_archive_members(tmp_path
     assert (extracted / "stale.sv").read_text() == "old"
     with ZipFile(ip, "w") as archive:
         archive.writestr("core/core.xml", "<component/>")
-    (extracted / "stale.sv").write_text("replacement")
-    second = subprocess.run(command, text=True, capture_output=True)
-    assert second.returncode != 0
-    assert (extracted / "stale.sv").read_text() == "replacement"
-    (extracted / "stale.sv").write_text("old")
     unrelated = extracted / "unrelated.txt"
     unrelated.write_text("keep")
     second = subprocess.run(command, text=True, capture_output=True)
