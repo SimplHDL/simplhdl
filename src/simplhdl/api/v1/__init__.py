@@ -1264,6 +1264,19 @@ class Project:
         """Managed simulation runtime plusargs; changes require project.edit()."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
+    def add_target(self, name: str, *, flow: str, args: Sequence[str] = (), cwd: str | Path) -> None:
+        """Declare a named Flow invocation inside an edit.
+
+        ``args`` contains Flow-subcommand tokens, parsed like command-line arguments when explicitly selected with
+        ``simpl run -t NAME``. Tokens count as explicit invocation arguments, not parser defaults. ``cwd`` must be
+        absolute and is the working directory during Flow description, generation, and execution. The invocation
+        inherits the outer command's global options. Additional Flow tokens following ``run -t NAME --`` are parsed
+        after the Target tokens, so ordinary argparse action behavior applies (for example, later store options win).
+        The representation and default-Target policy are provisional. When legacy implicit selection would choose a
+        v1 Target, the runner currently requires explicit selection instead, before running any Generator or Flow.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
     def edit(self) -> AbstractContextManager[EditSession]:
         """Group model edits under exclusive access.
 
@@ -1615,7 +1628,8 @@ class Parser:
 
         The parser updates the project through its public model operations and returns no root fileset. The core
         prepares and validates the model after parsing. Supporting targets is optional and depends on the parser's
-        project format; a project without targets can still invoke flows directly.
+        project format; a project without targets can still invoke flows directly. Parsers can add named
+        invocations using project.add_target inside an edit.
 
         Args:
             context: Run-scoped context provided by the core.
