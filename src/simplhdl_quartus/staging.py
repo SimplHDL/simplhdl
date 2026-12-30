@@ -6,12 +6,14 @@ import json
 import os
 import stat
 from hashlib import sha256
+from html import escape
 from pathlib import Path
 from zipfile import ZipFile
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from simplhdl.plugin import GeneratorError
+from simplhdl.utils import same_path
 
 
 def anchor_output_root(directory: Path, selected_root: str | Path | None) -> Path:
@@ -247,7 +249,11 @@ def _selected_root_aliases(roots) -> dict[Path, Path]:
 
 
 def _source_files(
-    directory: Path, *, excluded: tuple[Path, ...] = (), selected_aliases: dict[Path, Path] | None = None
+    directory: Path,
+    *,
+    excluded: tuple[Path, ...] = (),
+    selected_aliases: dict[Path, Path] | None = None,
+    keep_excluded=None,
 ) -> dict[str, bytes]:
     """Materialize links inside the source tree as independent regular staged files."""
     root = directory.resolve(strict=True)
@@ -261,7 +267,8 @@ def _source_files(
         except (OSError, RuntimeError) as exc:
             raise GeneratorError(f"Unsafe source link: {path}") from exc
         if any(target == build or target.is_relative_to(build) for build in excluded):
-            return
+            if keep_excluded is None or not keep_excluded(path, target):
+                return
         if not target.is_relative_to(root):
             if external_root is None or not target.is_relative_to(external_root):
                 # Only a symlink in the explicitly selected output path may enter that root.
@@ -431,7 +438,12 @@ def stage_ip(source: Path, directory: Path, *, forbidden=()) -> tuple[Path, bool
 def stage_qsys(
     source: Path, directory: Path, *, selected_roots=(), related=(), forbidden=(), transient_outputs=()
 ) -> tuple[Path, bool]:
-    transient_outputs = tuple(Path(path).resolve() for path in transient_outputs)
+    related_paths = tuple(source.parent / path for path in related)
+    transient_outputs = tuple(
+        Path(path).resolve()
+        for path in transient_outputs
+        if not any(same_path(Path(path), other) for other in (*forbidden, *related_paths))
+    )
     target_dir = directory / source.stem
     if target_dir.is_symlink() or (target_dir.exists() and not (target_dir / f".{source.name}.owner.json").exists()):
         raise GeneratorError(f"Unknown ownership of {target_dir}")
@@ -440,17 +452,29 @@ def stage_qsys(
     source_dir = source.parent.resolve()
     # The whole Generator directory is owned output, including qsys-work and other staged IP.
     generator_dir = directory.parent.resolve()
-    candidates = (
+    generator_outputs = (
         generator_dir,
         directory.resolve(),
         generator_dir / "ips",
         generator_dir / "qsys-work",
         target_dir,
-        *transient_outputs,
     )
+    candidates = (*generator_outputs, *transient_outputs)
     excluded = tuple(path.resolve() for path in candidates if not source_dir.is_relative_to(path.resolve()))
     aliases = _selected_root_aliases(selected_roots)
-    contents = _source_files(source_dir, excluded=excluded, selected_aliases=aliases)
+    qsys_text = source.read_text()
+
+    def keep_referenced_output(path, target):
+        if target not in transient_outputs or any(target.is_relative_to(root.resolve()) for root in generator_outputs):
+            return False
+        relative = path.relative_to(source_dir)
+        names = {str(relative), str(path.absolute()), str(target)}
+        names.update(str(Path(*relative.parts[-length:])) for length in range(2, len(relative.parts)))
+        return any(name in qsys_text or escape(name, quote=True) in qsys_text for name in names)
+
+    contents = _source_files(
+        source_dir, excluded=excluded, selected_aliases=aliases, keep_excluded=keep_referenced_output
+    )
     for selected_root in selected_roots:
         selected = Path(selected_root).absolute()
         actual = selected.resolve(strict=True)
@@ -480,7 +504,9 @@ def stage_qsys(
         for anchor, prefix in sorted(anchors):
             # Materialize a selected root reached through an ancestor link at
             # the path used by the Qsys declaration, without copying our outputs.
-            for name, data in _source_files(anchor, excluded=(generator_dir, *transient_outputs)).items():
+            for name, data in _source_files(
+                anchor, excluded=(generator_dir, *transient_outputs), keep_excluded=keep_referenced_output
+            ).items():
                 destination = str(prefix / name)
                 if destination in contents and contents[destination] != data:
                     raise GeneratorError(f"Conflicting Qsys related input: {destination}")

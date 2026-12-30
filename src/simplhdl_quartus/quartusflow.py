@@ -10,6 +10,7 @@ import shutil
 import json
 from argparse import Namespace
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
@@ -44,6 +45,36 @@ from .resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
 
+_auxiliary_log_state = ContextVar("quartus_auxiliary_log_state", default=None)
+
+
+def _auxiliary_marker_state(marker, protected):
+    if marker.is_symlink() or marker.resolve() in protected:
+        raise FlowError(f"Unsafe flow log ownership record: {marker}")
+    if not marker.exists():
+        return None
+    if not marker.is_file() or marker.stat().st_nlink != 1:
+        raise FlowError(f"Unsafe flow log ownership record: {marker}")
+    info = marker.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _check_export_log_guard(builddir):
+    state = _auxiliary_log_state.get()
+    if state is None or state["flow"] != "quartus-export" or state["builddir"] != builddir.resolve():
+        raise FlowError("Quartus export log ownership guard is not active")
+    if _auxiliary_marker_state(state["marker"], state["protected"]) != state["marker_state"]:
+        raise FlowError(f"Unknown ownership of {state['marker']}")
+    return state
+
+
+def _note_export_record(builddir, marker):
+    state = _check_export_log_guard(builddir)
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1:
+        raise FlowError(f"Unsafe export ownership record: {marker}")
+    info = marker.stat()
+    state["export_record"] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
 
 @contextmanager
 def auxiliary_flow_log(project, builddir, flow_name):
@@ -73,11 +104,26 @@ def auxiliary_flow_log(project, builddir, flow_name):
 
     if log.exists() and (not log.is_file() or log.stat().st_nlink != 1 or record.get("log") != stamp(log)):
         raise FlowError(f"Unknown ownership of {log}")
+    state = {
+        "flow": flow_name,
+        "builddir": builddir,
+        "marker": marker,
+        "protected": protected,
+        "marker_state": _auxiliary_marker_state(marker, protected),
+        "export_record": record.get("export_record"),
+    }
+    token = _auxiliary_log_state.set(state)
     try:
         yield
     finally:
+        _auxiliary_log_state.reset(token)
         if not log.is_symlink() and log.is_file() and log.stat().st_nlink == 1:
-            marker.write_text(json.dumps({"plugin": f"simplhdl.{flow_name}", "log": stamp(log)}))
+            if _auxiliary_marker_state(marker, protected) != state["marker_state"]:
+                raise FlowError(f"Unknown ownership of {marker}")
+            final = {"plugin": f"simplhdl.{flow_name}", "log": stamp(log)}
+            if flow_name == "quartus-export":
+                final["export_record"] = state["export_record"]
+            marker.write_text(json.dumps(final))
 
 
 def _invoke_quartus(command, *, project_view=None, legacy_files=(), builddir=None, runner=sh, **options):

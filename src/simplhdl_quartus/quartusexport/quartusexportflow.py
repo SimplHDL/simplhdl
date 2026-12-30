@@ -30,9 +30,16 @@ from simplhdl.project.files import (
 from simplhdl_encrypt.encrypt.encryptflow import encrypt
 
 from ..quartusflow import LegacyQuartusFlow as QuartusFlow
-from ..quartusflow import _invoke_quartus, auxiliary_flow_log, prepare_quartus_project
+from ..quartusflow import (
+    _check_export_log_guard,
+    _invoke_quartus,
+    _note_export_record,
+    auxiliary_flow_log,
+    prepare_quartus_project,
+)
 from ..resources.templates import quartus as templates
 from ..staging import owned_input_and_tool_paths
+from .ownership import verified_export_log
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +295,8 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
         if marker.is_symlink() or marker.resolve() in protected:
             raise FlowError(f"Unsafe export ownership record: {marker}")
         if marker.exists():
+            if not verified_export_log(builddir, declared_sources):
+                raise FlowError(f"Unknown ownership of {marker}")
             try:
                 if not marker.is_file() or marker.stat().st_nlink != 1:
                     raise ValueError("unsafe record")
@@ -333,8 +342,26 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
                 if not path.is_file() or path.stat().st_nlink != 1 or record["files"].get(str(path)) != stamp(path):
                     raise FlowError(f"Unknown ownership of {path}")
 
+        def marker_identity():
+            if marker.is_symlink() or marker.resolve() in protected:
+                raise FlowError(f"Unsafe export ownership record: {marker}")
+            if not marker.exists():
+                return None
+            if not marker.is_file() or marker.stat().st_nlink != 1:
+                raise FlowError(f"Unsafe export ownership record: {marker}")
+            info = marker.stat()
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        marker_state = marker_identity()
+
         def save():
+            nonlocal marker_state
+            _check_export_log_guard(builddir)
+            if marker_identity() != marker_state:
+                raise FlowError(f"Unknown ownership of {marker}")
             marker.write_text(json.dumps(record))
+            marker_state = marker_identity()
+            _note_export_record(builddir, marker)
 
         output = args.archivefile if args.archivefile else builddir / f"{project.name}.zip"
         if output.resolve() == marker.resolve():
@@ -519,6 +546,5 @@ class QuartusExportFlow(LegacyQuartusExportFlow, Flow):
             shutil.move(temporary, output)
         finally:
             temporary.unlink(missing_ok=True)
-        if not args.archivefile:
-            record["files"][str(output)] = stamp(output)
-            save()
+        record["files"][str(output.resolve())] = stamp(output)
+        save()

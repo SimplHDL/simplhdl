@@ -329,6 +329,13 @@ class QuartusGenerator(V1Generator):
         transient_outputs = (
             (flow_log,) if active_log and not any(same_path(flow_log, source) for source in source_paths) else ()
         )
+        if getattr(context.cli.args, "flow", None) == "quartus-export":
+            from .quartusexport.ownership import verified_export_outputs
+
+            inputs = source_paths | {reference.path.resolve() for reference in project.files()}
+            transient_outputs += verified_export_outputs(
+                flow.build_dir, inputs, getattr(context.cli.args, "archivefile", None)
+            )
         staged = []
         for reference, kind in references:
             simulate_reference = simulation and "simulation" in reference.usage

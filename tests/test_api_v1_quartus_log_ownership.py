@@ -176,3 +176,48 @@ def test_failed_auxiliary_flow_closes_log_and_can_retry(tmp_path, monkeypatch, f
         logging.getLogger(__name__).warning("unrelated after failed or recovered flow")
         assert log.read_text() == text
         tool.write_text("#!/bin/sh\nexit 0\n")
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "regular"])
+def test_export_log_record_does_not_follow_generator_created_source_alias(tmp_path, monkeypatch, alias):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    source = tmp_path / "user.json"
+    source.write_text('{"user": "data"}\n')
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, user.json]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    marker = tmp_path / "build/quartus-export/.simplhdl-quartus-export-log.json"
+
+    class AliasGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            if alias == "symlink":
+                marker.symlink_to(source)
+            elif alias == "hardlink":
+                os.link(source, marker)
+            else:
+                marker.write_text('{"plugin": "simplhdl.quartus-export", "user": "data"}\n')
+
+    classes = {"parser": SimplHdlParser, "alias": AliasGenerator, "quartus-export": QuartusExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"]
+    )
+    assert main() == 1
+    if alias == "symlink":
+        assert marker.is_symlink()
+    elif alias == "hardlink":
+        assert os.path.samefile(marker, source)
+    else:
+        assert marker.read_text() == '{"plugin": "simplhdl.quartus-export", "user": "data"}\n'
+    assert source.read_text() == '{"user": "data"}\n'
