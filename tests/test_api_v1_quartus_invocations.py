@@ -461,6 +461,53 @@ def test_output_root_with_symlink_and_parent_keeps_filesystem_semantics(tmp_path
     assert not (unrelated / "quartus").exists()
 
 
+def test_qsys_staging_excludes_active_flow_log_but_keeps_other_files(tmp_path, monkeypatch):
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "system.qsys").write_text('<parameter name="logicalView">sub/core.ip</parameter>')
+    (project_dir / "sub").mkdir()
+    (project_dir / "sub/core.ip").write_text("source IP")
+    spec = project_dir / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [system.qsys]\n")
+    actual = tmp_path / "actual-build"
+    actual.mkdir()
+    (actual / "user-owned.txt").write_text("keep")
+    output = project_dir / "build"
+    output.symlink_to(actual, target_is_directory=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nfor arg in "$@"; do case "$arg" in *.ip|*.qsys) input="$arg";; esac; done\n'
+        'base="${input%.*}"\nname="${base##*/}"\n/bin/mkdir -p "$base"\n'
+        "printf '<sim></sim>' > \"$base/$name.spd\"\n"
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class Simulation(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, tools={"modelsim"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            pass
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "simulation": Simulation}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulation"])
+
+    assert main() is None
+    stage = actual / "simulation/quartus_generator/qsys/system"
+    assert (actual / "user-owned.txt").read_text() == "keep"
+    assert (stage / "build/user-owned.txt").read_text() == "keep"
+    assert not (stage / "build/simulation/simplhdl.log").exists()
+
+
 @pytest.mark.parametrize("root_kind", ["direct", "parent", "internal", "ancestor"])
 def test_qsys_simulation_with_symlinked_output_root_outside_project(tmp_path, monkeypatch, root_kind):
     project_dir = tmp_path / "project"

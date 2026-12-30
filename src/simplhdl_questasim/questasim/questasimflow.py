@@ -16,7 +16,7 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, Template
 
 from simplhdl import FilesetOrder, Project
-from simplhdl.cli.info import Info
+from simplhdl.api.v1.inspection import Inspector
 from simplhdl.plugin import FlowTools, SimulationFlow
 from simplhdl.plugin.flow import FlowError
 from simplhdl.plugin.siemens_cocotb import SiemensCocotb
@@ -141,6 +141,9 @@ class _LegacyInspection(SimulationFlow):
         self.templates = questasimtemplates
         self.tools.add(FlowTools.QUESTASIM)
 
+    def _attach_v1_project_view(self, project_view):
+        self._inspection_project = project_view
+
     def get_globals(self) -> dict[str, Any]:
         globals = super().get_globals()
         globals["qrunfile"] = qrunfile
@@ -233,12 +236,10 @@ class _LegacyInspection(SimulationFlow):
             return
 
         if self.args.info:
-            args = Namespace(files=False, filesets=False, libraries=False, hooks=False)
-            info = Info(self.name, args, self.project, self.builddir)
-            try:
-                info.run()
-            finally:
-                info._close_log()
+            project = getattr(self, "_inspection_project", None)
+            if project is None:
+                raise FlowError("Project inspection requires the shared model")
+            Inspector(project).print_info(self.builddir)
             return
 
         self.run_hooks("pre")
