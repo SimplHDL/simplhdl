@@ -150,6 +150,36 @@ def test_removed_archive_member_does_not_remain_in_staging(tmp_path, monkeypatch
     assert (stage / "core.ip").read_text() == "specification"
 
 
+def test_removed_archive_member_is_excluded_before_regeneration(tmp_path, monkeypatch):
+    source = tmp_path / "core.ip.zip"
+
+    def write_archive(include_old):
+        with ZipFile(source, "w") as archive:
+            archive.writestr("core.ip", "specification")
+            if include_old:
+                archive.writestr("core/obsolete.hex", "obsolete")
+
+    write_archive(True)
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip.zip]\n")
+    bindir = fake_tools(tmp_path, monkeypatch)
+    log = tmp_path / "calls"
+    tool = bindir / "qsys-generate"
+    tool.write_text(
+        '#!/bin/sh\nbase="${2%.ip}"\n/bin/mkdir -p "$base"\n'
+        f'if [ -e "$base/obsolete.hex" ]; then printf "present\\n" >> "{log}"; '
+        f'else printf "absent\\n" >> "{log}"; fi\n'
+        "printf '<sim></sim>' > \"$base/core.spd\"\n"
+    )
+    tool.chmod(0o755)
+    run = configure(tmp_path, monkeypatch, spec, simulation=True)
+    assert run() is None
+    write_archive(False)
+
+    assert run() is None
+    assert log.read_text().splitlines() == ["present", "absent"]
+
+
 def test_removed_archive_member_with_changed_contents_is_not_deleted(tmp_path, monkeypatch):
     source = tmp_path / "core.ip.zip"
     with ZipFile(source, "w") as archive:
