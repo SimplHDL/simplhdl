@@ -20,13 +20,26 @@ from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
 from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
 from simplhdl_questasim.questasim.questasimflow import QuestaSimFlow
+from simplhdl_vcs.vcs.vcsflow import VcsFlow
 from simplhdl_vivado.xsim.xsimflow import XsimFlow
 
 
 def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("iverilog", "xvlog", "xvhdl", "xsim", "encrypt_1735", "quartus", "quartus_sh", "quartus_dse"):
+    for name in (
+        "iverilog",
+        "xvlog",
+        "xvhdl",
+        "xsim",
+        "vlogan",
+        "vhdlan",
+        "vcs",
+        "encrypt_1735",
+        "quartus",
+        "quartus_sh",
+        "quartus_dse",
+    ):
         tool = bindir / name
         tool.write_text("#!/bin/sh\nexit 0\n")
         tool.chmod(0o755)
@@ -41,6 +54,7 @@ def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
         flow: {
             "icarus": IcarusFlow,
             "xsim": XsimFlow,
+            "vcs": VcsFlow,
             "encrypt": EncryptFlow,
             "questasim": QuestaSimFlow,
             "quartus-dse": QuartusDseFlow,
@@ -84,7 +98,7 @@ def test_icarus_rejects_template_output_overwriting_declared_source(tmp_path, mo
 
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 def test_legacy_flow_log_cannot_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias):
-    destination = tmp_path / "_build/xsim/simplhdl.log"
+    destination = tmp_path / "_build/vcs/simplhdl.log"
     destination.parent.mkdir(parents=True)
     destination.write_text("module protected; endmodule\n")
     source = destination if alias == "direct" else tmp_path / "protected.sv"
@@ -96,8 +110,8 @@ def test_legacy_flow_log_cannot_overwrite_declared_source(tmp_path, monkeypatch,
     (tmp_path / "project.yml").write_text(
         f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, {source.relative_to(tmp_path)}]\n"
     )
-    configure_cli(tmp_path, monkeypatch, "xsim")
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "xsim", "--step", "compile"])
+    configure_cli(tmp_path, monkeypatch, "vcs")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "vcs", "--step", "compile"])
 
     assert main() == 1
     assert "overwrite" in caplog.text.lower()
@@ -107,7 +121,7 @@ def test_legacy_flow_log_cannot_overwrite_declared_source(tmp_path, monkeypatch,
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 @pytest.mark.parametrize("name", ["Makefile", "project.mk", "dependencies.mk", "filesets.hash"])
 def test_legacy_simulation_outputs_cannot_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias, name):
-    destination = tmp_path / "_build/xsim" / name
+    destination = tmp_path / "_build/vcs" / name
     destination.parent.mkdir(parents=True)
     destination.write_text("module protected; endmodule\n")
     source = destination if alias == "direct" else tmp_path / "protected.sv"
@@ -119,8 +133,8 @@ def test_legacy_simulation_outputs_cannot_overwrite_declared_source(tmp_path, mo
     (tmp_path / "project.yml").write_text(
         f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2, {source.relative_to(tmp_path)}]\n"
     )
-    configure_cli(tmp_path, monkeypatch, "xsim")
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "xsim", "--step", "compile"])
+    configure_cli(tmp_path, monkeypatch, "vcs")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "vcs", "--step", "compile"])
 
     assert main() == 1
     assert "overwrite" in caplog.text.lower()
@@ -157,13 +171,13 @@ def test_legacy_simulator_preflights_only_generated_fileset_outputs(tmp_path, mo
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
-    configure_cli(tmp_path, monkeypatch, "xsim")
+    configure_cli(tmp_path, monkeypatch, "vcs")
     make = tmp_path / "bin/make"
     make.write_text("#!/bin/sh\nexit 0\n")
     make.chmod(0o755)
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "xsim", "--step", "compile"])
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "vcs", "--step", "compile"])
     assert main() is None
-    build = tmp_path / "_build/xsim"
+    build = tmp_path / "_build/vcs"
     (systemverilog,) = build.glob("*-systemverilog.fileset")
     destination = (
         systemverilog if used else systemverilog.with_name(systemverilog.name.replace("-systemverilog", "-vhdl"))
@@ -184,7 +198,7 @@ def test_legacy_simulator_preflights_only_generated_fileset_outputs(tmp_path, mo
 
 @pytest.mark.parametrize("self_copy", [False, True])
 def test_legacy_simulation_memory_copy_respects_declared_sources(tmp_path, monkeypatch, caplog, self_copy):
-    build = tmp_path / "_build/xsim"
+    build = tmp_path / "_build/vcs"
     build.mkdir(parents=True)
     destination = build / "image.hex"
     destination.write_text("protected\n")
@@ -192,13 +206,13 @@ def test_legacy_simulation_memory_copy_respects_declared_sources(tmp_path, monke
     if not self_copy:
         (tmp_path / "inputs").mkdir()
         (tmp_path / "inputs/image.hex").write_text("input\n")
-    names = "top.sv, _build/xsim/image.hex" + ("" if self_copy else ", inputs/image.hex")
+    names = "top.sv, _build/vcs/image.hex" + ("" if self_copy else ", inputs/image.hex")
     (tmp_path / "project.yml").write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [{names}]\n")
-    configure_cli(tmp_path, monkeypatch, "xsim")
+    configure_cli(tmp_path, monkeypatch, "vcs")
     make = tmp_path / "bin/make"
     make.write_text("#!/bin/sh\nexit 0\n")
     make.chmod(0o755)
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "xsim", "--step", "compile"])
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "vcs", "--step", "compile"])
 
     assert main() == (None if self_copy else 1)
     if not self_copy:

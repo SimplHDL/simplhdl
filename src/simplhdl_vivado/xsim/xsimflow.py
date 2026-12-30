@@ -59,6 +59,7 @@ class XsimFlow(SimulationFlowV1):
         files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
         if any(shutil.which(tool) is None for tool in ("xvlog", "xvhdl", "xsim")):
             raise FlowError("Xsim is not setup correctly")
+        self.check_output_destinations([self.builddir / "Makefile"])
         self.copy_memory_files()
         verbosity = str(min(self.args.verbose, 2))
         vlog_options = ["-v", verbosity]

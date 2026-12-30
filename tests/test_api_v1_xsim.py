@@ -247,6 +247,46 @@ def test_xsim_preserves_declared_sources_during_memory_staging(tmp_path, monkeyp
     assert not (build / "compiled").exists()
 
 
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_xsim_preflights_makefile_before_memory_copy_or_tool_execution(tmp_path, monkeypatch, capsys, alias):
+    build = tmp_path / "build/xsim"
+    build.mkdir(parents=True)
+    destination = build / "Makefile"
+    source = destination if alias == "direct" else tmp_path / "protected.sv"
+    source.write_text("protected source\n")
+    if alias == "symlink":
+        destination.symlink_to(source)
+    elif alias == "hardlink":
+        os.link(source, destination)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "image.hex").write_text("memory\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, image.hex, {source.relative_to(tmp_path)}]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("xvhdl", "xvlog", "xsim"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\ntouch compiled\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "xsim", "--step", "compile"]
+    )
+
+    assert main() == 1
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert source.read_text() == destination.read_text() == "protected source\n"
+    assert not (build / "image.hex").exists()
+    assert not (build / "compiled").exists()
+
+
 def test_xsim_named_target_with_installed_plugins(tmp_path, monkeypatch):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     (tmp_path / "project.yml").write_text(
