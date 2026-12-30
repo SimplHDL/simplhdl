@@ -16,7 +16,7 @@ from simplhdl.plugin import FlowTools, SimulationFlow
 from simplhdl.plugin.flow import FlowError
 from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.plugin.vendor_sim_v1 import make_command, write_cocotb_environment
-from simplhdl.utils import escape, sh
+from simplhdl.utils import escape, same_path, sh
 
 from ..resources.templates import rivierapro as rivieraprotemplates
 
@@ -273,6 +273,10 @@ class RivieraProFlow(SimulationFlowV1):
         for tool in ("vlog", "vsim", "vcom", "vlib", "vmap"):
             if shutil.which(tool) is None:
                 raise FlowError("Riviera PRO is not setup correctly")
+        outputs = ["Makefile", *(f"input-{index}.f" for index in range(len(files)))]
+        if self.cocotb_top is not None:
+            outputs.append("cocotb.mk")
+        self.check_output_destinations([self.builddir / name for name in outputs])
         self.copy_memory_files()
         libraries = {library.name: (library.path, library.external) for library in project.libraries}
         libraries.setdefault("work", ("work", False))
@@ -341,7 +345,7 @@ class RivieraProFlow(SimulationFlowV1):
             library, separator, top = self.toplevels[0].partition(".")
             if not separator:
                 top = library
-            matches = {}
+            matches = []
             for file in files:
                 if separator and file.library != library:
                     continue
@@ -355,13 +359,21 @@ class RivieraProFlow(SimulationFlowV1):
                 text = re.sub(ignored, " ", text)
                 pattern = rf"\bentity\s+{re.escape(top)}\s+is\b" if vhdl else rf"\bmodule\s+{re.escape(top)}\b"
                 if re.search(pattern, text, re.IGNORECASE if vhdl else 0):
-                    matches[(file.library, file.path.resolve())] = vhdl
+                    if not any(
+                        name == file.library and language == vhdl and same_path(path, file.path)
+                        for name, path, language in matches
+                    ):
+                        matches.append((file.library, file.path, vhdl))
+            if not separator and project.default_library is not None:
+                defaults = [match for match in matches if match[0] == project.default_library]
+                if defaults:
+                    matches = defaults
             if not matches:
                 raise FlowError(f"Could not determine Cocotb HDL top language for {top}")
             if len(matches) > 1:
-                locations = ", ".join(f"{name}: {path}" for name, path in matches)
+                locations = ", ".join(f"{name}: {path}" for name, path, _ in matches)
                 raise FlowError(f"Ambiguous Cocotb HDL top {top}: {locations}")
-            dut_vhdl = next(iter(matches.values()))
+            dut_vhdl = matches[0][2]
             if dut_vhdl:
                 cocotb_flags = (
                     " -loadvhpi $(shell cocotb-config --lib-name-path vhpi riviera):vhpi_startup_routines_bootstrap"

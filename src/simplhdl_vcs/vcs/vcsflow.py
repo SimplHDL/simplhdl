@@ -268,6 +268,14 @@ class VcsFlow(SimulationFlowV1):
         for tool in ("vlogan", "vhdlan", "vcs"):
             if shutil.which(tool) is None:
                 raise FlowError("Vcs is not setup correctly")
+        outputs = ["Makefile", "synopsys_sim.setup", *(f"input-{index}.f" for index in range(len(files)))]
+        if project.generics or project.parameters:
+            outputs.append("vcs.parameters")
+        if self.args.wavedump == "vpd":
+            outputs.append("simv-run.do")
+        if self.cocotb_top is not None:
+            outputs += ["cocotb.mk", "pli.tab"]
+        self.check_output_destinations([self.builddir / name for name in outputs])
         self.copy_memory_files()
         libraries = {library.name: (library.path, library.external) for library in project.libraries}
         libraries.setdefault("work", ("work", False))
