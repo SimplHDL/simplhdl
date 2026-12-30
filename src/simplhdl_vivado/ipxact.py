@@ -165,6 +165,11 @@ class Component:
 class VivadoGenerator(GeneratorBase):
     supported_file_types = (VivadoXciFile, VivadoXcixFile)
 
+    @staticmethod
+    def inspection_applies(flow):
+        """Describe legacy IP expansion applicability without constructing a Generator."""
+        return "simulation" in flow.categories
+
     def accepts_file(self, file, flow=None):
         return flow is not None and flow.category == FlowCategory.SIMULATION and super().accepts_file(file, flow)
 

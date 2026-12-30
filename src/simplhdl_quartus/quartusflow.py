@@ -239,6 +239,18 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
 
+    @staticmethod
+    def inspection_files(context, config, project, info):
+        """Select implementation inputs used by the Quartus Flow."""
+        supported = tuple(
+            cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile
+        )
+        return [
+            file
+            for file in project.files(usage="implementation")
+            if file.file_type is None or any(context.file_types.is_kind_of(file.file_type, name) for name in supported)
+        ]
+
     def run(self, context, config, project, info):
         args = context.cli.args
         builddir = info.build_dir
@@ -269,18 +281,11 @@ class QuartusFlow(LegacyQuartusFlow, Flow):
             raise ValueError("No top level specified")
         LegacyQuartusFlow.is_tool_setup(self)
         registry = context.file_types
-        supported = tuple(
-            cls.__name__.lower() for cls in LegacyQuartusFlow.supported_file_types if cls is not UnknownFile
-        )
 
         def kind(reference, name):
             return reference.file_type is not None and registry.is_kind_of(reference.file_type, name)
 
-        files = [
-            file
-            for file in project.files(usage="implementation")
-            if file.file_type is None or any(kind(file, name) for name in supported)
-        ]
+        files = self.inspection_files(context, config, project, info)
         if not project.validate_compile_plan(files).can_continue:
             return
         environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)

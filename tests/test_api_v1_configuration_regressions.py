@@ -561,7 +561,7 @@ def test_v1_generator_constructor_failure_is_structured_in_legacy_flows(tmp_path
             raise AssertionError("the flow must not run")
 
     classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
-    install_plugins(monkeypatch, tmp_path, classes, flow)
+    install_plugins(monkeypatch, tmp_path, classes, flow, arguments=("-g",) if flow == "info" else ())
     assert main() == 1
     (diagnostic,) = contexts[0].diagnostics.diagnostics
     assert diagnostic.identifier == "simplhdl.plugin_error" and diagnostic.cause is cause

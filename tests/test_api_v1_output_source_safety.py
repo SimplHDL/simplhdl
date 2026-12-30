@@ -296,14 +296,15 @@ def test_repeated_legacy_flow_runs_write_one_log_record_per_run(tmp_path, monkey
         assert text.count("unique flow log record") == 1
 
 
-def test_nested_inspection_leaves_no_flow_log_handler_after_cli_returns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("flow", ["encrypt", "questasim"])
+def test_nested_inspection_leaves_no_flow_log_handler_after_cli_returns(tmp_path, monkeypatch, flow):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
-    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nfiles: [top.sv]\n")
-    configure_cli(tmp_path, monkeypatch, "encrypt")
-    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "encrypt", "--info"])
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    configure_cli(tmp_path, monkeypatch, flow)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", flow, "--info"])
 
     assert main() is None
-    log = tmp_path / "_build/encrypt/simplhdl.log"
+    log = tmp_path / "_build" / flow / "simplhdl.log"
     before = log.read_text()
     logging.getLogger(__name__).warning("unrelated message after flow")
     assert log.read_text() == before

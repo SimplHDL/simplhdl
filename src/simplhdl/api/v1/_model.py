@@ -18,6 +18,7 @@ from ._target import Target
 from ...project.attributes import Library
 from ...project.files import File, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
+from ...project.fileset import FilesetOrder
 from ...project.project import ProjectCycleError, ProjectError
 
 
@@ -141,6 +142,12 @@ class _Reference(FileReference):
         return getattr(self._file, "_v1_inputs_complete", False)
 
     @property
+    def dependencies(self):
+        file = self._project._active_reference(self)
+        graph = self._project._core.defaultDesign._files
+        return tuple(_Reference(self._project, item) for item in graph.successors(file))
+
+    @property
     def is_active(self):
         return self._file in self._project._core.defaultDesign._files
 
@@ -205,6 +212,7 @@ class _SourceReference(FileReference):
     generated = property(lambda self: False)
     inputs = property(lambda self: None)
     inputs_complete = property(lambda self: False)
+    dependencies = property(lambda self: self._reference.dependencies)
     is_active = property(lambda self: self._reference.is_active)
 
 
@@ -236,6 +244,10 @@ class _Fileset(Fileset):
     def library(self):
         library = self._fileset._library
         return library.name if library is not None else None
+
+    @property
+    def dependencies(self):
+        return tuple(_Fileset(self._project, item) for item in self._fileset.children)
 
     def depends_on(self, other, *, source_location=None):
         self._project._require_edit()
@@ -352,6 +364,22 @@ class ProjectView(Project):
         return _Settings(self, self._core.defines)
 
     @property
+    def libraries(self):
+        return tuple(
+            LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
+            for library in self._core.defaultDesign.libraries
+        )
+
+    @property
+    def default_library(self):
+        library = self._core.defaultDesign.defaultLibrary
+        return str.__str__(library.name) if library is not None else None
+
+    @property
+    def hooks(self):
+        return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks.items()})
+
+    @property
     def parameters(self):
         return _Settings(self, self._core.parameters)
 
@@ -362,13 +390,6 @@ class ProjectView(Project):
     @property
     def plusargs(self):
         return _Settings(self, self._core.plusargs)
-
-    @property
-    def libraries(self):
-        return tuple(
-            LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
-            for library in self._core.defaultDesign.libraries
-        )
 
     def set_library(self, name, *, path=UNSET, external=UNSET):
         self._require_edit()
@@ -406,10 +427,6 @@ class ProjectView(Project):
             if external is not UNSET:
                 library._external = external
 
-    @property
-    def hooks(self):
-        return {name: tuple(commands) for name, commands in self._core.hooks.items()}
-
     def add_target(self, name, *, flow, args=(), cwd):
         self._require_edit()
         cwd = Path(cwd)
@@ -420,6 +437,9 @@ class ProjectView(Project):
         if name in self._core.targets:
             raise ProjectError(f"Target '{name}' already exists")
         self._core.add_target(Target(name, flow, tuple(args), cwd))
+
+    def target_names(self):
+        return tuple(self._core.targets)
 
     def _require_edit(self):
         if self._failed or not self._editing:
@@ -756,6 +776,45 @@ class ProjectView(Project):
         if self._failed:
             self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
+
+    def filesets(self):
+        return tuple(_Fileset(self, item) for item in self._core.defaultDesign.filesets(order=FilesetOrder.HIERARCHY))
+
+    def ordering(self, files):
+        files = tuple(files)
+        selected = {self._active_reference(reference): reference for reference in files}
+        graph, groups = self._compilation_graph()
+
+        def choices(node):
+            if node in selected:
+                return (selected[node],)
+            return tuple(selected[item] for item in groups[node] if item in selected)
+
+        result = []
+        for dependent, predecessor in graph.edges:
+            for first in choices(dependent):
+                for second in choices(predecessor):
+                    if first != second and (first, second) not in result:
+                        result.append((first, second))
+        return tuple(result)
+
+    def _references_for_core_selection(self, files):
+        """Adapt a temporary legacy selector to public active model references."""
+        selected = set(files)
+        return [reference for reference in self.files() if reference._file in selected]
+
+    def _reference_for_core_inspection(self, file):
+        """Adapt a core File for temporary inspection serialization."""
+        return _Reference(self, file)
+
+    def _core_files_for_inspection(self, references):
+        """Adapt active public references for temporary core inspection selection."""
+        files = []
+        for reference in references:
+            if not isinstance(reference, _Reference) or reference._project is not self or not reference.is_active:
+                raise ValueError("Inspection selection requires active references from this project")
+            files.append(reference._file)
+        return tuple(files)
 
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()
