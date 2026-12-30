@@ -87,7 +87,9 @@ def load_external_plugins(context: RunContext | None = None) -> None:
             else:
                 logger.debug("Plugin loading or registration failed", exc_info=True)
                 context.diagnostics.emit(
-                    "simplhdl.plugin_registration", message=f"Failed to load or register plugin {plugin.name}: {e}"
+                    "simplhdl.plugin_registration",
+                    message=f"Failed to load or register plugin {plugin.name}: {e}",
+                    cause=e,
                 )
                 context.check_diagnostics()
 

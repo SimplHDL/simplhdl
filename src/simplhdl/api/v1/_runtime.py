@@ -1,12 +1,55 @@
-"""Temporary checks for capabilities not yet implemented in the v1 lifecycle."""
+"""Provisional run-scoped plugin configuration loading."""
 
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+from copy import deepcopy
+from pathlib import Path
 
-from ...project.project import ProjectError
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib
+
+from . import DiagnosticFailure, RunContext
 
 
-def require_unconfigured_v1() -> None:
-    if os.getenv("SIMPLHDL_CONFIG"):
-        raise ProjectError("API v1 plugin configuration is not implemented; cannot use SIMPLHDL_CONFIG yet")
+@contextmanager
+def plugin_errors(context: RunContext):
+    """Report unexpected exceptions at a v1 plugin boundary without losing their tracebacks."""
+    try:
+        yield
+    except DiagnosticFailure:
+        raise
+    except Exception as exc:
+        if not any(item.cause is exc for item in context.diagnostics.diagnostics):
+            context.diagnostics.emit("simplhdl.plugin_error", message=f"Unexpected plugin failure: {exc}", cause=exc)
+        raise DiagnosticFailure from exc
+
+
+def plugin_config(context: RunContext, role: str, name: str) -> dict[str, object]:
+    """Load once, then return the requested role/name section detached from other hooks."""
+    if context._plugin_config is None:
+        path = os.getenv("SIMPLHDL_CONFIG")
+        try:
+            if path:
+                with Path(path).open("rb") as stream:
+                    config = tomllib.load(stream)
+            else:
+                config = {}
+            plugins = config.get("plugins", {})
+            if not isinstance(plugins, dict):
+                raise TypeError("[plugins] must be a table")
+            for plugin_role, group in plugins.items():
+                if plugin_role not in ("parser", "generator", "flow") or not isinstance(group, dict):
+                    raise ValueError(f"Invalid plugins role table: {plugin_role}")
+                if any(not isinstance(section, dict) for section in group.values()):
+                    raise ValueError(f"Plugin sections in plugins.{plugin_role} must be tables")
+            context._plugin_config = plugins
+        except (OSError, TypeError, ValueError) as exc:
+            context.diagnostics.emit(
+                "simplhdl.invalid_plugin_config", message=f"Cannot load plugin configuration: {exc}"
+            )
+            raise DiagnosticFailure from exc
+    return deepcopy(context._plugin_config.get(role, {}).get(name, {}))
