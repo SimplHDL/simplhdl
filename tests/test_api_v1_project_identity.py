@@ -65,12 +65,15 @@ def test_parser_part_and_top_levels_are_shared_with_generator_and_flow(tmp_path,
 def test_part_and_top_levels_reject_writes_outside_edits_and_detach_collections(tmp_path, monkeypatch):
     observed = []
 
+    class TopName(str):
+        pass
+
     class TestParser(Parser):
         def recognize(self, context, config, requested):
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            tops = ["original"]
+            tops = [TopName("original")]
             with project.edit():
                 project.part = "part-a"
                 project.top_levels = tops
@@ -83,6 +86,7 @@ def test_part_and_top_levels_reject_writes_outside_edits_and_detach_collections(
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
+            assert type(project.top_levels[0]) is str
             observed.append((project.part, list(project.top_levels)))
             with project.edit():
                 tops = project.top_levels
@@ -194,3 +198,38 @@ def test_legacy_collection_cannot_bypass_v1_edit_guard(tmp_path, monkeypatch):
 
     run_plugins(tmp_path, monkeypatch, LegacyParser, TestGenerator, TestFlow)
     assert observed == ["top"]
+
+
+def test_legacy_nested_collection_with_unsafe_copy_is_not_exposed(tmp_path, monkeypatch):
+    observed = []
+
+    class UnsafeList(list):
+        def __deepcopy__(self, memo):
+            return self
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defaultDesign.toplevels = [UnsafeList(["top"])]
+            return Fileset("legacy")
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            with pytest.raises(ProjectError, match="safely detach"):
+                project.top_levels
+            with project.edit():
+                with pytest.raises(ProjectError, match="safely detach"):
+                    project.top_levels = [UnsafeList(["new-top"])]
+                project.top_levels = ["safe-top"]
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.extend(project.top_levels)
+
+    run_plugins(tmp_path, monkeypatch, LegacyParser, TestGenerator, TestFlow)
+    assert observed == ["safe-top"]

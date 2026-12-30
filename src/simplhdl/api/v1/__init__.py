@@ -1220,7 +1220,9 @@ class Project:
 
     The part and top_levels attributes use the shared model's device part and default design top levels. Assignments
     require an edit; top_levels is detached on assignment and read, so changes to a retrieved collection must be
-    reassigned inside an edit. Their exact value representations remain provisional.
+    reassigned inside an edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other
+    values use the same provisional safe detachment rules as settings; unsupported values are rejected rather than
+    exposing a mutable alias. Their exact value representations remain provisional.
 
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
