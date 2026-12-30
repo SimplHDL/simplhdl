@@ -10,6 +10,7 @@ from xml.etree.ElementTree import Element, parse
 from zipfile import ZipFile
 
 from simplhdl import Fileset
+from simplhdl.api.v1 import Generator as V1Generator
 from simplhdl.plugin import (
     FlowBase,
     FlowCategory,
@@ -29,6 +30,7 @@ from simplhdl.project.files import (
     QuartusQsysZipFile,
     SdcFile,
     SystemVerilogFile,
+    UnknownFile,
     UsedIn,
     VerilogFile,
     VhdlFile,
@@ -137,7 +139,7 @@ class Spd:
         return filesets
 
 
-class QuartusGenerator(GeneratorBase):
+class _LegacyQuartusGenerator(GeneratorBase):
     supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
 
     @staticmethod
@@ -239,6 +241,224 @@ class QuartusGenerator(GeneratorBase):
             parse_file(file, flow, self.project.defaultDesign.defaultLibrary)
             # register the file as seen
             seen[fileid] = file
+
+
+def _qsys_related(source):
+    names = re.findall(
+        r'<ipxact:value>(.*?\.ip)</ipxact:value>|<parameter name="logicalView">(.*?\.ip)</parameter>',
+        source.read_text(),
+    )
+    related = []
+    for first, second in names:
+        relative = Path(first or second)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise GeneratorError(f"Unsafe Qsys IP reference: {relative}")
+        if not (source.parent / relative).is_file():
+            raise GeneratorError(f"Missing Qsys IP reference: {relative}")
+        if relative not in related:
+            related.append(relative)
+    return related
+
+
+def _spd_state(path):
+    if not path.is_file():
+        return None
+    info = path.stat()
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, path.read_bytes()
+
+
+class QuartusGenerator(V1Generator):
+    # Used only by the temporary legacy inspection/MCP adapters, never to gate v1 execution.
+    supported_file_types = (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)
+    inspection_input_type = ("quartusipfile", "quartusipzipfile", "quartusqsysfile", "quartusqsyszipfile")
+
+    @staticmethod
+    def inspection_applies(flow):
+        """Describe IP staging applicability without constructing a Generator."""
+        return "simulation" in flow.categories or ("implementation" in flow.categories and "quartus" in flow.tools)
+
+    @staticmethod
+    def accepts_inspection_input(file, flow):
+        """Select inputs for the legacy inspection adapter until v1 inspection is migrated."""
+        # A plugin-defined specialization may use an unknown legacy wrapper.
+        if isinstance(file, UnknownFile):
+            return True
+        if not isinstance(file, (QuartusIpFile, QuartusIpZipFile, QuartusQsysFile, QuartusQsysZipFile)):
+            return False
+        if flow.category == FlowCategory.SIMULATION:
+            return UsedIn.SIMULATION in file.usedin
+        if flow.category == FlowCategory.IMPLEMENTATION:
+            return FlowTools.QUARTUS in flow.tools and UsedIn.IMPLEMENTATION in file.usedin
+        return False
+
+    def run(self, context, config, project, flow, generator_dir):
+        simulation = "simulation" in flow.categories
+        implementation = "implementation" in flow.categories and "quartus" in flow.tools
+        if not simulation and not implementation:
+            return
+        usages = [name for name, enabled in (("simulation", simulation), ("implementation", implementation)) if enabled]
+        supported = ("quartusipzipfile", "quartusqsyszipfile", "quartusipfile", "quartusqsysfile")
+        references = []
+        for reference in project.files(usage=usages):
+            if reference.file_type is None:
+                continue
+            kind = next((name for name in supported if context.file_types.is_kind_of(reference.file_type, name)), None)
+            if kind is not None:
+                references.append((reference, kind))
+        if not references:
+            return
+        from .staging import (
+            anchor_output_root,
+            prepare_tool_workdir,
+            record_simulation_spd_choice,
+            record_tool_outputs,
+            simulation_spd_choice,
+            stage_ip,
+            stage_qsys,
+            stage_zip,
+        )
+
+        selected_root = getattr(context.cli.args, "outputdir", None)
+        generator_dir = anchor_output_root(generator_dir, selected_root)
+        source_paths = {reference.path.resolve() for reference in project.files(view="source")}
+        staged = []
+        for reference, kind in references:
+            simulate_reference = simulation and "simulation" in reference.usage
+            implement_reference = implementation and "implementation" in reference.usage
+            output_type = None
+            if kind == "quartusipzipfile":
+                path, changed = stage_zip(reference.path, generator_dir / "ips", forbidden=source_paths)
+                output_type = "quartusipfile"
+                related = []
+            elif kind == "quartusqsyszipfile":
+                directory = generator_dir / "qsys" / reference.path.with_suffix("").stem
+                path, changed = stage_zip(reference.path, directory, forbidden=source_paths)
+                output_type = "quartusqsysfile"
+                related = _qsys_related(path)
+            elif kind == "quartusipfile":
+                path, changed = stage_ip(reference.path, generator_dir / "ips", forbidden=source_paths)
+                related = []
+            else:
+                source = reference.path
+                related = _qsys_related(source)
+                path, changed = stage_qsys(
+                    source,
+                    generator_dir / "qsys",
+                    selected_roots=() if selected_root is None else (Path(selected_root),),
+                    related=related,
+                    forbidden=source_paths,
+                )
+                for relative in related:
+                    if not (path.parent / relative).is_file():
+                        raise GeneratorError(f"Qsys related input is unavailable in staged copy: {relative}")
+            simulation_files = []
+            if simulate_reference:
+                owner = path.parent / f".{reference.path.name}.owner.json"
+                for ip in [path, *(path.parent / relative for relative in related)]:
+                    workdir, work_owner = prepare_tool_workdir(
+                        reference.path, ip, owner, generator_dir, forbidden=source_paths
+                    )
+                    locations = {
+                        "staged": ip.parent / ip.stem / f"{ip.stem}.spd",
+                        "workdir": workdir / ip.stem / f"{ip.stem}.spd",
+                    }
+                    preferred = simulation_spd_choice(work_owner, reference.path) or "staged"
+                    spd_file = locations[preferred]
+                    if not spd_file.is_file():
+                        preferred = "workdir" if preferred == "staged" else "staged"
+                        spd_file = locations[preferred]
+                    if changed or not spd_file.is_file():
+                        before = {name: _spd_state(location) for name, location in locations.items()}
+                        command = ["qsys-generate", "--simulation=VERILOG"]
+                        if related:
+                            command.append(f"--search-path={path.parent},$")
+                        sh([*command, str(ip)], cwd=workdir)
+                        record_tool_outputs(work_owner, reference.path, source_paths)
+                        record_tool_outputs(owner, reference.path, source_paths)
+                        updated = [
+                            name
+                            for name, location in locations.items()
+                            if _spd_state(location) is not None and _spd_state(location) != before[name]
+                        ]
+                        if updated:
+                            preferred = updated[0]
+                            spd_file = locations[preferred]
+                        record_simulation_spd_choice(work_owner, reference.path, preferred)
+                    declared_simulators = set()
+                    compatible_simulator = False
+                    names = {
+                        "questasim": "modelsim",
+                        "modelsim": "modelsim",
+                        "rivierapro": "riviera",
+                        "vcs": "vcs",
+                        "ncsim": "ncsim",
+                    }
+                    for element in parse(spd_file).getroot():
+                        if element.tag != "file":
+                            continue
+                        attrs = element.attrib
+                        simulators = re.split(r"\s*,\s*", attrs.get("simulator", ""))
+                        if attrs.get("simulator"):
+                            declared_simulators.update(simulators)
+                            if not any(names.get(tool) in simulators for tool in flow.tools):
+                                continue
+                            compatible_simulator = True
+                        filepath = Path(attrs["path"])
+                        if not filepath.is_absolute():
+                            filepath = spd_file.parent / filepath
+                        fileclass = FILETYPE_MAP.get(attrs["type"])
+                        simulation_files.append(
+                            (
+                                filepath.absolute(),
+                                fileclass.__name__.lower() if fileclass else None,
+                                attrs.get("library"),
+                            )
+                        )
+                    if declared_simulators and not compatible_simulator:
+                        raise GeneratorError(f"Encrypted IP {ip} does not support {', '.join(sorted(flow.tools))}")
+            staged.append((reference, path, related, output_type, simulation_files, implement_reference))
+        with project.edit():
+            for reference, path, related, output_type, simulation_files, implement_reference in staged:
+                if output_type is None:
+                    project.relocate_file(reference, path=path)
+                else:
+                    reference = project.add_generated_file(
+                        path,
+                        fileset=reference.fileset,
+                        file_type=output_type,
+                        replaces=reference,
+                        inputs=[reference],
+                        library=reference.library,
+                        usage=reference.usage,
+                        properties={
+                            key: value
+                            for key, value in reference.properties.items()
+                            if key in context.file_types.defaults(output_type)
+                        },
+                    )
+                if related and implement_reference:
+                    related_set = project.add_fileset(f"{path}.related", library=reference.library)
+                    reference.fileset.depends_on(related_set)
+                    for relative in related:
+                        project.add_generated_file(
+                            path.parent / relative,
+                            fileset=related_set,
+                            file_type="quartusipfile",
+                            inputs=[reference],
+                            usage="implementation",
+                        )
+                if simulation_files:
+                    simulation_set = project.add_fileset(f"{path}.simulation", library=reference.library)
+                    reference.fileset.depends_on(simulation_set)
+                for filepath, file_type, library in simulation_files:
+                    project.add_generated_file(
+                        filepath,
+                        fileset=simulation_set,
+                        file_type=file_type,
+                        inputs=[reference],
+                        library=library,
+                        usage="simulation",
+                    )
 
 
 def get_list_of_ipfiles(filename: QuartusQsysFile) -> list[File]:

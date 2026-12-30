@@ -7,13 +7,12 @@ from argparse import Namespace
 
 import pytest
 
-from simplhdl.plugin.flow import FlowCategory, FlowTools
+from simplhdl.plugin.flow import FlowCategory
 from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.project.files import (
     File,
     FileFactory,
     Jinja2File,
-    QuartusIpFile,
     QuartusQsfFile,
     SystemVerilogFile,
     UnknownFile,
@@ -78,17 +77,43 @@ def test_generator_priority_overrides(monkeypatch, tmp_path):
     assert [name for name, _, _ in GeneratorFactory.get_ordered_generators()] == ["early", "normal"]
 
 
-def test_quartus_copy_retains_source_provenance(fileset, project, tmp_path):
+def test_quartus_copy_retains_source_provenance(tmp_path, monkeypatch):
+    from importlib.metadata import EntryPoint
+
+    from simplhdl.__main__ import main
+    from simplhdl.api.v1 import Flow, FlowInfo
+    from simplhdl.plugin.flow import FlowFactory
+    from simplhdl.plugin.parser import ParserFactory
+    from simplhdl.project.project import Project as CoreProject
+    from simplhdl_parser.simplhdlparser import SimplHdlParser
+
     source_path = tmp_path / "core.ip"
     source_path.write_text("ip contents")
-    original = QuartusIpFile(source_path)
-    fileset.add_file(original)
-    generator = QuartusGenerator("quartus_generator", Namespace(), project, tmp_path / "build")
-    flow = Namespace(category=FlowCategory.IMPLEMENTATION, tools={FlowTools.QUARTUS})
-    generator.run(flow)
-    assert original.generated
-    assert original.parent_file.path == source_path
-    assert original.path == tmp_path / "build" / "ips" / "core.ip"
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip]\n")
+    observed = []
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(
+                ([file.path for file in project.files(view="source")], [file.path for file in project.files()])
+            )
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert observed == [([source_path], [tmp_path / "build/inspect/quartus_generator/ips/core.ip"])]
+    assert source_path.read_text() == "ip contents"
 
 
 def test_vivado_ip_expansion_retains_source_provenance(fileset, project, tmp_path, monkeypatch):

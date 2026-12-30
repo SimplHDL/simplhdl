@@ -186,14 +186,18 @@ def inspection_selection(
                     try:
                         if file_types is None:
                             raise ValueError("File type registry is unavailable")
-                        file_types.get(input_type)
+                        input_types = (input_type,) if isinstance(input_type, str) else tuple(input_type)
+                        if not input_types or not all(isinstance(item, str) for item in input_types):
+                            raise ValueError("Invalid inspection input types")
+                        for item in input_types:
+                            file_types.get(item)
                         matches = []
                         for file in ordered:
                             name = getattr(file, "_v1_file_type", type(file).__name__.lower())
                             if name is None or (isinstance(file, UnknownFile) and name == "unknownfile"):
                                 continue
                             file_types.get(name)
-                            if file_types.is_kind_of(name, input_type):
+                            if any(file_types.is_kind_of(name, item) for item in input_types):
                                 matches.append(file)
                     except Exception:
                         incomplete(generator, "has an unusable inspection type hint")

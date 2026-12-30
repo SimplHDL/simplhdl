@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import json
 import logging
+import os
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -405,6 +406,239 @@ def test_v1_flow_info_option_uses_general_project_inspector(tmp_path, monkeypatc
     assert (output / "simulate/files.png").is_file()
     assert (output / "simulate/filesets.png").is_file()
     assert seen == [True]
+
+
+@pytest.mark.parametrize("tool, included", [("quartus", True), ("vivado", False)])
+def test_v1_quartus_static_inspection_hint_handles_specialized_ip(tmp_path, monkeypatch, capsys, tool, included):
+    from simplhdl.api.v1 import FileType
+    from simplhdl_quartus.spd import QuartusGenerator
+
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "custom.source"
+    other = tmp_path / "timing.xdc"
+    spec.write_text("")
+    source.write_text("")
+    other.write_text("")
+
+    class TestParser(Parser):
+        @classmethod
+        def register_file_types(cls, registry):
+            registry.register(FileType("custom.ip", parents=["quartusipfile"]))
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="custom.ip", usage="implementation")
+                fileset.add_file(other)
+
+    class ProbeFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, tools={tool}, build_dir=build_dir)
+
+        @staticmethod
+        def inspection_files(context, config, project, info):
+            return ()
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the Flow")
+
+    def no_construction(self):
+        raise AssertionError("inspection without generation must not construct Generators")
+
+    monkeypatch.setattr(QuartusGenerator, "__init__", no_construction, raising=False)
+    classes = {"parser": TestParser, "quartus_generator": QuartusGenerator, "probe": ProbeFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", "--flow", "probe", "--files"],
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert (str(source) in output) is included
+    assert str(other) not in output
+
+
+@pytest.mark.parametrize("view,graph_name", [("--files", "files.png"), ("--filesets", "filesets.png")])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_info_graph_refuses_to_overwrite_declared_source(tmp_path, monkeypatch, capsys, view, graph_name, alias):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    output = tmp_path / "build"
+    graph = output / "info" / graph_name
+    graph.parent.mkdir(parents=True)
+    source = graph if alias == "direct" else tmp_path / "declared.png"
+    source.write_text("protected source")
+    if alias == "symlink":
+        graph.symlink_to(source)
+    elif alias == "hardlink":
+        os.link(source, graph)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "info", view])
+
+    assert main() == 1
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert source.read_text() == "protected source"
+    assert graph.read_text() == "protected source"
+    if graph_name == "filesets.png":
+        assert not (output / "info" / "files.png").exists()
+
+
+@pytest.mark.parametrize("kind", ["replaced-source", "relocated-active"])
+def test_info_graph_protects_source_and_active_views(tmp_path, monkeypatch, capsys, kind):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    output = tmp_path / "build"
+    graph = output / "info/files.png"
+    graph.parent.mkdir(parents=True)
+    graph.write_text("protected graph path")
+    source = graph if kind == "replaced-source" else tmp_path / "original.txt"
+    if source != graph:
+        source.write_text("original source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            original = project.files()[0]
+            with project.edit():
+                if kind == "replaced-source":
+                    project.add_generated_file(
+                        generator_dir / "replacement.sv", fileset=original.fileset, file_type=None, replaces=original
+                    )
+                else:
+                    project.relocate_file(original, path=graph)
+
+    classes = {"parser": TestParser, "generator": TestGenerator}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "info", "--files", "--generate"]
+    )
+
+    assert main() == 1
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert graph.read_text() == "protected graph path"
+    if source != graph:
+        assert source.read_text() == "original source"
+
+
+@pytest.mark.parametrize("case", ["symlink-root", "search-directory", "unrelated-file"])
+def test_info_graph_allows_safe_output_locations(tmp_path, monkeypatch, case):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "source.sv"
+    source.write_text("module top; endmodule\n")
+    search = tmp_path / "search"
+    search.mkdir()
+    if case == "symlink-root":
+        actual = tmp_path / "actual-build"
+        actual.mkdir()
+        output = tmp_path / "build-link"
+        output.symlink_to(actual, target_is_directory=True)
+    elif case == "search-directory":
+        output = search / "build"
+    else:
+        output = tmp_path / "build"
+        existing = output / "info/files.png"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("unrelated previous output")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                if case == "search-directory":
+                    fileset.add_file(search, file_type="hdlsearchpath")
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "info", "--files"])
+
+    assert main() is None
+    assert (output / "info/files.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert source.read_text() == "module top; endmodule\n"
+
+
+def test_v1_flow_info_graph_preflights_all_outputs(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    output = tmp_path / "build"
+    source = output / "simulate/filesets.png"
+    source.parent.mkdir(parents=True)
+    source.write_text("protected source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--info", action="store_true")
+
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
+            assert context.cli.args.info
+            Inspector(project).print_info(info.build_dir)
+
+    classes = {"parser": TestParser, "simulate": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulate", "--info"])
+
+    assert main() == 1
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert source.read_text() == "protected source"
+    assert not (output / "simulate/files.png").exists()
 
 
 def test_inspection_distinguishes_same_name_filesets_and_compilation_contexts(tmp_path, monkeypatch, capsys):

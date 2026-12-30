@@ -45,8 +45,7 @@ class Info(Flow):
         inspector = Inspector(self.model, files=getattr(self, "selected", None), console=self.console)
         inspector.print_source_view(force=self.args.generate)
         inspector.print_filesets()
-        inspector.graph_files(self.builddir)
-        inspector.graph_filesets(self.builddir)
+        inspector.graphs(self.builddir)
 
     def print_hooks(self) -> None:
         Inspector(self.model, files=(), console=self.console).print_hooks()

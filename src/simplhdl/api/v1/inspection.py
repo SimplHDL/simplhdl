@@ -6,6 +6,7 @@ It renders shared Filesets once and constructs plotting graphs locally without m
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -118,8 +119,7 @@ class Inspector:
         self.print_source_view(force=force_source)
         self.print_filesets()
         if output_dir is not None:
-            self.graph_files(output_dir)
-            self.graph_filesets(output_dir)
+            self.graphs(output_dir)
 
     def ordering(self) -> Sequence[tuple[FileReference, FileReference]]:
         """Return selected ordering pairs, including constraints from equivalent declarations."""
@@ -159,6 +159,7 @@ class Inspector:
 
     def graph_files(self, output_dir: str | Path) -> None:
         """Write a graph of the selected active references and their selected dependencies."""
+        self._check_graph_destinations(output_dir, ("files.png",))
         import matplotlib
         import matplotlib.pyplot as plt
 
@@ -193,6 +194,7 @@ class Inspector:
 
     def graph_filesets(self, output_dir: str | Path) -> None:
         """Write a graph of Fileset dependencies without modifying the shared model."""
+        self._check_graph_destinations(output_dir, ("filesets.png",))
         import matplotlib.pyplot as plt
 
         filesets = self.project.filesets()
@@ -213,3 +215,24 @@ class Inspector:
         output.mkdir(parents=True, exist_ok=True)
         fig.savefig(output / "filesets.png", format="PNG")
         plt.close(fig)
+
+    def graphs(self, output_dir: str | Path) -> None:
+        """Write both graphs after checking their destinations against project inputs."""
+        self._check_graph_destinations(output_dir, ("files.png", "filesets.png"))
+        self.graph_files(output_dir)
+        self.graph_filesets(output_dir)
+
+    def _check_graph_destinations(self, output_dir: str | Path, names: tuple[str, ...]) -> None:
+        references = [file for view in ("source", "active") for file in self.project.files(view=view)]
+        for name in names:
+            destination = Path(output_dir) / name
+            for reference in references:
+                source = reference.path
+                same = destination.resolve() == source.resolve()
+                if not same:
+                    try:
+                        same = os.path.samefile(destination, source)
+                    except FileNotFoundError:
+                        pass
+                if same:
+                    raise ValueError(f"Graph output '{destination}' would overwrite a project input '{source}'")
