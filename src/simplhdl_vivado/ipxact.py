@@ -255,7 +255,7 @@ class VivadoGenerator(Generator, LegacyVivadoGenerator):
     def __init__(self):
         pass
 
-    def inspection_accepts_file(self, file, flow):
+    def accepts_inspection_input(self, file, flow):
         if not isinstance(file, (VivadoXciFile, VivadoXcixFile)):
             return False
         if flow.category == FlowCategory.SIMULATION:

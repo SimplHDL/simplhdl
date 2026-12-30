@@ -326,7 +326,9 @@ def _inspection_selection_declared(project: Project) -> bool:
     flow = getattr(project, "_inspection_flow", None)
     return flow is None or (
         flow.supported_file_types is not None
-        and all(generator.supported_file_types is not None for generator in project._inspection_generators)
+        and all(
+            getattr(generator, "supported_file_types", None) is not None for generator in project._inspection_generators
+        )
     )
 
 
