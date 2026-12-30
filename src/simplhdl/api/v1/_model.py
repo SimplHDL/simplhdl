@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import MutableMapping
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from types import MappingProxyType
 
@@ -296,6 +297,24 @@ class ProjectView(Project):
     @property
     def name(self):
         return self._core.name
+
+    @property
+    def part(self):
+        return self._core.part
+
+    @part.setter
+    def part(self, value):
+        self._require_edit()
+        self._core.part = value
+
+    @property
+    def top_levels(self):
+        return deepcopy(list(self._core.defaultDesign.toplevels))
+
+    @top_levels.setter
+    def top_levels(self, value):
+        self._require_edit()
+        self._core.defaultDesign.toplevels = deepcopy(value if isinstance(value, str) else list(value))
 
     @property
     def defines(self):
