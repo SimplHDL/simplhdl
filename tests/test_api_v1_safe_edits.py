@@ -470,6 +470,40 @@ def test_generator_worker_threads_share_one_outer_edit_allowance(tmp_path, monke
     assert outcomes == ["rejected"]
 
 
+@pytest.mark.xfail(strict=True, reason="Generator execution is not yet associated with worker-thread edits")
+def test_generator_worker_edit_uses_deferred_validation_mode(tmp_path, monkeypatch):
+    results = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            def worker():
+                with project.edit() as edit:
+                    project.defines["ready"] = True
+                results.append(edit.result)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(worker).result(timeout=5)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert project.defines["ready"] is True
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--defer-model-validation"] + sys.argv[1:])
+    assert main() is None
+    assert results == [None]
+
+
 def test_compile_plan_result_excludes_another_workers_diagnostic(tmp_path, monkeypatch):
     validating, reported = Event(), Event()
     results = []
