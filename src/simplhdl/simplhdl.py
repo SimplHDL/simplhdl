@@ -12,7 +12,7 @@ from .api.v1 import FlowInfo, RunContext
 from .api.v1 import Generator as V1Generator
 from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
-from .api.v1._runtime import plugin_config
+from .api.v1._runtime import plugin_config, plugin_errors
 from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools
 from .plugin.generator import GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
@@ -39,7 +39,9 @@ class Simplhdl:
         self.project_view = ProjectView(project, self.context)
         parser, spec_path, parser_name = ParserFactory.select_for_run(filename, self.context)
         if isinstance(parser, V1Parser):
-            parser.parse(self.context, plugin_config(self.context, "parser", parser_name), self.project_view, spec_path)
+            config = plugin_config(self.context, "parser", parser_name)
+            with plugin_errors(self.context):
+                parser.parse(self.context, config, self.project_view, spec_path)
             self.context.check_diagnostics()
             self.project_view.check_healthy()
         else:
@@ -72,7 +74,7 @@ class Simplhdl:
                     if target not in FlowFactory.get_flows() or target in ("info", "run"):
                         raise FlowError(f"Unknown inspection flow '{target}'")
                     try:
-                        target_args = parse_arguments([target])
+                        target_args = parse_arguments([target], context=self.context)
                     except SystemExit as exc:
                         raise FlowError(f"Cannot inspect flow '{target}' without required options") from exc
                     target_args.projectspec = self.args.projectspec
@@ -120,13 +122,9 @@ class Simplhdl:
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
         previous_edits = self.project_view.validated_edits
-        generator.run(
-            self.context,
-            plugin_config(self.context, "generator", generator.name),
-            self.project_view,
-            info,
-            generator_dir,
-        )
+        config = plugin_config(self.context, "generator", generator.name)
+        with plugin_errors(self.context):
+            generator.run(self.context, config, self.project_view, info, generator_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
         if previous_edits == self.project_view.validated_edits:
@@ -134,11 +132,12 @@ class Simplhdl:
             self.context.check_diagnostics()
 
     def run_v1_flow(self, flow_class, project, builddir):
-        flow = flow_class()
+        with plugin_errors(self.context):
+            flow = flow_class()
         builddir.mkdir(parents=True, exist_ok=True)
-        info = flow.describe(
-            self.context, plugin_config(self.context, "flow", self.args.flow), self.project_view, builddir
-        )
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            info = flow.describe(self.context, config, self.project_view, builddir)
         self.context.check_diagnostics()
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
@@ -172,6 +171,8 @@ class Simplhdl:
                     generator.run(legacy_flow)
                 project.elaborate()
                 project.validate()
-        flow.run(self.context, plugin_config(self.context, "flow", self.args.flow), self.project_view, info)
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            flow.run(self.context, config, self.project_view, info)
         self.context.check_diagnostics()
         self.project_view.check_healthy()

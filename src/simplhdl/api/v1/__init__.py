@@ -83,8 +83,8 @@ class CliArguments:
 
         Explicit values such as zero, False, an empty string, and None remain values; an argument-parser default is not
         an explicitly supplied value. Repeated options return the argument parser's final parsed value, respecting its
-        action, such as append or count. Asking for an unknown destination name is a plugin error, not an absent
-        candidate.
+        action, such as append or count. An optional positional argument is explicit only when it consumes an argument.
+        Asking for an unknown destination name is a plugin error, not an absent candidate.
 
         Args:
             name: Argument-parser destination name identifying the CLI option.
@@ -235,8 +235,9 @@ class OptionResolver:
         that did not supply the option; falsey values and None remain present candidates. A converter runs before the
         validator for CLI, environment, and TOML candidates when supplied. The plugin default is already in its final
         type and is validated without conversion. Signal expected invalid input by raising InvalidOptionValue; other
-        exceptions surface as plugin failures. Resolution stops at the first valid candidate; unused lower-priority
-        values and defaults are not validated.
+        exceptions are reported as plugin failures and re-raised with their tracebacks. The run cannot continue even if
+        a plugin catches one. Resolution stops at the first valid candidate; unused lower-priority values and defaults
+        are not validated.
 
         An invalid explicit CLI value is an error and does not fall back. Invalid environment or TOML values produce
         a warning and cause the next lower-priority source to be tried. If no valid candidate remains, a required
@@ -276,7 +277,9 @@ class OptionResolver:
                     validate(value)
             except InvalidOptionValue as exc:
                 if source == "default":
-                    raise InvalidPluginDefaultError(name) from exc
+                    error = InvalidPluginDefaultError(name)
+                    self.reporter.emit("simplhdl.plugin_error", message=str(error), cause=error)
+                    raise error from exc
                 label: object = getattr(labels, source, None) if labels is not None else None
                 if source == "toml" and label is not None:
                     label = ".".join(repr(part) for part in cast(Sequence[str], label))
@@ -288,6 +291,11 @@ class OptionResolver:
                 if diagnostic.severity in ("error", "fatal"):
                     return OptionResolution(None, None, is_set=False, diagnostics=diagnostics)
                 continue
+            except DiagnosticFailure:
+                raise
+            except Exception as exc:
+                self.reporter.emit("simplhdl.plugin_error", message=f"Unexpected plugin failure: {exc}", cause=exc)
+                raise
             return OptionResolution(value, source, is_set=True, diagnostics=diagnostics)
         if required:
             diagnostics.append(
@@ -364,6 +372,7 @@ class Diagnostic:
         message: Human-readable explanation.
         locations: Relevant model objects and source locations, when available.
         severity_note: Explanation when a requested demotion was refused, if applicable.
+        cause: Original exception for a plugin failure, including its traceback, when available. Provisional.
     """
 
     identifier: str
@@ -379,12 +388,14 @@ class Diagnostic:
         locations: Sequence[DiagnosticLocation] = (),
         *,
         severity_note: str | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         self.identifier = identifier
         self.severity = severity
         self.message = message
         self.locations = tuple(locations)
         self.severity_note = severity_note
+        self.cause = cause
 
 
 class DiagnosticLocation:
@@ -486,6 +497,7 @@ class DiagnosticReporter:
         locations: Sequence[DiagnosticLocation] = (),
         severity: str | None = None,
         allow_error_demotion: bool = False,
+        cause: BaseException | None = None,
     ) -> Diagnostic:
         """Report a registered diagnostic.
 
@@ -500,6 +512,7 @@ class DiagnosticReporter:
             locations: Relevant model objects or source locations, if available.
             severity: Severity for this occurrence before user configuration, or None for the registered default.
             allow_error_demotion: Mark an error occurrence as safe to demote when continuation is possible.
+            cause: Original exception for a failure, if available. This field is provisional.
 
         Returns:
             The structured diagnostic after applying severity configuration.
@@ -530,7 +543,7 @@ class DiagnosticReporter:
         ):
             note = f"cannot demote {base} diagnostic"
             effective = base
-        diagnostic = Diagnostic(identifier, effective, message, locations, severity_note=note)
+        diagnostic = Diagnostic(identifier, effective, message, locations, severity_note=note, cause=cause)
         self._diagnostics.append(diagnostic)
         if effective in ("error", "fatal"):
             self._failed = True

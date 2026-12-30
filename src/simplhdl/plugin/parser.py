@@ -13,7 +13,7 @@ except ImportError:
     import tomli as tomllib  # type: ignore
 
 from ..api.v1 import Parser
-from ..api.v1._runtime import plugin_config
+from ..api.v1._runtime import plugin_config, plugin_errors
 from ..project.fileset import Fileset
 from ..project.project import Project
 
@@ -145,16 +145,20 @@ class ParserFactory:
     def select_for_run(cls, filename, context):
         """Select a parser, retaining the recognized v1 path for its parse hook."""
         for name, parser_class, _ in cls.get_ordered_parsers(include_wip=True):
-            parser = parser_class()
-            if isinstance(parser, Parser):
-                path = parser.recognize(context, plugin_config(context, "parser", name), filename)
+            if issubclass(parser_class, Parser):
+                config = plugin_config(context, "parser", name)
+                with plugin_errors(context):
+                    parser = parser_class()
+                    path = parser.recognize(context, config, filename)
                 context.check_diagnostics()
                 if path is not None:
                     if not isinstance(path, Path) or not path.is_absolute():
                         raise ParserError("A v1 parser must recognize an absolute Path")
                     return parser, path, name
-            elif parser.is_valid_format(filename):
-                return parser, filename, name
+            else:
+                parser = parser_class()
+                if parser.is_valid_format(filename):
+                    return parser, filename, name
         if filename is None:
             raise ParserError("Couldn't find any project specification in current directory")
         raise ParserError(f"Couldn't find Parser for parsing '{filename}'")

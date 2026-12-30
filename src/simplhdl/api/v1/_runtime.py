@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -12,6 +13,19 @@ except ImportError:
     import tomli as tomllib
 
 from . import DiagnosticFailure, RunContext
+
+
+@contextmanager
+def plugin_errors(context: RunContext):
+    """Report unexpected exceptions at a v1 plugin boundary without losing their tracebacks."""
+    try:
+        yield
+    except DiagnosticFailure:
+        raise
+    except Exception as exc:
+        if not any(item.cause is exc for item in context.diagnostics.diagnostics):
+            context.diagnostics.emit("simplhdl.plugin_error", message=f"Unexpected plugin failure: {exc}", cause=exc)
+        raise DiagnosticFailure from exc
 
 
 def plugin_config(context: RunContext, role: str, name: str) -> dict[str, object]:
