@@ -802,6 +802,15 @@ class FileReference:
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
+    def dependencies(self) -> Sequence[FileReference]:
+        """Direct active ordering predecessors; inactive references cannot be queried.
+
+        This is a snapshot of model edges, not a filtered or validated compile plan. Some predecessors may be absent
+        from a particular file selection, including selections that collapse equivalent references.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
     def is_active(self) -> bool:
         """Whether this reference is currently active in the Project Model.
 
@@ -834,6 +843,11 @@ class Fileset:
     library: str | None
 
     def __init__(self) -> None:
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @property
+    def dependencies(self) -> Sequence[Fileset]:
+        """Direct Fileset dependencies as a snapshot, without exposing model graphs."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def depends_on(self, other: Fileset, *, source_location: SourceLocation | None = None) -> None:
@@ -1311,6 +1325,10 @@ class Project:
         Returns:
             A context manager yielding an edit session for grouped, exclusive model edits.
         """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def filesets(self) -> Sequence[Fileset]:
+        """Return each project Fileset once, in hierarchy order, including empty Filesets."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     def add_fileset(

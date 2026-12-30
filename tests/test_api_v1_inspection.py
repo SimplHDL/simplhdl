@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import sys
+from importlib.metadata import EntryPoint
+from pathlib import Path
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import UNSET, Flow, FlowInfo, Generator, Parser
+from simplhdl.plugin.flow import FlowBase, FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserFactory
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("generate", [False, True])
+def test_info_inspects_v1_flow_with_normal_context_without_running_it(
+    tmp_path, monkeypatch, capsys, named_target, generate
+):
+    spec = tmp_path / "project.spec"
+    source = tmp_path / "source.txt"
+    spec.write_text("")
+    source.write_text("source")
+    work = tmp_path / "work"
+    work.mkdir()
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+                if named_target:
+                    arguments = ["--flow", "test", "--files"] + (["-g"] if generate else [])
+                    project.add_target("inspect", flow="info", args=arguments, cwd=work)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            seen.append(("generate", context.cli.args.flow, context.cli.args.count, flow.categories, Path.cwd()))
+
+    class TestFlow(Flow):
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--count", type=int, default=7)
+
+        def describe(self, context, config, project, build_dir):
+            seen.append(
+                ("describe", context.cli.args.flow, context.cli.args.count, context.cli.explicit("count"), Path.cwd())
+            )
+            assert context.cli.explicit("outputdir") == tmp_path / "build"
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    invocation = ["run", "-t", "inspect"] if named_target else ["info", "--flow", "test", "--files"]
+    if generate and not named_target:
+        invocation.append("-g")
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *invocation])
+
+    assert main() is None
+    cwd = work if named_target else Path.cwd()
+    expected = [("describe", "test", 7, UNSET, cwd)]
+    if generate:
+        expected.append(("generate", "test", 7, frozenset({"simulation"}), cwd))
+    assert seen == expected
+    assert str(source) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("view", ["--files", "--filesets"])
+@pytest.mark.parametrize("legacy_flow", [False, True])
+def test_generated_inspection_distinguishes_source_and_active_references(
+    tmp_path, monkeypatch, capsys, view, legacy_flow
+):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    original = tmp_path / "original.rdl"
+    relocated = tmp_path / "original.ip"
+    original.write_text("")
+    relocated.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(original)
+                fileset.add_file(relocated)
+
+    class TestGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            first, second = project.files()
+            with project.edit():
+                project.add_generated_file(
+                    generator_dir / "replacement.sv", fileset=first.fileset, file_type=None, replaces=first
+                )
+                project.relocate_file(second, path=generator_dir / "staged.ip")
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    flow_args = ["--flow", "legacy"] if legacy_flow else []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", view, "-g", *flow_args],
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    source, active = output.split("ACTIVE FILES:")
+    assert "SOURCE FILES:" in source
+    assert str(original) in source and str(relocated) in source
+    assert "replacement.sv" in active and "staged.ip" in active
+    assert str(original) not in active and str(relocated) not in active
+
+
+def test_info_shows_v1_project_metadata(tmp_path, monkeypatch, capsys):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.part = "example-part"
+                project.top_levels = ["example_top"]
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info"])
+
+    assert main() is None
+    output = capsys.readouterr().out
+    assert "example-part" in output
+    assert "example_top" in output
+
+
+@pytest.mark.parametrize("view", ["--files", "--filesets"])
+@pytest.mark.parametrize("legacy_flow", [False, True])
+def test_info_preserves_declared_symlink_path(tmp_path, monkeypatch, capsys, view, legacy_flow):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "actual.sv"
+    source.write_text("module top; endmodule")
+    declared = tmp_path / "declared.sv"
+    declared.symlink_to(source)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared)
+
+    class LegacyFlow(FlowBase):
+        @classmethod
+        def parse_args(cls, subparsers):
+            subparsers.add_parser("legacy")
+
+        def run(self):
+            raise AssertionError("inspection must not run the inspected Flow")
+
+    classes = {"parser": TestParser, "legacy": LegacyFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    flow_args = ["--flow", "legacy"] if legacy_flow else []
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "info", view, *flow_args]
+    )
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert str(declared) in output
+    assert str(source) not in output
+
+
+def test_info_filesets_visits_shared_diamond_once_and_keeps_model_usable(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    shared_path = tmp_path / "shared.sv"
+    shared_path.write_text("")
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                root = project.add_fileset("root")
+                left = project.add_fileset("left")
+                right = project.add_fileset("right")
+                shared = project.add_fileset("shared")
+                root.depends_on(left)
+                root.depends_on(right)
+                left.depends_on(shared)
+                right.depends_on(shared)
+                shared.add_file(shared_path)
+            observed.append((project, {fs.name: {dep.name for dep in fs.dependencies} for fs in project.filesets()}))
+
+    entries = [EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: TestParser)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    output_dir = tmp_path / "build"
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output_dir), "info", "--filesets"])
+
+    assert main() is None
+    output = capsys.readouterr().out.replace("\n", "")
+    assert output.count(str(shared_path)) == 1
+    assert all(name in output for name in ("root", "left", "right", "shared"))
+    assert (output_dir / "info" / "files.png").is_file()
+    assert (output_dir / "info" / "filesets.png").is_file()
+    project, before = observed[0]
+    assert {fs.name: {dep.name for dep in fs.dependencies} for fs in project.filesets()} == before
+    assert [ref.path for ref in project.files()] == [shared_path]
+    with project.edit():
+        project.update_file(project.files()[0], usage="simulation")
+    assert project.files()[0].usage == {"simulation"}
+
+
+def test_utility_flow_can_inspect_shared_filesets_without_core_graphs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "240")
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "declared.sv"
+    source.symlink_to(tmp_path / "actual.sv")
+    (tmp_path / "actual.sv").write_text("")
+    seen = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                root = project.add_fileset("root")
+                left = project.add_fileset("left")
+                right = project.add_fileset("right")
+                shared = project.add_fileset("shared")
+                root.depends_on(left)
+                root.depends_on(right)
+                left.depends_on(shared)
+                right.depends_on(shared)
+                shared.add_file(source)
+                shared.add_file(tmp_path / "second.sv")
+
+    class UtilityFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
+            filesets = project.filesets()
+            refs = project.files()
+            seen.append(
+                (
+                    {fs.name: {dep.name for dep in fs.dependencies} for fs in filesets},
+                    [f.path for f in refs],
+                    [f.path for f in refs[1].dependencies],
+                )
+            )
+            inspector = Inspector(project)
+            inspector.print_filesets()
+            inspector.graph_files(info.build_dir)
+            inspector.graph_filesets(info.build_dir)
+
+    classes = {"parser": TestParser, "utility": UtilityFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "utility"])
+
+    assert main() is None
+    assert seen == [
+        (
+            {"root": {"left", "right"}, "left": {"shared"}, "right": {"shared"}, "shared": set()},
+            [source, tmp_path / "second.sv"],
+            [source],
+        )
+    ]
+    output = capsys.readouterr().out
+    assert output.count(str(source)) == 1
+    assert all(name in output for name in ("root", "left", "right", "shared"))
+    assert (tmp_path / "build" / "utility" / "files.png").is_file()
+    assert (tmp_path / "build" / "utility" / "filesets.png").is_file()

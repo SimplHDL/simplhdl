@@ -14,7 +14,7 @@ from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
 from .api.v1._runtime import plugin_config, plugin_errors
 from .api.v1._target import Target as V1Target
-from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools
+from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools, inspection_files
 from .plugin.generator import GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
@@ -84,6 +84,8 @@ class Simplhdl:
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
         try:
             if self.args.flow == "info":
+                # The built-in inspection command reads the same public model as v1 plugins.
+                flow.model = self.project_view
                 target = getattr(self.args, "infoflow", None)
                 target_flow = flow
                 if target:
@@ -98,6 +100,16 @@ class Simplhdl:
                     target_args.projectspec = self.args.projectspec
                     target_args.outputdir = self.args.outputdir
                     target_args.verbose = self.args.verbose
+                    target_args.diagnostic_severity = self.args.diagnostic_severity
+                    target_args._simplhdl_explicit.update(
+                        self.args._simplhdl_explicit.intersection(
+                            {"projectspec", "outputdir", "verbose", "diagnostic_severity"}
+                        )
+                    )
+                    target_class = FlowFactory.get_flows()[target]
+                    if issubclass(target_class, V1Flow):
+                        self.inspect_v1_flow(flow, target_class, target_args, project, builddir / target)
+                        return
                     target_flow = FlowFactory.get_flow(target, target_args, project, builddir / target)
                     if target_flow.supported_file_types is None:
                         logger.warning(
@@ -109,6 +121,15 @@ class Simplhdl:
                         target_flow.args, project, target_flow.builddir, context=self.context
                     )
                 )
+                if target:
+                    flow.legacy_selection = lambda: self.project_view._references_for_core_selection(
+                        inspection_files(
+                            project,
+                            flow=target_flow,
+                            generators=flow.generators,
+                            include_generator_inputs=not getattr(self.args, "generate", False),
+                        )
+                    )
                 if getattr(self.args, "generate", False):
                     self.run_generators(target_flow, flow.generators)
             else:
@@ -176,7 +197,7 @@ class Simplhdl:
             self.project_view.validate()
             self.context.check_diagnostics()
 
-    def run_v1_flow(self, flow_class, project, builddir):
+    def describe_v1_flow(self, flow_class, builddir):
         with plugin_errors(self.context):
             flow = flow_class()
         builddir.mkdir(parents=True, exist_ok=True)
@@ -187,6 +208,32 @@ class Simplhdl:
         if not isinstance(info, FlowInfo) or info.build_dir != builddir:
             raise FlowError("A v1 flow must describe the supplied build directory")
         self.project_view.check_healthy()
+        return flow, info
+
+    def inspect_v1_flow(self, inspection, flow_class, target_args, project, builddir):
+        # A Flow description and its Generators receive the same parsed context
+        # as an ordinary invocation, not the inspection command's arguments.
+        original_args, original_cli = self.args, self.context.cli
+        self.args = target_args
+        self.context.cli = CliArguments(target_args)
+        try:
+            _, info = self.describe_v1_flow(flow_class, builddir)
+            if inspection.args.generate:
+                self.run_v1_generators(project, builddir, info)
+        finally:
+            self.args, self.context.cli = original_args, original_cli
+        inspection.run()
+
+    def run_v1_flow(self, flow_class, project, builddir):
+        flow, info = self.describe_v1_flow(flow_class, builddir)
+        self.run_v1_generators(project, builddir, info)
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            flow.run(self.context, config, self.project_view, info)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
+
+    def run_v1_generators(self, project, builddir, info):
         for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
@@ -216,8 +263,3 @@ class Simplhdl:
                     generator.run(legacy_flow)
                 project.elaborate()
                 project.validate()
-        config = plugin_config(self.context, "flow", self.args.flow)
-        with plugin_errors(self.context):
-            flow.run(self.context, config, self.project_view, info)
-        self.context.check_diagnostics()
-        self.project_view.check_healthy()

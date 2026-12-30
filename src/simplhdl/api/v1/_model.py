@@ -18,6 +18,7 @@ from ._target import Target
 from ...project.attributes import Library
 from ...project.files import File, UnknownFile
 from ...project.fileset import Fileset as CoreFileset
+from ...project.fileset import FilesetOrder
 from ...project.project import ProjectCycleError, ProjectError
 
 
@@ -126,6 +127,12 @@ class _Reference(FileReference):
         return getattr(self._file, "_v1_inputs_complete", False)
 
     @property
+    def dependencies(self):
+        file = self._project._active_reference(self)
+        graph = self._project._core.defaultDesign._files
+        return tuple(_Reference(self._project, item) for item in graph.successors(file))
+
+    @property
     def is_active(self):
         return self._file in self._project._core.defaultDesign._files
 
@@ -190,6 +197,7 @@ class _SourceReference(FileReference):
     generated = property(lambda self: False)
     inputs = property(lambda self: None)
     inputs_complete = property(lambda self: False)
+    dependencies = property(lambda self: self._reference.dependencies)
     is_active = property(lambda self: self._reference.is_active)
 
 
@@ -221,6 +229,10 @@ class _Fileset(Fileset):
     def library(self):
         library = self._fileset._library
         return library.name if library is not None else None
+
+    @property
+    def dependencies(self):
+        return tuple(_Fileset(self._project, item) for item in self._fileset.children)
 
     def depends_on(self, other, *, source_location=None):
         self._project._require_edit()
@@ -671,6 +683,14 @@ class ProjectView(Project):
         if self._failed:
             self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
+
+    def filesets(self):
+        return tuple(_Fileset(self, item) for item in self._core.defaultDesign.filesets(order=FilesetOrder.HIERARCHY))
+
+    def _references_for_core_selection(self, files):
+        """Adapt a temporary legacy selector to public active model references."""
+        selected = set(files)
+        return [reference for reference in self.files() if reference._file in selected]
 
     def add_fileset(self, name, *, library=None, source_location=None):
         self._require_edit()
