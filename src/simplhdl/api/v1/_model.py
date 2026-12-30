@@ -28,6 +28,21 @@ def _usage(values):
     return result
 
 
+def _part_text(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ProjectError("Project part must be text or None")
+    return str.__str__(value)
+
+
+def _top_levels(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise ProjectError("Project top_levels must be text or a sequence, not bytes")
+    tops = [value] if isinstance(value, str) else list(value)
+    return detached([str.__str__(top) if isinstance(top, str) else top for top in tops])
+
+
 class _EditSession(EditSession):
     def __init__(self):
         self._result = None
@@ -313,6 +328,24 @@ class ProjectView(Project):
     def name(self, value):
         self._require_edit()
         self._core.name = value
+
+    @property
+    def part(self):
+        return _part_text(self._core.part)
+
+    @part.setter
+    def part(self, value):
+        self._require_edit()
+        self._core.part = _part_text(value)
+
+    @property
+    def top_levels(self):
+        return _top_levels(self._core.defaultDesign.toplevels)
+
+    @top_levels.setter
+    def top_levels(self, value):
+        self._require_edit()
+        self._core.defaultDesign.toplevels = _top_levels(value)
 
     @property
     def defines(self):
