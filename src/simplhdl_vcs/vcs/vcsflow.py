@@ -308,7 +308,8 @@ class VcsFlow(SimulationFlowV1):
             formatter = _LegacyInspection.format
             (self.builddir / "vcs.parameters").write_text(
                 "".join(
-                    f"assign {formatter(self, str(value))} {name.replace('.', '/')}\n"
+                    f"assign {str(value) if type(value) in (int, float) else formatter(self, str(value))} "
+                    f"{name.replace('.', '/')}\n"
                     for name, value in parameters.items()
                 )
             )

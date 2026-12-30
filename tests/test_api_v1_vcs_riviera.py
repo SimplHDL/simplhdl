@@ -538,6 +538,139 @@ def test_riviera_cocotb_selects_the_qualified_top_library(tmp_path, monkeypatch)
     assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in args
 
 
+def test_riviera_cocotb_finds_unqualified_top_in_named_library(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nlibrary: dut\ntop: top test_top\nfiles: [top.sv, test_top.py]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {name}.args\n')
+        tool.chmod(0o755)
+    config = bindir / "cocotb-config"
+    config.write_text('#!/bin/sh\nprintf "%s\\n" /dev/null\n')
+    config.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
+
+    assert main() is None
+    assert "-pli\n/dev/null\n" in (tmp_path / "build/rivierapro/vsim.args").read_text()
+
+
+def test_riviera_cocotb_rejects_ambiguous_unqualified_top(tmp_path, monkeypatch, capsys):
+    (tmp_path / "child.yml").write_text("#%SimplAPI=1.0\nlibrary: first\nfiles: [top.vhd]\n")
+    (tmp_path / "top.vhd").write_text("entity top is end;\n")
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nlibrary: second\ntop: top test_top\ndependencies: [child.yml]\nfiles: [top.sv, test_top.py]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        tool.write_text(f"#!/bin/sh\ntouch {tmp_path / 'tool-called'}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
+
+    assert main() == 1
+    error = capsys.readouterr().err.lower()
+    assert "ambiguous" in error
+    assert "first" in error and "second" in error
+    assert not (tmp_path / "tool-called").exists()
+
+
+def test_riviera_cocotb_ignores_commented_and_quoted_declarations(tmp_path, monkeypatch):
+    (tmp_path / "top.vhd").write_text("entity top is end;\n")
+    (tmp_path / "helper.vhd").write_text(
+        "-- entity top is a comment\nentity helper is end;\n"
+        'architecture rtl of helper is constant s : string := "entity top is"; begin end;\n'
+    )
+    (tmp_path / "helper.sv").write_text(
+        "// module top is mentioned in a comment\n/* module top; */\nmodule helper;\n"
+        'string text = "module top; // not a declaration";\nendmodule\n'
+    )
+    (tmp_path / "test_top.py").write_text("# cocotb test\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top test_top\nfiles: [top.vhd, helper.vhd, helper.sv, test_top.py]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlog", "vcom", "vlib", "vmap", "vsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {name}.args\n')
+        tool.chmod(0o755)
+    config = bindir / "cocotb-config"
+    config.write_text('#!/bin/sh\nprintf "%s\\n" /dev/null\n')
+    config.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "rivierapro": RivieraProFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "rivierapro"])
+
+    assert main() is None
+    args = (tmp_path / "build/rivierapro/vsim.args").read_text()
+    assert "-loadvhpi\n/dev/null:vhpi_startup_routines_bootstrap\n" in args
+
+
+def test_vcs_preserves_negative_numeric_parameters_and_string_values(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n"
+        "parameters: {OFFSET: -1, MESSAGE: hello, TEXT_NEG: '-3', FLOAT: -0.25, LEGACY: '7'}\n"
+        "generics: {MIN: -2}\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlogan", "vhdlan", "vcs"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "vcs": VcsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "vcs", "--step", "elaborate"]
+    )
+
+    assert main() is None
+    lines = (tmp_path / "build/vcs/vcs.parameters").read_text().splitlines()
+    assert "assign -1 OFFSET" in lines
+    assert "assign -2 MIN" in lines
+    assert "assign -0.25 FLOAT" in lines
+    assert 'assign "hello" MESSAGE' in lines
+    assert 'assign "-3" TEXT_NEG' in lines
+    assert "assign 7 LEGACY" in lines
+
+
 @pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
 def test_default_output_directory_supports_generated_inputs(tmp_path, monkeypatch, flow, flow_class):
     (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")

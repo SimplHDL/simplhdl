@@ -340,19 +340,28 @@ class RivieraProFlow(SimulationFlowV1):
             cocotb_include = "include cocotb.mk\n"
             library, separator, top = self.toplevels[0].partition(".")
             if not separator:
-                top, library = library, "work"
-            dut_vhdl = None
-            for file in reversed(files):
-                if (file.library or "work") != library:
+                top = library
+            matches = {}
+            for file in files:
+                if separator and file.library != library:
                     continue
                 text = file.path.read_text(errors="replace")
                 vhdl = self.is_type(file, "vhdlfile")
+                ignored = (
+                    r'"(?:""|[^"])*"|--[^\n]*|/\*[\s\S]*?\*/'
+                    if vhdl
+                    else (r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+                )
+                text = re.sub(ignored, " ", text)
                 pattern = rf"\bentity\s+{re.escape(top)}\s+is\b" if vhdl else rf"\bmodule\s+{re.escape(top)}\b"
                 if re.search(pattern, text, re.IGNORECASE if vhdl else 0):
-                    dut_vhdl = vhdl
-                    break
-            if dut_vhdl is None:
+                    matches[(file.library, file.path.resolve())] = vhdl
+            if not matches:
                 raise FlowError(f"Could not determine Cocotb HDL top language for {top}")
+            if len(matches) > 1:
+                locations = ", ".join(f"{name}: {path}" for name, path in matches)
+                raise FlowError(f"Ambiguous Cocotb HDL top {top}: {locations}")
+            dut_vhdl = next(iter(matches.values()))
             if dut_vhdl:
                 cocotb_flags = (
                     " -loadvhpi $(shell cocotb-config --lib-name-path vhpi riviera):vhpi_startup_routines_bootstrap"
