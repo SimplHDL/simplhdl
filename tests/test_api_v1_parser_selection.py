@@ -88,13 +88,13 @@ def test_third_party_default_priority_is_assigned_by_core(tmp_path, monkeypatch,
     assert "ambig" in caplog.text.lower()
 
 
-def test_bundled_parser_reports_ambiguous_discovery(tmp_path, monkeypatch, caplog):
+def test_bundled_parser_reports_ambiguous_discovery(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "first.yml").write_text("#%SimplAPI=1.0\nproject: first\n")
     (tmp_path / "second.yml").write_text("#%SimplAPI=1.0\nproject: second\n")
 
     assert run_plugins(tmp_path, monkeypatch, {"simplhdl_parser": SimplHdlParser}) == 1
-    assert "ambig" in caplog.text.lower()
+    assert "ambig" in capsys.readouterr().err.lower()
 
 
 def test_unfinished_bundled_parser_is_unavailable_even_when_preferred(tmp_path, monkeypatch, caplog):
