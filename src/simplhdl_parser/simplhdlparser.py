@@ -12,6 +12,7 @@ from simplhdl import (
 )
 from simplhdl.__main__ import parse_arguments
 from simplhdl.plugin import ParserBase
+from simplhdl.plugin.parser import ParserError
 from simplhdl.project.attributes import Library, Target
 from simplhdl.project.files import FileFactory
 
@@ -20,7 +21,7 @@ SIMPLAPI_1_0_GUIDE = """# SimplHDL Project Specification (`#%SimplAPI=1.0`)
 ## Overview
 SimplHDL's built-in YAML parser (`simplhdl_parser` / `SimplHdlParser`) reads `.yml` specification files whose **first line** is `#%SimplAPI=1.0`.
 
-- **Auto-discovery**: When `--projectspec` is omitted, SimplHDL scans `*.yml` in the current working directory and selects the first `.yml` file starting with `#%SimplAPI=1.0`.
+- **Auto-discovery**: When `--projectspec` is omitted, SimplHDL scans `*.yml` in the current working directory. Multiple matching specifications are ambiguous.
 - **Relative paths**: All file paths (`files` and `dependencies`) are resolved relative to the directory containing the `.yml` file that declares them.
 
 ## Required Header
@@ -119,27 +120,30 @@ class SimplHdlParser(ParserBase):
         self._core_visited = list()
 
     def is_valid_format(self, filename: Path | None) -> bool:
+        return self.recognize_spec(filename) is not None
+
+    def recognize_spec(self, filename: Path | None) -> Path | None:
         if filename is None:
             filenames = Path(".").glob("*.yml")
         else:
             filenames = [filename]
 
+        matches = []
         for filename in filenames:
-            if filename.exists():
+            if filename.is_file():
                 with filename.open() as fp:
                     if fp.readline().strip() == self._format_id:
-                        return True
-        return False
+                        matches.append(filename.resolve())
+        if len(matches) > 1:
+            raise ParserError(f"Ambiguous SimplHDL specifications: {', '.join(map(str, sorted(matches)))}")
+        return matches[0] if matches else None
 
     def parse(self, filename: Path | None, project: Project, args: Namespace) -> Fileset:
         if filename is None:
-            files = Path(".").glob("*.yml")
-        else:
-            files = [filename]
-
-        for file in files:
-            if self.is_valid_format(file):
-                return self.parse_core(file, project)
+            filename = self.recognize_spec(None)
+        if filename is not None:
+            return self.parse_core(filename, project)
+        raise ParserError("Couldn't find any project specification in current directory")
 
     def parse_core(self, filename: Path, project: Project) -> Fileset:  # noqa: C901
         self._core_stack.append(filename)
