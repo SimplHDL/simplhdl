@@ -8,17 +8,19 @@ from types import SimpleNamespace
 import networkx as nx
 
 from .api.v1 import Flow as V1Flow
-from .api.v1 import FlowInfo, RunContext
+from .api.v1 import CliArguments, FlowInfo, RunContext
 from .api.v1 import Generator as V1Generator
 from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
 from .api.v1._runtime import plugin_config, plugin_errors
+from .api.v1._target import Target as V1Target
 from .plugin.flow import FlowCategory, FlowError, FlowFactory, FlowTools
 from .plugin.generator import GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
 from .project.design import Design
 from .project.project import Project, ProjectError
+from .utils import chdir
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,13 @@ class Simplhdl:
     def run(self):
         builddir = self.builddir.joinpath(self.args.flow)
         project = self.create_project(builddir)
+        if self.args.flow == "run" and getattr(self.args, "target", None) and not getattr(self.args, "list", None):
+            target = project.get_target(self.args.target)
+            if isinstance(target, V1Target):
+                self.run_target(target, project)
+                return
+        if self.args.flow == "run" and getattr(self.args, "flow_args", ()):
+            raise FlowError("Additional flow arguments require an explicitly selected v1 Target")
         flow_class = FlowFactory.get_flows()[self.args.flow]
         if issubclass(flow_class, V1Flow):
             self.run_v1_flow(flow_class, project, builddir)
@@ -99,6 +108,33 @@ class Simplhdl:
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
+
+    def run_target(self, target, project):
+        from .cli.arguments import parse_arguments
+
+        if target.flow not in FlowFactory.get_flows() or target.flow in ("run", "info"):
+            raise FlowError(f"Unknown target flow '{target.flow}'")
+        with chdir(target.cwd):
+            flow_args = self.args.flow_args
+            if flow_args and flow_args[0] == "--":
+                flow_args = flow_args[1:]
+            global_names = ("projectspec", "outputdir", "verbose", "diagnostic_severity")
+            namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
+            args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
+            for name in global_names:
+                if name in self.args._simplhdl_explicit:
+                    args._simplhdl_explicit.add(name)
+            self.args = args
+            self.context.cli = CliArguments(args)
+            builddir = args.outputdir / args.flow
+            project.buildDir = builddir
+            flow_class = FlowFactory.get_flows()[args.flow]
+            if issubclass(flow_class, V1Flow):
+                self.run_v1_flow(flow_class, project, builddir)
+            else:
+                flow = FlowFactory.get_flow(args.flow, args, project, builddir)
+                self.run_generators(flow)
+                flow.run()
 
     def run_generators(self, flow, generators=None):
         if generators is None:
