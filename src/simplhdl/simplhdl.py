@@ -21,9 +21,12 @@ from .plugin.flow import (
     FlowError,
     FlowFactory,
     FlowTools,
+    _abandon_buffered_flow_log,
+    _acquire_buffered_flow_log,
     _acquire_flow_log,
     _check_input_collisions,
     _record_flow_failure,
+    _publish_buffered_flow_log,
     _release_flow_log,
     inspection_selection,
 )
@@ -47,15 +50,35 @@ def _flow_log(builddir, project, flow_class=None):
     # Temporary internal bridge for bundled Flows with pre-existing, plugin-owned log records.
     declaration = getattr_static(flow_class, "_flow_log_guard", None) if flow_class is not None else None
     guard = getattr(flow_class, "_flow_log_guard") if isinstance(declaration, (staticmethod, classmethod)) else None
-    with guard(project, builddir) if guard is not None else nullcontext():
-        handler = _acquire_flow_log(log_path)
+    with guard(project, builddir) if guard is not None else nullcontext() as log_guard:
+        deferred = callable(getattr(log_guard, "before_log_open", None))
+        handler = _acquire_buffered_flow_log(log_path) if deferred else _acquire_flow_log(log_path)
+        published = not deferred
+
+        def publish():
+            nonlocal handler, published
+            if published:
+                return
+            sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
+            _check_input_collisions([log_path], sources, "Flow log")
+            log_guard.before_log_open()
+            handler = _publish_buffered_flow_log(handler)
+            log_guard.log_opened()
+            published = True
+
         try:
-            yield
+            yield publish
         except Exception as exc:
-            _record_flow_failure(handler, exc)
+            if published:
+                _record_flow_failure(handler, exc)
+            else:
+                logger.warning("Flow file log was not written: %s", log_path)
             raise
         finally:
-            _release_flow_log(handler)
+            if deferred and not published:
+                _abandon_buffered_flow_log(handler)
+            else:
+                _release_flow_log(handler)
 
 
 @contextmanager
@@ -139,8 +162,8 @@ class Simplhdl:
                 self.run_info(flow_class, project, builddir)
             return
         if issubclass(flow_class, V1Flow):
-            with _flow_log(builddir, self.project_view, flow_class):
-                self.run_v1_flow(flow_class, project, builddir)
+            with _flow_log(builddir, self.project_view, flow_class) as publish_log:
+                self.run_v1_flow(flow_class, project, builddir, publish_log=publish_log)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)
         try:
@@ -371,10 +394,12 @@ class Simplhdl:
         self.project_view.check_healthy()
         return files
 
-    def run_v1_flow(self, flow_class, project, builddir):
+    def run_v1_flow(self, flow_class, project, builddir, *, publish_log=None):
         flow, info = self.describe_v1_flow(flow_class, builddir)
         if self.args.flow != "run":
             self.run_v1_generators(project, builddir, info)
+        if publish_log is not None:
+            publish_log()
         config = plugin_config(self.context, "flow", self.args.flow)
         with plugin_errors(self.context):
             flow.run(self.context, config, self.project_view, info)

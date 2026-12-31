@@ -76,7 +76,9 @@ def verified_export_log(builddir: Path, inputs):
         stat = log.stat()
         current = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
         active = any(
-            isinstance(handler, _FlowLogHandler) and same_path(Path(handler.baseFilename), log)
+            isinstance(handler, _FlowLogHandler)
+            and not getattr(handler, "deferred", False)
+            and same_path(Path(handler.baseFilename), log)
             for handler in logging.getLogger().handlers
         )
         if active:

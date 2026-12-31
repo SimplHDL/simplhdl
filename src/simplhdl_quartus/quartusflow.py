@@ -12,6 +12,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 
 from jinja2 import Environment, FileSystemLoader
 
@@ -39,13 +40,22 @@ from simplhdl.project.files import (
     VhdlFile,
     UsedIn,
 )
-from simplhdl.utils import generate_from_template, sh
+from simplhdl.utils import generate_from_template, same_path, sh
 
 from .resources.templates import quartus as templates
 
 logger = logging.getLogger(__name__)
 
 _auxiliary_log_state = ContextVar("quartus_auxiliary_log_state", default=None)
+
+
+def _auxiliary_log_marker(builddir):
+    state = _auxiliary_log_state.get()
+    if state is None or state["builddir"] != builddir.resolve():
+        return ()
+    if _auxiliary_marker_state(state["marker"], state["protected"]) != state["marker_state"]:
+        raise FlowError(f"Unknown ownership of {state['marker']}")
+    return (state["marker"],) if state["marker_state"] is not None else ()
 
 
 def _auxiliary_marker_state(marker, protected):
@@ -79,6 +89,8 @@ def _note_export_record(builddir, marker):
 @contextmanager
 def auxiliary_flow_log(project, builddir, flow_name):
     """Guard the core-owned log with the auxiliary Flow's ownership record."""
+    from .spd import _qsys_related
+
     builddir = builddir.resolve()
     log = builddir / "simplhdl.log"
     marker = builddir / f".simplhdl-{flow_name}-log.json"
@@ -104,6 +116,17 @@ def auxiliary_flow_log(project, builddir, flow_name):
 
     if log.exists() and (not log.is_file() or log.stat().st_nlink != 1 or record.get("log") != stamp(log)):
         raise FlowError(f"Unknown ownership of {log}")
+
+    def log_state():
+        if log.is_symlink():
+            raise FlowError(f"Unsafe flow log: {log}")
+        if not log.exists():
+            return None
+        if not log.is_file() or log.stat().st_nlink != 1:
+            raise FlowError(f"Unsafe flow log: {log}")
+        info = log.stat()
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
     state = {
         "flow": flow_name,
         "builddir": builddir,
@@ -111,13 +134,50 @@ def auxiliary_flow_log(project, builddir, flow_name):
         "protected": protected,
         "marker_state": _auxiliary_marker_state(marker, protected),
         "export_record": record.get("export_record"),
+        "log_state": log_state(),
+        "published": False,
     }
+
+    def before_log_open():
+        from .staging import owned_input_and_tool_paths, tool_workspaces
+
+        sources = {reference.path.resolve() for reference in project.files(view="source")}
+        paths = sources | {reference.path.resolve() for reference in project.files()}
+        for view in ("source", "active"):
+            for reference in project.files(view=view, file_type="quartusqsysfile"):
+                source = reference.path
+                if source.is_file():
+                    paths.update(source.parent / name for name in _qsys_related(source))
+        qsys_files = project.files(usage="implementation", file_type="quartusqsysfile")
+        qsys_owners = {owner.resolve() for owner, _ in tool_workspaces(qsys_files, sources)}
+        for reference in qsys_files:
+            candidates = (
+                reference.path.parent / f".{reference.path.name}.owner.json",
+                reference.path.parent / f".{reference.path.name}.zip.owner.json",
+            )
+            if not any(path.resolve() in qsys_owners for path in candidates):
+                raise FlowError(f"Cannot safely write Flow log: Qsys input was not staged: {reference.path}")
+        ip_files = [
+            *project.files(usage="implementation", file_type="quartusipfile"),
+            *qsys_files,
+        ]
+        paths.update(owned_input_and_tool_paths(ip_files, sources))
+        if any(same_path(path, log) or same_path(path, marker) for path in paths):
+            raise FlowError(f"Flow log or ownership record is a Qsys-related input: {log}")
+        if _auxiliary_marker_state(marker, protected) != state["marker_state"]:
+            raise FlowError(f"Unknown ownership of {marker}")
+        if log_state() != state["log_state"]:
+            raise FlowError(f"Unknown ownership of {log}")
+
+    def log_opened():
+        state["published"] = True
+
     token = _auxiliary_log_state.set(state)
     try:
-        yield
+        yield SimpleNamespace(before_log_open=before_log_open, log_opened=log_opened)
     finally:
         _auxiliary_log_state.reset(token)
-        if not log.is_symlink() and log.is_file() and log.stat().st_nlink == 1:
+        if state["published"] and not log.is_symlink() and log.is_file() and log.stat().st_nlink == 1:
             if _auxiliary_marker_state(marker, protected) != state["marker_state"]:
                 raise FlowError(f"Unknown ownership of {marker}")
             final = {"plugin": f"simplhdl.{flow_name}", "log": stamp(log)}

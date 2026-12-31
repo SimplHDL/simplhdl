@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from importlib.metadata import EntryPoint
+from io import StringIO
 
 import pytest
 
@@ -12,6 +13,7 @@ from simplhdl.__main__ import main
 from simplhdl.api.v1 import Generator
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.generator import GeneratorError
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.files import File
 from simplhdl.project.fileset import Fileset
@@ -19,6 +21,7 @@ from simplhdl.project.project import Project as CoreProject
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
 from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
+from simplhdl_quartus.spd import QuartusGenerator
 
 
 @pytest.mark.parametrize("flow,flow_class", [("quartus-dse", QuartusDseFlow), ("quartus-export", QuartusExportFlow)])
@@ -221,3 +224,256 @@ def test_export_log_record_does_not_follow_generator_created_source_alias(tmp_pa
     else:
         assert marker.read_text() == '{"plugin": "simplhdl.quartus-export", "user": "data"}\n'
     assert source.read_text() == '{"user": "data"}\n'
+
+
+@pytest.mark.parametrize(
+    ("reference", "alias"),
+    [
+        ("logicalView", "symlink"),
+        ("logicalView", "hardlink"),
+        ("source", "direct"),
+        ("source", "symlink"),
+        ("source", "hardlink"),
+    ],
+)
+@pytest.mark.parametrize("flow", ["quartus-export", "quartus-dse"])
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_export_preserves_owned_log_newly_referenced_by_qsys(tmp_path, reference, alias, flow, linked_root):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "top.sv").write_text("module top; endmodule\n")
+    qsys = project / "system.qsys"
+    qsys.write_text("<system/>\n")
+    (project / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv, system.qsys]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked\\n" >> "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    if linked_root:
+        actual = tmp_path / "actual-build"
+        actual.mkdir()
+        (project / "build").symlink_to(actual, target_is_directory=True)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", flow]
+    first = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    log = project / "build" / flow / "simplhdl.log"
+    original = log.read_bytes()
+    assert original
+    calls_before = calls.read_bytes()
+    (project / "memory").mkdir()
+    related = log if alias == "direct" else project / "memory/core.ip"
+    if alias == "symlink":
+        related.symlink_to(log)
+    elif alias == "hardlink":
+        os.link(log, related)
+    qsys.write_text(
+        '<parameter name="logicalView">memory/core.ip</parameter>\n'
+        if reference == "logicalView"
+        else f'<parameter name="source" value="{related.relative_to(project)}"/>\n'
+    )
+
+    second = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
+    assert second.returncode != 0
+    assert log.read_bytes() == related.read_bytes() == original
+    if alias == "symlink":
+        assert related.is_symlink()
+    else:
+        assert os.path.samefile(related, log)
+    assert calls.read_bytes() == calls_before
+
+
+@pytest.mark.parametrize("reference", ["logicalView", "source"])
+@pytest.mark.parametrize("stage", [False, True])
+def test_export_preserves_log_needed_by_newly_generated_qsys(tmp_path, monkeypatch, caplog, reference, stage):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [
+        sys.executable,
+        "-m",
+        "simplhdl",
+        "--projectspec",
+        str(spec),
+        "-o",
+        str(tmp_path / "build"),
+        "quartus-export",
+    ]
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    log = tmp_path / "build/quartus-export/simplhdl.log"
+    original = log.read_bytes()
+    assert original
+
+    class QsysGenerator(Generator):
+        priority = 75
+
+        def run(self, context, config, project, flow, generator_dir):
+            related = generator_dir / "core.ip"
+            related.symlink_to(log)
+            qsys = generator_dir / "generated.qsys"
+            qsys.write_text(
+                '<parameter name="logicalView">core.ip</parameter>\n'
+                if reference == "logicalView"
+                else '<parameter name="source" value="core.ip"/>\n'
+            )
+            source = project.files()[0]
+            with project.edit():
+                project.add_generated_file(qsys, fileset=source.fileset, file_type="quartusqsysfile", inputs=[source])
+
+    monkeypatch.setenv("PATH", str(bindir))
+
+    class EarlierGenerator(Generator):
+        priority = 100
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert log.read_bytes() == original
+
+    classes = {
+        "parser": SimplHdlParser,
+        "early": EarlierGenerator,
+        "late": QsysGenerator,
+        "quartus-export": QuartusExportFlow,
+    }
+    if stage:
+        classes["quartus_generator"] = QuartusGenerator
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"]
+    )
+    result = main()
+    assert log.read_bytes() == original
+    assert result == 1
+    if not stage:
+        assert "Qsys input was not staged" in caplog.text
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("flow,flow_class", [("quartus-export", QuartusExportFlow), ("quartus-dse", QuartusDseFlow)])
+def test_auxiliary_log_waits_for_all_generator_priorities(tmp_path, monkeypatch, fail, debug, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow]
+    first = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    flow_dir = tmp_path / "build" / flow
+    log = flow_dir / "simplhdl.log"
+    marker = flow_dir / f".simplhdl-{flow}-log.json"
+    original, marker_original = log.read_bytes(), marker.read_bytes()
+    observed = []
+    console = StringIO()
+    handler = logging.StreamHandler(console)
+
+    class FirstGenerator(Generator):
+        priority = 100
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(log.read_bytes())
+            logging.getLogger(__name__).warning("first priority message")
+
+    class SecondGenerator(Generator):
+        priority = 10
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append(log.read_bytes())
+            assert "first priority message" in console.getvalue()
+            logging.getLogger(__name__).warning("second priority message")
+            if fail:
+                raise GeneratorError("intentional generation failure")
+
+    classes = {"parser": SimplHdlParser, "first": FirstGenerator, "second": SecondGenerator, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    mode = ["--validate-after-each-generator"] if debug else []
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *mode, flow])
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        result = main()
+        assert observed == [original, original]
+        if fail:
+            assert result == 1
+            assert log.read_bytes() == original
+            assert marker.read_bytes() == marker_original
+            assert "Flow file log was not written" in console.getvalue()
+        else:
+            assert result is None
+            text = log.read_text()
+            assert text.count("first priority message") == text.count("second priority message") == 1
+            assert text.index("first priority message") < text.index("second priority message")
+        before = log.read_bytes()
+        logging.getLogger(__name__).warning("message after flow")
+        assert log.read_bytes() == before
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+
+
+def test_first_generation_failure_does_not_create_flow_log(tmp_path, monkeypatch, caplog):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+
+    class FailingGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            logging.getLogger(__name__).warning("first-run generator diagnostic")
+            raise GeneratorError("first-run generation failed")
+
+    classes = {"parser": SimplHdlParser, "fail": FailingGenerator, "quartus-export": QuartusExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"]
+    )
+    assert main() == 1
+    flow_dir = tmp_path / "build/quartus-export"
+    assert not (flow_dir / "simplhdl.log").exists()
+    assert not (flow_dir / ".simplhdl-quartus-export-log.json").exists()
+    assert "first-run generator diagnostic" in caplog.text
+    assert "Flow file log was not written" in caplog.text

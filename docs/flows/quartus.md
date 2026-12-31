@@ -29,3 +29,14 @@ simpl quartus [options]
 3. **Zipped IP / Qsys archives (`.ip.zip`, `.qsys.zip`)**: Extracted into the build folder on first run or when the MD5
    checksum changes. Archiving generated IP outputs into `.ip.zip` or `.qsys.zip` (optionally tracked with Git LFS)
    keeps repositories clean and speeds up simulation setup.
+
+## Auxiliary flow logs
+
+`quartus-export` and `quartus-dse` buffer their file logs while Generators run. Console diagnostics remain immediate.
+After generation, the Flow checks the log destination against declared and staged inputs before writing the buffered log.
+If generation fails or the post-generation safety check rejects the destination, the previous log is preserved and the
+console reports that the file log was not written.
+
+An active Qsys input must have passed through Quartus staging before the log can be written. If a later Generator adds a
+Qsys input after the Quartus Generator has run, the Flow reports that the input was not staged instead of guessing its
+related files.

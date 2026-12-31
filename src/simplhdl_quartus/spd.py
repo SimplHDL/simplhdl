@@ -329,6 +329,10 @@ class QuartusGenerator(V1Generator):
         transient_outputs = (
             (flow_log,) if active_log and not any(same_path(flow_log, source) for source in source_paths) else ()
         )
+        if active_log:
+            from .quartusflow import _auxiliary_log_marker
+
+            transient_outputs += _auxiliary_log_marker(flow.build_dir)
         if getattr(context.cli.args, "flow", None) == "quartus-export":
             from .quartusexport.ownership import verified_export_outputs
 

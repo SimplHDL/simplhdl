@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from io import StringIO
 from inspect import getattr_static
 
 from argparse import Namespace
@@ -21,6 +22,62 @@ __all__ = ["FlowBase", "FlowError", "FlowTools", "FlowCategory"]
 
 class _FlowLogHandler(logging.FileHandler):
     users: int
+
+
+class _BufferedFlowLogHandler(_FlowLogHandler):
+    """Capture a Flow log without opening its eventual destination."""
+
+    deferred = True
+
+    def __init__(self, path):
+        logging.StreamHandler.__init__(self, StringIO())
+        self.baseFilename = str(path.resolve())
+        self.mode = "w"
+        self.encoding = "utf-8"
+        self.errors = None
+        self.delay = False
+        self.users = 1
+        self.setLevel(logging.NOTSET)
+        self.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
+
+
+def _acquire_buffered_flow_log(log_path):
+    root = logging.getLogger()
+    if any(
+        isinstance(handler, _FlowLogHandler) and same_path(Path(handler.baseFilename), log_path)
+        for handler in root.handlers
+    ):
+        raise FlowError(f"Flow log is already active: {log_path}")
+    handler = _BufferedFlowLogHandler(log_path)
+    root.addHandler(handler)
+    return handler
+
+
+def _publish_buffered_flow_log(buffer):
+    buffer.acquire()
+    try:
+        if buffer.users != 1:
+            raise FlowError(f"Flow log is still in use: {buffer.baseFilename}")
+        previous = buffer.stream
+        stream = open(buffer.baseFilename, mode="w", encoding=buffer.encoding)
+        try:
+            stream.write(previous.getvalue())
+            stream.flush()
+        except Exception:
+            stream.close()
+            raise
+        buffer.stream = stream
+        buffer.deferred = False
+        previous.close()
+        return buffer
+    finally:
+        buffer.release()
+
+
+def _abandon_buffered_flow_log(buffer):
+    logging.getLogger().removeHandler(buffer)
+    buffer.users = 0
+    buffer.close()
 
 
 def _record_flow_failure(handler: _FlowLogHandler, exc: BaseException) -> None:
@@ -50,6 +107,8 @@ def _acquire_flow_log(log_path):
 
 
 def _release_flow_log(handler):
+    if handler.users <= 0:
+        return
     handler.users -= 1
     if not handler.users:
         logging.getLogger().removeHandler(handler)
