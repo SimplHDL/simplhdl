@@ -102,9 +102,19 @@ also includes declared generator inputs. Set `generate=true` with a flow to run 
 and invoke external tools. Generated files include `generated` and `parent_file` in `list_files`. The older
 `run_generators_for_flow` argument to `list_files` remains supported and, without `flow`, retains its unfiltered view.
 
+`list_files(view="active")` reports current model references, restricted to the inspection selection when a flow is
+specified. `view="source"` reports all original declarations, including relocated or replaced inputs, independently of
+that selection. `get_fileset_tree` accepts the same views. Entries include the effective `file_type` identifier,
+declared type, library and usage. `inputs` is null when provenance is unknown; otherwise it lists the known input
+references, and `inputs_complete` distinguishes complete from partial provenance. File-type filters include
+specializations. The `type` field retains legacy class names where applicable. These response details remain provisional.
+
 `selection_declared` is false when a flow or generator has not declared its selection contract. In that case the view is
 a fallback, not an exact list of tool inputs. Even for declared plugins, vendor tools or scripts can introduce
-additional files outside the SimplHDL project model.
+additional files outside the SimplHDL project model. The MCP `list_files` structured response contains the existing
+`result` list and a request-level `selection_declared` boolean, including when filtering yields no files. The per-file
+flag and one text content block per file remain available. Direct Python calls to `list_files()` still return a list.
+The additional structured-response field can require an update for clients that reject unrecognized fields.
 
 ## Provided MCP Resources & Server Instructions
 
@@ -120,7 +130,22 @@ changing its environment or installed plugins.
 
 ## Extending `simpl-mcp` from Third-Party Plugins
 
-Third-party SimplHDL plugins can extend `simpl-mcp` in two ways:
+API v1 plugins may define a classmethod or staticmethod `register_mcp(server, config, diagnostics)` on a Parser,
+Generator, or Flow. The hook runs at server startup, receives its plugin section from `SIMPLHDL_CONFIG` (provisionally
+`[plugins.<role>.<name>]`), and can register tools or resources on the server. Declare diagnostic identifiers once in
+the scope-neutral `register_diagnostics(registry)` hook; the server and each project run register them independently.
+Expected startup problems should be reported through the supplied reporter; an effective error stops startup. An
+unexpected hook exception also stops startup and retains its traceback. Plugin-owned outputs may be exposed by plugin
+tools or resources; there is no core artifact registry.
+
+Configure server-startup diagnostic severity independently of run diagnostics, for example:
+
+```bash
+simpl-mcp --diagnostic-severity 'example.*=error'
+```
+
+The API and integration with older hooks are provisional until API v1 is released. During migration, existing extensions
+continue to work:
 
 1. Define `@classmethod def register_mcp_tools(cls, mcp)` on any `ParserBase`, `GeneratorBase`, or `FlowBase` plugin
    class.
