@@ -78,5 +78,9 @@ destination that aliases a known input, staged input, log, or other known output
 fresh export workspace, which is retained, including after a tool failure. These checks are plugin-specific and do not
 sandbox Vivado or arbitrary Tcl scripts. Archive contents and destination policies remain provisional.
 
+Before generation and again before publication, export also checks verified outputs of a sibling `vivado` Flow under
+the selected build root, including its workspace, published project, scripts, logs, and staged IP. An unrelated,
+explicitly selected destination is not excluded merely because it is inside that Flow's directory.
+
 MCP log reads for `vivado-export` require the specific `log_file` returned by `run_flow`, and verification is limited to
 the current server session. A reused Vivado tool log is not attributed to the invocation.

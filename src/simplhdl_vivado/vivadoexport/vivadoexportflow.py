@@ -12,9 +12,16 @@ from types import SimpleNamespace
 from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.utils import CalledShError, same_path, sh
 
-from ..staging import check_staging_root, require_staged, stage_ip, staged_input_paths
+from ..staging import (
+    check_staging_root,
+    known_flow_scripts,
+    known_staged_outputs,
+    require_staged,
+    stage_ip,
+    staged_input_paths,
+)
 from ..vivadoflow import VivadoFlow, render_project
-from ..workspace import marker_state, verify_marker
+from ..workspace import known_public_outputs, known_workspace_outputs, marker_state, verify_marker
 
 
 class VivadoExportFlow(Flow):
@@ -54,6 +61,15 @@ class VivadoExportFlow(Flow):
         cls.add_arguments(subparsers.add_parser("vivado-export", help="Export Vivado project"))
 
     def describe(self, context, config, project, build_dir):
+        args = context.cli.args
+        archivefile = getattr(args, "archivefile", None)
+        output = (
+            Path(archivefile).absolute() if archivefile is not None else build_dir.resolve() / f"{project.name}.zip"
+        )
+        sibling_outputs = _known_sibling_vivado_outputs(build_dir)
+        _check_export_collisions(output, sibling_outputs)
+        if archivefile is None:
+            _check_export_collisions(build_dir.resolve() / ".simplhdl-vivado-export.json", sibling_outputs)
         return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
 
     inspection_files = staticmethod(VivadoFlow.inspection_files)
@@ -102,6 +118,7 @@ class VivadoExportFlow(Flow):
         protected.update(ref.path for ref in project.files())
         protected.update(ref.path for ref in project.files(view="source"))
         protected.update(_known_export_outputs(builddir))
+        protected.update(_known_sibling_vivado_outputs(info.build_dir))
         for handler in logging.getLogger().handlers:
             filename = getattr(handler, "baseFilename", None)
             if filename:
@@ -188,8 +205,11 @@ class VivadoExportFlow(Flow):
         _record_export_workspace(workspace)
         if failure is not None:
             raise failure
+        sibling_outputs = _known_sibling_vivado_outputs(info.build_dir)
+        protected.update(sibling_outputs)
         _check_export_destination(output, protected)
         if default:
+            _check_export_collisions(marker, sibling_outputs)
             _check_default_archive(output, marker)
         _write_export_archive(workspace, output, excluded)
         if default:
@@ -199,6 +219,16 @@ class VivadoExportFlow(Flow):
 def _identity(path: Path):
     info = path.stat()
     return [info.st_dev, info.st_ino]
+
+
+def _known_sibling_vivado_outputs(flow_builddir: Path) -> set[Path]:
+    builddir = flow_builddir.parent.resolve() / "vivado"
+    outputs = known_workspace_outputs(builddir)
+    outputs.update(known_public_outputs(builddir, outputs))
+    outputs.update(known_flow_scripts(builddir))
+    outputs.update(known_staged_outputs(builddir))
+    outputs.update(_known_export_outputs(builddir))
+    return outputs
 
 
 def _known_export_outputs(builddir: Path) -> set[Path]:
@@ -272,6 +302,10 @@ def _check_export_destination(output: Path, protected) -> None:
         raise ValueError(f"Vivado export destination is a directory: {output}")
     if output.exists() and not output.is_file():
         raise ValueError(f"Unsupported Vivado export destination: {output}")
+    _check_export_collisions(output, protected)
+
+
+def _check_export_collisions(output: Path, protected) -> None:
     if any(same_path(output, source) or source.resolve().is_relative_to(output.resolve()) for source in protected):
         raise ValueError(f"Vivado export destination collides with an input or output: {output}")
 

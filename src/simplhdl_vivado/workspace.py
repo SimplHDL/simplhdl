@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from .staging import _atomic_copy, _file_state, _identity
+from .staging import _atomic_copy, _file_state, _identity, recorded_file_matches
 
 
 def _write_json(path: Path, value, *, identify_marker=False) -> None:
@@ -127,6 +127,87 @@ def marker_state(path: Path, root: Path):
 def verify_marker(path: Path, root: Path, expected) -> None:
     if marker_state(path, root) != expected:
         raise ValueError(f"Vivado ownership marker changed during tool execution: {path}")
+
+
+def known_workspace_outputs(build_dir: Path) -> set[Path]:
+    """Return existing entries whose identities still match Vivado's workspace record.
+
+    This read-only inventory is scoped to the Vivado plugin's own record. An
+    absent or unverifiable record does not make the surrounding directory owned.
+    """
+    workspace = build_dir / ".simplhdl-vivado-work"
+    marker = workspace / ".simplhdl-workspace.json"
+    try:
+        if workspace.is_symlink() or marker.is_symlink() or not marker.is_file():
+            return set()
+        manifest = json.loads(marker.read_text())
+        files = manifest["files"]
+        directories = manifest["directories"]
+        if (
+            manifest.get("root") != _identity(workspace)
+            or manifest.get("marker") != _identity(marker)
+            or not isinstance(files, dict)
+            or not isinstance(directories, dict)
+        ):
+            return set()
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+    outputs = {marker}
+    for name, state in files.items():
+        if recorded_file_matches(workspace, name, state):
+            outputs.add(workspace / name)
+    for name in directories:
+        if not isinstance(name, str):
+            continue
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts or relative == Path("."):
+            continue
+        path = workspace / relative
+        try:
+            if not path.is_dir():
+                continue
+            parent = path
+            while parent != workspace:
+                if parent.is_symlink() or directories.get(str(parent.relative_to(workspace))) != _identity(parent):
+                    break
+                parent = parent.parent
+            else:
+                outputs.add(path)
+        except (OSError, ValueError, TypeError):
+            continue
+    return outputs
+
+
+def known_public_outputs(build_dir: Path, workspace_outputs: set[Path]) -> set[Path]:
+    """Identify public Vivado links and records backed by verified workspace files."""
+    outputs = set()
+    markers = [build_dir / ".simplhdl-vivado-public.json", build_dir / ".simplhdl-vivado-archive.json"]
+    markers.extend(build_dir.glob(".simplhdl-vivado-output-*.json"))
+    workspace = build_dir / ".simplhdl-vivado-work"
+    for marker in markers:
+        try:
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            owner = json.loads(marker.read_text())
+            public = Path(owner["path"])
+            target = Path(owner["target"])
+            if (
+                owner.get("marker") != _identity(marker)
+                or not public.is_absolute()
+                or not target.is_absolute()
+                or public.parent.resolve() != build_dir.resolve()
+                or target.parent.resolve() != workspace.resolve()
+                or public.name != target.name
+                or not public.is_symlink()
+                or public.resolve() != target.resolve()
+                or not any(target.resolve() == path.resolve() for path in workspace_outputs)
+            ):
+                continue
+            outputs.update((marker, public))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return outputs
 
 
 def check_protected_output(path: Path, protected: set[Path]) -> None:

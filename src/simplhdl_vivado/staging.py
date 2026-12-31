@@ -385,6 +385,88 @@ def _file_state(path: Path, root: Path) -> dict:
     }
 
 
+def recorded_file_matches(root: Path, name: str, state: object) -> bool:
+    """Check a recorded file's identity and its recorded, non-symlink parents."""
+    if not isinstance(name, str) or not isinstance(state, dict):
+        return False
+    relative = Path(name)
+    parents = state.get("parents")
+    if relative.is_absolute() or ".." in relative.parts or relative == Path(".") or not isinstance(parents, dict):
+        return False
+    path = root / relative
+    try:
+        if path.is_symlink() or not path.is_file() or state.get("identity") != _identity(path):
+            return False
+        parent = path.parent
+        while True:
+            if parent.is_symlink() or parents.get(str(parent.relative_to(root))) != _identity(parent):
+                return False
+            if parent == root:
+                return True
+            parent = parent.parent
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def known_staged_outputs(build_dir: Path) -> set[Path]:
+    """Read verified outputs from Vivado-owned IP staging records only."""
+    outputs = set()
+    if not build_dir.is_dir():
+        return outputs
+    try:
+        generators = tuple(build_dir.iterdir())
+    except OSError:
+        return outputs
+    for generator in generators:
+        if not generator.is_dir():
+            continue
+        try:
+            roots = tuple(generator.iterdir())
+        except OSError:
+            continue
+        for root in roots:
+            if root.name != "ips" and not root.name.startswith("ips-preserved-"):
+                continue
+            if root.is_symlink() or not root.is_dir():
+                continue
+            try:
+                directories = tuple(root.iterdir())
+            except OSError:
+                continue
+            for directory in directories:
+                if directory.is_symlink() or not directory.is_dir():
+                    continue
+                marker = directory / ".simplhdl-owner.json"
+                try:
+                    if marker.is_symlink() or not marker.is_file():
+                        continue
+                    manifest = json.loads(marker.read_text())
+                    copied = manifest["files"]
+                    copy_states = manifest["copy_states"]
+                    tool_states = manifest["tool_states"]
+                    tool_outputs = manifest["tool_outputs"]
+                    if (
+                        manifest.get("marker_identity") != _identity(marker)
+                        or not isinstance(copied, dict)
+                        or not isinstance(copy_states, dict)
+                        or not isinstance(tool_states, dict)
+                        or not isinstance(tool_outputs, dict)
+                    ):
+                        continue
+                    found = {
+                        directory / name
+                        for states, names in ((copy_states, copied), (tool_states, tool_outputs))
+                        for name, state in states.items()
+                        if name in names and recorded_file_matches(directory, name, state)
+                    }
+                    if found:
+                        outputs.add(marker)
+                        outputs.update(found)
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+    return outputs
+
+
 def _same_contents(first: Path, second: Path) -> bool:
     with first.open("rb") as left, second.open("rb") as right:
         while True:
@@ -672,6 +754,29 @@ def record_flow_scripts(build_dir: Path) -> None:
     marker = build_dir / ".simplhdl-vivado-scripts.json"
     scripts = {name: _digest(build_dir / name) for name in ("project.tcl", "run.tcl")}
     _write_owner_marker(marker, {"files": scripts})
+
+
+def known_flow_scripts(build_dir: Path) -> set[Path]:
+    """Return existing scripts verified by Vivado's own script record."""
+    marker = build_dir / ".simplhdl-vivado-scripts.json"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return set()
+        manifest = json.loads(marker.read_text())
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("marker_identity") != _identity(marker)
+            or not isinstance(manifest.get("files"), dict)
+        ):
+            return set()
+        outputs = {marker}
+        for name in ("project.tcl", "run.tcl"):
+            path = build_dir / name
+            if not path.is_symlink() and path.is_file() and manifest["files"].get(name) == _digest(path):
+                outputs.add(path)
+        return outputs
+    except (OSError, ValueError, TypeError):
+        return set()
 
 
 def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:

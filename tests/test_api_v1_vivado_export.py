@@ -669,6 +669,510 @@ def test_export_cannot_replace_an_earlier_flow_log(tmp_path, export_project):
     assert log.read_bytes() == contents
 
 
+@pytest.mark.parametrize("kind", ["workspace", "public", "symlink", "hardlink"])
+def test_export_rejects_owned_sibling_vivado_project_aliases(tmp_path, export_project, kind):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    build = tmp_path / "_build/vivado"
+    project = build / ".simplhdl-vivado-work/demo.xpr"
+    public = build / "demo.xpr"
+    original = project.read_bytes()
+    assert public.is_symlink()
+    if kind == "workspace":
+        output = project
+    elif kind == "public":
+        output = public
+    else:
+        output = tmp_path / "project-alias.zip"
+        if kind == "symlink":
+            output.symlink_to(project)
+        else:
+            os.link(project, output)
+    called = tmp_path / "export-vendor-called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not called.exists()
+    assert project.read_bytes() == original
+    assert public.is_symlink() and public.read_bytes() == original
+    assert (tmp_path / "core.xci").read_text() == "<component><value>data/init.coe</value></component>"
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+    if kind != "hardlink":
+        retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+        assert retry.returncode == 0, retry.stderr
+
+
+def test_export_replaces_selected_unrelated_file_inside_sibling_vivado_directory(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado/unrelated.zip"
+    output.write_text("explicitly selected")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "project.tcl",
+        "run.tcl",
+        ".simplhdl-vivado-scripts.json",
+        ".simplhdl-vivado-public.json",
+        ".simplhdl-vivado-work/project.tcl",
+        ".simplhdl-vivado-work/run.tcl",
+        ".simplhdl-vivado-work/.simplhdl-vivado-project.json",
+        ".simplhdl-vivado-work/.simplhdl-workspace.json",
+    ],
+)
+def test_export_rejects_other_owned_sibling_vivado_outputs(tmp_path, export_project, relative):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado" / relative
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".simplhdl-vivado-work/demo.runs/synth/report.txt",
+        "demo.runs/synth/report.txt",
+        ".simplhdl-vivado-output-runs.json",
+    ],
+)
+def test_export_rejects_owned_sibling_generated_run_outputs(tmp_path, export_project, relative):
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nfrom pathlib import Path\n"
+        'Path("demo.xpr").write_text("project")\n'
+        'Path("demo.runs/synth").mkdir(parents=True, exist_ok=True)\n'
+        'Path("demo.runs/synth/report.txt").write_text("report")\n'
+    )
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado" / relative
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+@pytest.mark.parametrize("relative", [".simplhdl-vivado-work/demo.zip", "demo.zip", ".simplhdl-vivado-archive.json"])
+def test_export_rejects_owned_sibling_vivado_archive_outputs(tmp_path, export_project, relative):
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n"
+        'if "archive" in sys.argv: Path("demo.zip").write_text("vendor archive")\n'
+        'else: Path("demo.xpr").write_text("project")\n'
+    )
+    command = [sys.executable, "-m", "simplhdl", "vivado"]
+    first = subprocess.run(
+        [*command, "--step", "project"], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert first.returncode == 0, first.stderr
+    archive = subprocess.run(
+        [*command, "--archive", "project"], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert archive.returncode == 0, archive.stderr
+    output = tmp_path / "_build/vivado" / relative
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["simplhdl.log", ".simplhdl-log-owner.json"])
+def test_export_rejects_owned_sibling_vivado_log_files(tmp_path, export_project, name):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    (logdir,) = (tmp_path / "_build/vivado").glob(".simplhdl-vivado-log-*")
+    output = logdir / name
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("name", ["core.xci", "data/init.coe", ".simplhdl-owner.json"])
+def test_export_rejects_sibling_vivado_staged_inputs(tmp_path, export_project, name):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado/vivado_generator/ips/core" / name
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_export_rejects_aliases_of_sibling_vivado_staged_input(tmp_path, export_project, kind):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    source = tmp_path / "_build/vivado/vivado_generator/ips/core/data/init.coe"
+    alias = tmp_path / "staged-alias.zip"
+    if kind == "symlink":
+        alias.symlink_to(source)
+    else:
+        os.link(source, alias)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(alias)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert source.read_text() == alias.read_text() == "coefficients"
+
+
+def test_export_protects_sibling_staging_under_symlinked_generator_directory(tmp_path, export_project):
+    build = tmp_path / "_build/vivado"
+    build.mkdir(parents=True)
+    actual = tmp_path / "actual-generator"
+    actual.mkdir()
+    (build / "vivado_generator").symlink_to(actual, target_is_directory=True)
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = actual / "ips/core/data/init.coe"
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_bytes() == original
+
+
+def test_export_protects_owned_sibling_ip_tool_output(tmp_path, export_project):
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport pathlib, re\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        'ip = pathlib.Path(re.search(r\'import_ip "([^"]+)"\', script).group(1))\n'
+        '(ip.parent / "generated.txt").write_text("vendor output")\n'
+        'pathlib.Path("demo.xpr").write_text("project")\n'
+    )
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado/vivado_generator/ips/core/generated.txt"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.read_text() == "vendor output"
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+def test_export_preflights_sibling_staging_before_generators_when_flow_directories_alias(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    staged = tmp_path / "_build/vivado/vivado_generator/ips/core/data/init.coe"
+    assert staged.read_text() == "coefficients"
+    (tmp_path / "data/init.coe").write_text("changed source")
+    (tmp_path / "_build/vivado-export").symlink_to("vivado", target_is_directory=True)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(staged)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert staged.read_text() == "coefficients"
+    assert (tmp_path / "data/init.coe").read_text() == "changed source"
+
+
+def test_export_preflights_default_ownership_record_before_generators(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    build = tmp_path / "_build/vivado"
+    staged = build / "vivado_generator/ips/core/data/init.coe"
+    project = build / ".simplhdl-vivado-work/demo.xpr"
+    marker = build / ".simplhdl-vivado-export.json"
+    os.link(project, marker)
+    (tmp_path / "data/init.coe").write_text("changed source")
+    (tmp_path / "_build/vivado-export").symlink_to("vivado", target_is_directory=True)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert staged.read_text() == "coefficients"
+    assert project.read_text() == marker.read_text() == "project"
+
+
+def test_export_rechecks_sibling_output_alias_after_generators(tmp_path, export_project, monkeypatch):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    project = tmp_path / "_build/vivado/.simplhdl-vivado-work/demo.xpr"
+    output = tmp_path / "later-alias.zip"
+    called = tmp_path / "export-vendor-called"
+
+    class LaterGenerator(Generator):
+        priority = 0
+
+        def run(self, context, config, project, flow, generator_dir):
+            output.symlink_to(tmp_path / "_build/vivado/.simplhdl-vivado-work/demo.xpr")
+
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "vivado_generator": VivadoGenerator,
+        "later": LaterGenerator,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    monkeypatch.setenv("TOOL_CALLED", str(called))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "vivado-export", "-o", str(output)])
+    assert main() == 1
+    assert not called.exists()
+    assert output.is_symlink() and output.read_text() == "project"
+    assert project.read_text() == "project"
+
+
+def test_export_rechecks_sibling_outputs_before_archive_publication(tmp_path, export_project):
+    sibling = tmp_path / "_build/vivado"
+    sibling.mkdir(parents=True)
+    output = sibling / "demo.xpr"
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport os, subprocess\nfrom pathlib import Path\n"
+        'if os.environ.get("NESTED_VIVADO"):\n'
+        '    Path("demo.xpr").write_text("nested project")\n'
+        "else:\n"
+        '    env = dict(os.environ, NESTED_VIVADO="1")\n'
+        '    subprocess.run([os.environ["TEST_PYTHON"], "-m", "simplhdl", "vivado", "--step", "project"], '
+        'cwd=os.environ["PROJECT_ROOT"], env=env, check=True)\n'
+        '    Path("demo.xpr").write_text("export project")\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env={**export_project, "TEST_PYTHON": sys.executable, "PROJECT_ROOT": str(tmp_path)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert output.is_symlink() and output.read_text() == "nested project"
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+
+
+@pytest.mark.parametrize("kind", ["workspace", "public", "unrelated"])
+def test_export_checks_sibling_vivado_outputs_through_symlinked_nested_root(tmp_path, export_project, kind):
+    (tmp_path / "actual/inside").mkdir(parents=True)
+    (tmp_path / "build-link").symlink_to(tmp_path / "actual/inside", target_is_directory=True)
+    root = "build-link/../output"
+    vivado = [sys.executable, "-m", "simplhdl", "-o", root, "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    sibling = tmp_path / root / "vivado"
+    project = sibling / ".simplhdl-vivado-work/demo.xpr"
+    public = sibling / "demo.xpr"
+    output = project if kind == "workspace" else public if kind == "public" else sibling / "unrelated.zip"
+    if kind == "unrelated":
+        output.write_text("explicitly selected")
+    original = output.read_bytes()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", root, "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    if kind == "unrelated":
+        assert result.returncode == 0, result.stderr
+        with ZipFile(output) as archive:
+            assert archive.testzip() is None
+    else:
+        assert result.returncode != 0
+        assert "collid" in result.stderr.lower()
+        assert output.read_bytes() == original
+    assert public.is_symlink() and public.read_text() == "project"
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
+def test_export_does_not_claim_replaced_sibling_vivado_output(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado/.simplhdl-vivado-work/demo.xpr"
+    saved = output.with_name("saved-project.xpr")
+    output.rename(saved)
+    output.write_text("explicitly selected unrelated replacement")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+    assert saved.read_text() == "project"
+
+
+def test_export_does_not_trust_unverifiable_sibling_ownership_records(tmp_path, export_project):
+    sibling = tmp_path / "_build/vivado"
+    sibling.mkdir(parents=True)
+    marker = sibling / ".simplhdl-vivado-scripts.json"
+    marker.write_text("[]")
+    output = sibling / "unrelated.zip"
+    output.write_text("explicitly selected")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text() == "[]"
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+
+
+def test_export_leaves_replaced_sibling_workspace_record_untouched(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    sibling = tmp_path / "_build/vivado"
+    marker = sibling / ".simplhdl-vivado-work/.simplhdl-workspace.json"
+    original = marker.read_bytes()
+    replacement = sibling / "replacement.json"
+    replacement.write_bytes(original)
+    os.replace(replacement, marker)
+    output = sibling / "unrelated.zip"
+    output.write_text("explicitly selected")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_bytes() == original
+    assert (sibling / ".simplhdl-vivado-work/demo.xpr").read_text() == "project"
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+
+
+def test_export_replaces_selected_unrelated_file_inside_sibling_generator_directory(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado/vivado_generator/unrelated.zip"
+    output.write_text("explicitly selected")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+    retry = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+
+
 def test_export_allows_selected_unrelated_file_in_a_similarly_named_directory(tmp_path, export_project):
     directory = tmp_path / "_build/vivado-export/.simplhdl-vivado-export-user"
     directory.mkdir(parents=True)
