@@ -136,8 +136,8 @@ no inputs match. `get_files(flow)` also respects `usedin` and the target flow's 
 additional tool- or flow-specific conditions. Existing plugins that do not declare their inputs still run normally;
 their generator inputs cannot be identified reliably in an inspection view.
 
-Generators run in descending `priority` order; equal priorities retain registration order. The default is `50`, and the
-built-in Jinja2 generator uses `100` so templates are rendered before other generators. Override priorities by setting
+Generators run in descending `priority` order; equal priorities run in registered-name order by default. The default is
+`50`, and the built-in Jinja2 generator uses `100` so templates are rendered before other generators. Override priorities by setting
 `SIMPLHDL_GENERATORS` to a comma- or colon-separated list, or using the TOML file named by `SIMPLHDL_CONFIG`:
 
 ```toml
@@ -148,6 +148,23 @@ priority = ["jinja2", "peakrdl_generator"]
 
 `SIMPLHDL_GENERATORS` overrides configured values for its named generators. Generator priority is distinct from the
 file-ordering values below.
+
+`--parallel-generators` opts into running equal-priority peers concurrently. `--generator-workers N` sets a positive
+maximum number of Generator workers (default: detected CPU count, or one if unavailable). Each priority group finishes
+before the next begins. Peers must not depend on one another's outputs; give dependent Generators different priorities.
+The Project Model remains shared and edits are exclusive. Generator-specific directories organize default outputs;
+the Flow build directory remains accessible and neither directory is a filesystem sandbox. Legacy Generators receive
+their own directory as `self.builddir` and the shared Flow directory as `flow.builddir`.
+
+Before generation and at priority barriers, the core checks default Generator directories for overlapping identities
+and for redirections into directories containing declared file sources. It preserves symlinked user-selected output
+roots and directory search paths. These checks do not protect arbitrary plugin-selected paths or prevent plugins from
+modifying source files placed directly inside an ordinary Generator directory.
+
+The model is fully validated after parsing and after all Generators. `--validate-after-each-generator` is a debugging
+mode that serializes Generators even if parallel execution was requested, so validation really occurs after each one.
+Plugins must finish or join their own background Project Model work before their hook returns. On failure, core-owned
+workers already started are awaited and the Flow is not run. Configuration and directory naming remain provisional.
 
 ## File attributes and ordering
 

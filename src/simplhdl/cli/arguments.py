@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
@@ -11,6 +12,16 @@ from .. import __version__
 from ..api.v1 import Flow, RunContext
 from ..api.v1._runtime import plugin_errors
 from ..plugin.flow import FlowFactory
+
+
+def _positive_workers(value: str) -> int:
+    try:
+        workers = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("worker limit must be a positive integer") from exc
+    if workers < 1:
+        raise argparse.ArgumentTypeError("worker limit must be a positive integer")
+    return workers
 
 
 class _GuardedAction(argparse.Action):
@@ -118,6 +129,12 @@ def parse_arguments(
     parser.add_argument("--projectspec", type=Path, help="Project specification file")
     parser.add_argument(
         "--validate-after-each-generator", action="store_true", help="Debug: validate the model after each Generator"
+    )
+    parser.add_argument(
+        "--parallel-generators", action="store_true", help="Run independent Generator peers in parallel"
+    )
+    parser.add_argument(
+        "--generator-workers", type=_positive_workers, default=os.cpu_count() or 1, help="Maximum parallel Generators"
     )
     parser.add_argument(
         "--diagnostic-severity",

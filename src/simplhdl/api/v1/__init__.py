@@ -1810,8 +1810,9 @@ class Generator:
     scope-neutral register_diagnostics(registry) hook. Existing extension mechanisms can be reused where practical;
     their integration with API v1 remains under review. The output directories are a contract, not a filesystem sandbox.
 
-    An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The
-    handling of partial model changes and parallel workers remains under review.
+    An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. Already
+    admitted core workers are awaited, further mutations are rejected, and partial changes are not rolled back. The
+    per-generator debugging validation mode serializes generators even when parallel execution is requested.
 
     This class is provisional.
 
@@ -1833,13 +1834,12 @@ class Generator:
 
         A generator with no work returns without making changes. The core provides a generator-specific directory and
         a shared flow build directory through flow.build_dir. These directories are not a filesystem sandbox. The core
-        prepares the model for later priorities and validates according to the selected validation mode. Concurrent
-        preparation and validation details remain under review.
+        prepares the model for later priorities and validates according to the selected validation mode.
 
         Args:
             context: Run-scoped context provided by the core.
             config: This plugin's TOML section, or an empty mapping when absent.
-            project: Current project model; visibility of concurrent generator changes is still under review.
+            project: Shared model; reads observe completed edits, not partial edits.
             flow: Description of the target flow.
             generator_dir: Generator-specific default output directory.
         """

@@ -952,7 +952,9 @@ def test_export_retry_keeps_generator_output_protected_after_rejection(tmp_path,
         assert output.read_text() == "generated report"
 
 
-def test_qsys_export_repeats_with_relative_project_output_root(tmp_path):
+@pytest.mark.parametrize("workers", [None, 1, 2])
+@pytest.mark.parametrize("flow", ["quartus-export", "quartus-dse"])
+def test_qsys_export_repeats_with_relative_project_output_root(tmp_path, workers, flow):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     qsys = tmp_path / "system.qsys"
     qsys.write_text("<system/>\n")
@@ -961,7 +963,7 @@ def test_qsys_export_repeats_with_relative_project_output_root(tmp_path):
     )
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("quartus_sh", "quartus"):
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
         tool = bindir / name
         tool.write_text("#!/bin/sh\nexit 0\n")
         tool.chmod(0o755)
@@ -969,12 +971,17 @@ def test_qsys_export_repeats_with_relative_project_output_root(tmp_path):
     env["PATH"] = str(bindir)
     env.pop("SIMPLHDL_CONFIG", None)
     env.pop("SIMPLHDL_GENERATORS", None)
-    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", "quartus-export"]
+    parallel = [] if workers is None else ["--parallel-generators", "--generator-workers", str(workers)]
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", *parallel, flow]
     for _ in range(2):
         result = subprocess.run(command, cwd=tmp_path, env=env, text=True, capture_output=True)
         assert result.returncode == 0, result.stderr
-        with ZipFile(tmp_path / "build/quartus-export/demo.zip") as archive:
-            assert archive.read("demo/src/top.sv") == b"module top; endmodule\n"
+        if flow == "quartus-export":
+            with ZipFile(tmp_path / "build/quartus-export/demo.zip") as archive:
+                assert archive.read("demo/src/top.sv") == b"module top; endmodule\n"
+        else:
+            assert (tmp_path / "build/quartus-dse/project.tcl").is_file()
+        assert (tmp_path / "build" / flow / "quartus_generator/qsys/system/system.qsys").read_text() == "<system/>\n"
         assert qsys.read_text() == "<system/>\n"
 
 

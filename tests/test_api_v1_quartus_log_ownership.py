@@ -6,6 +6,7 @@ import subprocess
 import sys
 from importlib.metadata import EntryPoint
 from io import StringIO
+from threading import Barrier, Event
 
 import pytest
 
@@ -238,7 +239,8 @@ def test_export_log_record_does_not_follow_generator_created_source_alias(tmp_pa
 )
 @pytest.mark.parametrize("flow", ["quartus-export", "quartus-dse"])
 @pytest.mark.parametrize("linked_root", [False, True])
-def test_export_preserves_owned_log_newly_referenced_by_qsys(tmp_path, reference, alias, flow, linked_root):
+@pytest.mark.parametrize("parallel", [False, True])
+def test_export_preserves_owned_log_newly_referenced_by_qsys(tmp_path, reference, alias, flow, linked_root, parallel):
     project = tmp_path / "project"
     project.mkdir()
     (project / "top.sv").write_text("module top; endmodule\n")
@@ -262,7 +264,8 @@ def test_export_preserves_owned_log_newly_referenced_by_qsys(tmp_path, reference
         actual = tmp_path / "actual-build"
         actual.mkdir()
         (project / "build").symlink_to(actual, target_is_directory=True)
-    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", flow]
+    options = ["--parallel-generators", "--generator-workers", "2"] if parallel else []
+    command = [sys.executable, "-m", "simplhdl", "--projectspec", "project.yml", "-o", "build", *options, flow]
     first = subprocess.run(command, cwd=project, env=env, text=True, capture_output=True)
     assert first.returncode == 0, first.stderr
     log = project / "build" / flow / "simplhdl.log"
@@ -373,8 +376,11 @@ def test_export_preserves_log_needed_by_newly_generated_qsys(tmp_path, monkeypat
 
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("debug", [False, True])
+@pytest.mark.parametrize("parallel", [False, True])
 @pytest.mark.parametrize("flow,flow_class", [("quartus-export", QuartusExportFlow), ("quartus-dse", QuartusDseFlow)])
-def test_auxiliary_log_waits_for_all_generator_priorities(tmp_path, monkeypatch, fail, debug, flow, flow_class):
+def test_auxiliary_log_waits_for_all_generator_priorities(
+    tmp_path, monkeypatch, fail, debug, parallel, flow, flow_class
+):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
@@ -426,6 +432,8 @@ def test_auxiliary_log_waits_for_all_generator_priorities(tmp_path, monkeypatch,
         monkeypatch.setattr(factory, "registry", {})
     monkeypatch.setattr(CoreProject, "_instance", None)
     mode = ["--validate-after-each-generator"] if debug else []
+    if parallel:
+        mode += ["--parallel-generators", "--generator-workers", "2"]
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *mode, flow])
     root = logging.getLogger()
     root.addHandler(handler)
@@ -450,7 +458,8 @@ def test_auxiliary_log_waits_for_all_generator_priorities(tmp_path, monkeypatch,
         handler.close()
 
 
-def test_first_generation_failure_does_not_create_flow_log(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("workers", [None, 1, 2])
+def test_first_generation_failure_does_not_create_flow_log(tmp_path, monkeypatch, caplog, workers):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
@@ -468,8 +477,9 @@ def test_first_generation_failure_does_not_create_flow_log(tmp_path, monkeypatch
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
     monkeypatch.setattr(CoreProject, "_instance", None)
+    parallel = [] if workers is None else ["--parallel-generators", "--generator-workers", str(workers)]
     monkeypatch.setattr(
-        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "quartus-export"]
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *parallel, "quartus-export"]
     )
     assert main() == 1
     flow_dir = tmp_path / "build/quartus-export"
@@ -477,3 +487,182 @@ def test_first_generation_failure_does_not_create_flow_log(tmp_path, monkeypatch
     assert not (flow_dir / ".simplhdl-quartus-export-log.json").exists()
     assert "first-run generator diagnostic" in caplog.text
     assert "Flow file log was not written" in caplog.text
+
+
+@pytest.mark.parametrize("flow,flow_class", [("quartus-export", QuartusExportFlow), ("quartus-dse", QuartusDseFlow)])
+def test_parallel_generator_failure_joins_peer_without_publishing_log(tmp_path, monkeypatch, caplog, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\nprintf "invoked\\n" >> "{calls}"\n')
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    first = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert first.returncode == 0, first.stderr
+    flow_dir = tmp_path / "build" / flow
+    log = flow_dir / "simplhdl.log"
+    marker = flow_dir / f".simplhdl-{flow}-log.json"
+    original, marker_original, calls_before = log.read_bytes(), marker.read_bytes(), calls.read_bytes()
+    started = Barrier(2, timeout=5)
+    failed = Event()
+    events = []
+
+    class Failing(Generator):
+        priority = 100
+
+        def run(self, context, config, project, info, generator_dir):
+            started.wait()
+            logging.getLogger(__name__).warning("parallel failure diagnostic")
+            failed.set()
+            raise GeneratorError("intentional parallel failure")
+
+    class Peer(Generator):
+        priority = 100
+
+        def run(self, context, config, project, info, generator_dir):
+            started.wait()
+            assert failed.wait(5)
+            assert log.read_bytes() == original
+            logging.getLogger(__name__).warning("parallel peer joined")
+            events.append("peer joined")
+
+    class Later(Generator):
+        priority = 10
+
+        def run(self, context, config, project, info, generator_dir):
+            events.append("later")
+
+    classes = {"parser": SimplHdlParser, "a-fail": Failing, "b-peer": Peer, "later": Later, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "--parallel-generators",
+            "--generator-workers",
+            "2",
+            flow,
+        ],
+    )
+    assert main() == 1
+    assert events == ["peer joined"]
+    assert log.read_bytes() == original
+    assert marker.read_bytes() == marker_original
+    assert calls.read_bytes() == calls_before
+    assert "parallel failure diagnostic" in caplog.text
+    assert "parallel peer joined" in caplog.text
+    assert "Flow file log was not written" in caplog.text
+    logging.getLogger(__name__).warning("unrelated after parallel failure")
+    assert log.read_bytes() == original
+
+
+@pytest.mark.parametrize("flow,flow_class", [("quartus-export", QuartusExportFlow), ("quartus-dse", QuartusDseFlow)])
+def test_parallel_peer_logs_are_published_in_order_after_priority_barrier(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("quartus_sh", "quartus", "quartus_dse"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(bindir)
+    env.pop("SIMPLHDL_CONFIG", None)
+    env.pop("SIMPLHDL_GENERATORS", None)
+    first = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert first.returncode == 0, first.stderr
+    log = tmp_path / "build" / flow / "simplhdl.log"
+    original = log.read_bytes()
+    started = Barrier(2, timeout=5)
+    first_logged, second_logged = Event(), Event()
+
+    class First(Generator):
+        priority = 100
+
+        def run(self, context, config, project, info, generator_dir):
+            started.wait()
+            assert log.read_bytes() == original
+            logging.getLogger(__name__).warning("parallel first message")
+            first_logged.set()
+
+    class Second(Generator):
+        priority = 100
+
+        def run(self, context, config, project, info, generator_dir):
+            started.wait()
+            assert first_logged.wait(5)
+            assert log.read_bytes() == original
+            logging.getLogger(__name__).warning("parallel second message")
+            second_logged.set()
+
+    class Later(Generator):
+        priority = 10
+
+        def run(self, context, config, project, info, generator_dir):
+            assert second_logged.is_set()
+            assert log.read_bytes() == original
+            logging.getLogger(__name__).warning("later priority message")
+
+    classes = {"parser": SimplHdlParser, "first": First, "second": Second, "later": Later, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setenv("PATH", str(bindir))
+    monkeypatch.delenv("SIMPLHDL_GENERATORS", raising=False)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            "--parallel-generators",
+            "--generator-workers",
+            "2",
+            flow,
+        ],
+    )
+    assert main() is None
+    text = log.read_text()
+    messages = ["parallel first message", "parallel second message", "later priority message"]
+    assert all(text.count(message) == 1 for message in messages)
+    assert [text.index(message) for message in messages] == sorted(text.index(message) for message in messages)
