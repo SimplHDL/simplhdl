@@ -119,6 +119,38 @@ def test_export_reruns_and_failure_preserves_previous_archive(tmp_path, export_p
     assert any("fake vendor invocation" in path.read_text() or "CalledShError" in path.read_text() for path in logs)
 
 
+def test_export_can_select_its_owned_default_archive_explicitly(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado-export/demo.zip"
+    second = subprocess.run(
+        [*command, "-o", str(output)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode == 0, second.stderr
+    third = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert third.returncode == 0, third.stderr
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_export_rejects_aliases_of_its_owned_default_archive(tmp_path, export_project, kind):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado-export/demo.zip"
+    original = output.read_bytes()
+    alias = tmp_path / "archive-alias.zip"
+    if kind == "symlink":
+        alias.symlink_to(output)
+    else:
+        os.link(output, alias)
+    second = subprocess.run(
+        [*command, "-o", str(alias)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode != 0
+    assert output.read_bytes() == alias.read_bytes() == original
+
+
 @pytest.mark.parametrize("kind", ["source", "related", "symlink", "hardlink", "staged"])
 def test_export_rejects_archive_destinations_that_alias_inputs(tmp_path, export_project, kind):
     source = tmp_path / "data/init.coe"
@@ -682,6 +714,25 @@ def test_export_cannot_replace_an_earlier_owned_workspace_output(tmp_path, expor
     )
     assert second.returncode != 0
     assert project.read_bytes() == original
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_export_rejects_aliases_of_an_earlier_workspace_output(tmp_path, export_project, kind):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    (workspace,) = (tmp_path / "_build/vivado-export").glob(".simplhdl-vivado-export-*")
+    project = workspace / "demo.xpr"
+    alias = tmp_path / "project-alias.zip"
+    if kind == "symlink":
+        alias.symlink_to(project)
+    else:
+        os.link(project, alias)
+    second = subprocess.run(
+        [*command, "-o", str(alias)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode != 0
+    assert project.read_text() == alias.read_text() == "project"
 
 
 @pytest.mark.parametrize("replacement", ["missing", "unrelated"])

@@ -118,9 +118,17 @@ class VivadoExportFlow(Flow):
             try:
                 _check_default_archive(default_output, marker)
             except ValueError:
-                pass  # An unverified file is not a known plugin output.
+                # The output may have gained a hard link or been modified since
+                # publication. Its recorded identity still prevents aliasing it.
+                if _known_default_archive(default_output, marker):
+                    protected.update((marker, default_output))
             else:
-                protected.update((marker, default_output))
+                if not output.is_symlink() and output.parent.resolve() / output.name == default_output:
+                    default = True
+                    _check_export_destination(marker, protected | {output})
+                    protected.add(marker)
+                else:
+                    protected.update((marker, default_output))
         _check_export_destination(output, protected)
         if default:
             _check_default_archive(output, marker)
@@ -215,7 +223,13 @@ def _known_export_outputs(builddir: Path) -> set[Path]:
             outputs.add(marker)
             for name, state in files.items():
                 path = directory / name
-                if not path.is_symlink() and path.is_file() and _archive_state(path) == state:
+                if (
+                    isinstance(state, list)
+                    and len(state) == 5
+                    and not path.is_symlink()
+                    and path.is_file()
+                    and _identity(path) == state[:2]
+                ):
                     outputs.add(path)
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -285,6 +299,16 @@ def _check_default_archive(output: Path, marker: Path) -> None:
             raise ValueError
     except (OSError, ValueError, TypeError) as exc:
         raise ValueError(f"Unknown Vivado export archive ownership: {output}") from exc
+
+
+def _known_default_archive(output: Path, marker: Path) -> bool:
+    try:
+        if output.is_symlink() or marker.is_symlink() or not output.is_file() or not marker.is_file():
+            return False
+        data = json.loads(marker.read_text())
+        return data["marker_identity"] == _identity(marker) and data["output"][:2] == _identity(output)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def _record_default_archive(output: Path, marker: Path) -> None:
