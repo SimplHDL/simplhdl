@@ -9,6 +9,7 @@ from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
+from tests.validation_observation import ValidationObservation
 
 
 def install_plugins(monkeypatch, tmp_path, classes):
@@ -39,7 +40,7 @@ def test_typed_files_in_shared_hierarchy_keep_order_locations_and_supplied_paths
                 FileType("plugin.parent", default_usage="simulation", properties={"flags": FileProperty(["base"])})
             )
             context.file_types.register(FileType("plugin.child", parents=["plugin.parent"]))
-            with project.edit() as edit:
+            with project.edit():
                 shared, created = project.get_or_create_fileset(source_id="shared", name="inputs", library="work")
                 assert created
                 same, created = project.get_or_create_fileset(source_id="shared", name="other", library="work")
@@ -57,7 +58,7 @@ def test_typed_files_in_shared_hierarchy_keep_order_locations_and_supplied_paths
                     source_location=SourceLocation(spec_path, line=2),
                 )
                 project.update_file(first, properties={"flags": ["changed"]})
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -90,7 +91,7 @@ def test_typed_file_order_conflict_reports_declared_locations(tmp_path, monkeypa
 
         def parse(self, context, config, project, spec_path):
             context.file_types.register(FileType("plugin.source"))
-            with project.edit() as edit:
+            with project.edit():
                 fileset = project.add_fileset("inputs")
                 first = fileset.add_file(
                     tmp_path / "first", file_type="plugin.source", source_location=SourceLocation(spec_path, line=3)
@@ -101,7 +102,7 @@ def test_typed_file_order_conflict_reports_declared_locations(tmp_path, monkeypa
                     before=[first],
                     source_location=SourceLocation(spec_path, line=4),
                 )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):

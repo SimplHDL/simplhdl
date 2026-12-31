@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import MutableMapping, MutableSequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -38,70 +39,72 @@ class Project(metaclass=_ProjectSingleton):
     _instance: Project | None = None
 
     def __init__(self, name: str, **attributes) -> None:
-        self._name = name
+        from ._guarded_settings import GuardedCell, GuardedSettings, SettingsCoordinator
+        from ._guarded_targets import GuardedTargets
+
+        self._settings_coordinator = SettingsCoordinator()
+        self._name = GuardedCell(self._settings_coordinator, name)
         self._designs: list[Design] = []
-        self._part: str | None = None
-        self._generics: dict[str, str] = {}
-        self._parameters: dict[str, str] = {}
-        self._defines: dict[str, str] = {}
-        self._plusargs: dict[str, str] = {}
-        self._hooks: dict[str, list[str]] = {}
-        self._targets: dict[str, Target] = {}
-        self._builddir: Path | None = None
+        self._part = GuardedCell(self._settings_coordinator, None)
+        self._generics = GuardedSettings(self._settings_coordinator)
+        self._parameters = GuardedSettings(self._settings_coordinator)
+        self._defines = GuardedSettings(self._settings_coordinator)
+        self._plusargs = GuardedSettings(self._settings_coordinator)
+        self._hooks = GuardedSettings(self._settings_coordinator)
+        self._targets = GuardedTargets(self._settings_coordinator)
+        self._builddir = GuardedCell(self._settings_coordinator, None)
 
     @property
     def name(self) -> str:
-        return self._name
+        return self._name.value
 
     @name.setter
     def name(self, name: str) -> None:
-        self._name = name
+        self._name.value = name
 
     @property
     def buildDir(self) -> Path | None:
-        return self._builddir
+        return self._builddir.value
 
     @buildDir.setter
     def buildDir(self, path: Path):
-        self._builddir = path
+        self._builddir.value = path
 
     @property
     def defaultDesign(self) -> Design | None:
-        if self._designs:
-            return self._designs[0]
-        else:
-            return None
+        with self._settings_coordinator.read():
+            return self._designs[0] if self._designs else None
 
     @property
     def part(self) -> str | None:
-        return self._part
+        return self._part.value
 
     @part.setter
     def part(self, part: str) -> None:
-        self._part = part
+        self._part.value = part
 
     @property
-    def generics(self) -> dict[str, str]:
+    def generics(self) -> MutableMapping[str, object]:
         return self._generics
 
     @property
-    def parameters(self) -> dict[str, str]:
+    def parameters(self) -> MutableMapping[str, object]:
         return self._parameters
 
     @property
-    def defines(self) -> dict[str, str]:
+    def defines(self) -> MutableMapping[str, object]:
         return self._defines
 
     @property
-    def plusargs(self) -> dict[str, str]:
+    def plusargs(self) -> MutableMapping[str, object]:
         return self._plusargs
 
     @property
-    def hooks(self) -> dict[str, list[str]]:
+    def hooks(self) -> MutableMapping[str, MutableSequence[str]]:
         return self._hooks
 
     @property
-    def targets(self) -> dict[str, Target]:
+    def targets(self) -> MutableMapping[str, Target]:
         return self._targets
 
     @property
@@ -118,8 +121,10 @@ class Project(metaclass=_ProjectSingleton):
             raise ProjectError(f"Target '{name}' not found")
 
     def add_design(self, design: Design) -> None:
-        design._project = self
-        self._designs.append(design)
+        with self._settings_coordinator.write():
+            design._settings_coordinator.attach(self._settings_coordinator)
+            design._project = self
+            self._designs.append(design)
 
     def add_define(self, name: str, value: str) -> None:
         if name in self._defines:
@@ -152,10 +157,11 @@ class Project(metaclass=_ProjectSingleton):
             self._hooks[name] = [command]
 
     def add_target(self, target: Target) -> None:
-        if target.name in self._targets:
-            logger.warning(f"Ignore '{target.name}', target already exists")
-        else:
-            self._targets[target.name] = target
+        with self._settings_coordinator.write():
+            if target.name in self._targets:
+                logger.warning(f"Ignore '{target.name}', target already exists")
+            else:
+                self._targets[target.name] = target
 
     def validate(self) -> None:
         for design in self._designs:

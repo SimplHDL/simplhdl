@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import PosixPath, PurePosixPath, PureWindowsPath, WindowsPath
 
 from ...project.project import ProjectError
 
@@ -16,7 +17,21 @@ def detached(value):
             continue
         seen.add(id(item))
         kind = type(item)
-        if kind in (type(None), bool, int, float, complex, str, bytes, bytearray):
+        if kind in (
+            type(None),
+            bool,
+            int,
+            float,
+            complex,
+            str,
+            bytes,
+            bytearray,
+            range,
+            PosixPath,
+            PurePosixPath,
+            PureWindowsPath,
+            WindowsPath,
+        ):
             continue
         if kind is dict:
             pending.extend(item.keys())
