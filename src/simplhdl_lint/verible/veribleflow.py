@@ -1,96 +1,71 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
 try:
     from importlib.resources import files as resources_files
 except ImportError:
     from importlib_resources import files as resources_files
-import logging
-import os
-from argparse import Namespace
-from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
-from simplhdl import Project
-from simplhdl.plugin import FlowBase, FlowError
-from simplhdl.project.files import (
-    SystemVerilogFile,
-    VerilogIncludeFile,
-    VerilogFile,
-)
+from simplhdl.api.v1 import Flow, FlowInfo
+from simplhdl.plugin import FlowError
 from simplhdl.utils import CalledShError, generate_from_template, sh
 
+from .._safety import preflight_auxiliary_outputs
 from ..resources.templates import verible as templates
 
-logger = logging.getLogger(__name__)
 
-
-class VeribleFlow(FlowBase):
+class VeribleFlow(Flow):
     @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("verible-verilog-lint", help="Verible Lint Flow")
-        parser.add_argument(
-            "--fix",
-            action="store_true",
-            help="Fix style formatting (Note: this modifies the source)",
-        )
+    def add_arguments(cls, parser):
+        parser.add_argument("--fix", action="store_true", help="Fix style formatting (Note: this modifies the source)")
         parser.add_argument("-r", "--rules", action="store", help="Rule configuration file")
-        parser.add_argument(
-            "-f",
-            "--files",
-            type=lambda p: Path(p).absolute(),
-            nargs="+",
-            default=[],
-            help="Manually specify file list",
-        )
+        parser.add_argument("-f", "--files", type=lambda p: Path(p).absolute(), nargs="+", default=[])
 
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
-        super().__init__(name, args, project, builddir)
-        self.templates = templates
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"default"}, build_dir=build_dir)
 
-    def setup(self):
-        os.makedirs(self.builddir, exist_ok=True)
+    def run(self, context, config, project, info):
+        run_verible(context.cli.args, project, info.build_dir, context.file_types)
 
-    def generate(self):
-        if self.args.rules:
-            self.rules = self.args.rules
-        elif os.getenv("SIMPLHDL_VERIBLE_CONFIG"):
-            rules = os.getenv("SIMPLHDL_VERIBLE_CONFIG")
-            if not Path(rules).exists():
-                raise FlowError(f"Rules file {rules} does not exist")
-            self.rules = rules
-        else:
-            templatedir = resources_files(self.templates)
-            environment = Environment(loader=FileSystemLoader(templatedir), trim_blocks=True)
-            template = environment.get_template("rules.cfg.j2")
-            generate_from_template(template, self.builddir)
-            self.rules = "rules.cfg"
 
-    def execute(self):
-        errors = False
-        command = [
-            "verible-verilog-lint",
-            "--check_syntax=false",
-            "--ruleset=none",
-            "--rules_config",
-            self.rules,
+def run_verible(args, project, builddir, file_types):
+    preflight_auxiliary_outputs(project, args, builddir, {"verible"})
+    builddir.mkdir(parents=True, exist_ok=True)
+    if args.rules:
+        rules = args.rules
+    elif os.getenv("SIMPLHDL_VERIBLE_CONFIG"):
+        rules = os.environ["SIMPLHDL_VERIBLE_CONFIG"]
+        if not Path(rules).exists():
+            raise FlowError(f"Rules file {rules} does not exist")
+    else:
+        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+        generate_from_template(environment.get_template("rules.cfg.j2"), builddir)
+        rules = "rules.cfg"
+    command = ["verible-verilog-lint", "--check_syntax=false", "--ruleset=none", "--rules_config", rules]
+    if args.fix:
+        command.append("--autofix=inplace")
+    if args.files:
+        files = [Path(f) for f in args.files if Path(f).suffix.lower() in (".v", ".sv", ".vh", ".svh")]
+    else:
+        files = [
+            f.path
+            for f in project.files()
+            if f.file_type is not None
+            and any(
+                file_types.is_kind_of(f.file_type, kind)
+                for kind in ("verilogfile", "systemverilogfile", "verilogincludefile")
+            )
         ]
-
-        if self.args.fix:
-            command += ["--autofix=inplace"]
-
-        file_types = (VerilogIncludeFile, VerilogFile, SystemVerilogFile)
-        files = [f for f in self.project.defaultDesign.files() if isinstance(f, file_types)]
-        for file in files:
-            try:
-                cmd = command + [str(file.path)]
-                sh(cmd, cwd=self.builddir, output=True)
-            except CalledShError as e:
-                errors = True
-                print(e)
-
-        if errors:
-            return SystemError
-
-    def run(self) -> None:
-        self.setup()
-        self.generate()
-        self.execute()
+    errors = False
+    for file in files:
+        try:
+            sh([*command, str(file)], cwd=builddir, output=True)
+        except CalledShError as exc:
+            errors = True
+            print(exc)
+    if errors:
+        raise SystemError

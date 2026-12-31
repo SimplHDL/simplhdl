@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import networkx as nx
 
 from .api.v1 import Flow as V1Flow
-from .api.v1 import CliArguments, FlowInfo, RunContext
+from .api.v1 import CliArguments, DiagnosticFailure, FlowInfo, RunContext
 from .api.v1 import Generator as V1Generator
 from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
@@ -31,7 +31,7 @@ from .plugin.flow import (
     _release_flow_log,
     inspection_selection,
 )
-from .plugin.generator import GeneratorError, GeneratorFactory
+from .plugin.generator import GeneratorBase, GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
 from .project.design import Design
@@ -107,7 +107,8 @@ def _flow_log(builddir, project):
     try:
         yield
     except Exception as exc:
-        _record_flow_failure(handler, exc)
+        cause = exc.__cause__ if isinstance(exc, DiagnosticFailure) and exc.__cause__ is not None else exc
+        _record_flow_failure(handler, cause)
         raise
     finally:
         _release_flow_log(handler)
@@ -451,6 +452,17 @@ class Simplhdl:
                     "implementation": FlowCategory.IMPLEMENTATION,
                 }
                 if len(info.categories) != 1 or next(iter(info.categories)) not in categories:
+                    # The default legacy execution selector cannot select an input when its
+                    # declared types are absent. Do not infer this for overridden selectors.
+                    if (
+                        generator.supported_file_types is not None
+                        and type(generator).get_files is GeneratorBase.get_files
+                        and type(generator).accepts_file is GeneratorBase.accepts_file
+                        and not any(
+                            isinstance(file, generator.supported_file_types) for file in project.defaultDesign.files()
+                        )
+                    ):
+                        continue
                     raise FlowError("Cannot represent v1 flow purposes for a legacy generator")
                 try:
                     tools = {FlowTools[name.upper()] for name in info.tools}
