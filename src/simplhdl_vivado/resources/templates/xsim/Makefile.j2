@@ -1,56 +1,15 @@
-XVLOG := xvlog
-XVHDL := xvhdl
-XELAB := xelab
-XSIM := xsim
+.PHONY: compile elaborate simulate gui
 
-XVLOG_FLAGS := {{xvlog_args|replace('#', '\#')}}
-XVHDL_FLAGS := {{xvhdl_args|replace('#', '\#')}}
-XELAB_FLAGS := {{xelab_args|replace('#', '\#')}}
-XSIM_FLAGS := {{xsim_args|replace('#', '\#')}}
-
-include project.mk
--include cocotb.mk
-
-.PHONY: clean compile elaborate simulate gui
-
-
-simulate: elaborate
-	$(XSIM) --runall $(XSIM_FLAGS) $(TOPLEVELS)
-
-
-gui: elaborate
-	$(XSIM) $(XSIM_FLAGS) $(TOPLEVELS) -gui
-
+compile:
+{% for command in compile_commands %}
+	{{ command }}
+{% endfor %}
 
 elaborate: compile
-	$(XELAB) $(XELAB_FLAGS) $(TOPLEVELS)
+	{{ elaborate_command }}
 
+simulate: elaborate
+	{{ simulate_command }}
 
-compile: $(VERILOG_FILESETS) $(VHDL_FILESETS)
-
-
-include dependencies.mk
-include *.files
-
-
-$(LIBRARIES):
-	mkdir -p $@
-
-
-%-vhdl.fileset.com: %-vhdl.fileset %-vhdl.files | $(LIBRARIES)
-	$(XVHDL) $(XVHDL_FLAGS) -f $<
-	@touch $@
-
-
-%-verilog.fileset.com: %-verilog.fileset %-verilog.files | $(LIBRARIES)
-	$(XVLOG) $(XVLOG_FLAGS) -f $<
-	@touch $@
-
-
-%-systemverilog.fileset.com: %-systemverilog.fileset %-systemverilog.files | $(LIBRARIES)
-	$(XVLOG) $(XVLOG_FLAGS) -f $<
-	@touch $@
-
-
-clean:
-	rm -rf $(LIBRARIES)
+gui: elaborate
+	{{ gui_command }}

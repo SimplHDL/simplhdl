@@ -48,6 +48,5 @@ def test_xsim_generated_input_with_relative_output_root(tmp_path, monkeypatch, c
     if inspect:
         assert str(generated) in capsys.readouterr().out.replace("\n", "")
     else:
-        assert (build / "tool.args").exists()
-        assert any(str(generated) in file.read_text() for file in build.glob("*.fileset"))
+        assert str(generated) in (build / "tool.args").read_text().splitlines()
     assert template.read_text() == "module {{ 'top' }}; endmodule\n"
