@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -12,7 +13,7 @@ from simplhdl.plugin.flow import FlowError, FlowTools
 from simplhdl.plugin.simulationflow import SimulationFlow
 from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import CocotbPythonFile, HdlSearchPath, SystemVerilogFile, VerilogFile, VerilogIncludeFile
-from simplhdl.utils import generate_from_template, sh
+from simplhdl.utils import generate_from_template, same_path, sh
 
 from .resources.templates import icarus as icarustemplates
 
@@ -78,9 +79,37 @@ class IcarusFlow(SimulationFlowV1):
         templates = ["Makefile.j2", "simplhdl_iverilog_dump.v.j2", "cmds.f.j2", "sources.mk.j2"]
         if self.cocotb_top is not None:
             templates.append("cocotb.mk.j2")
-        self.check_output_destinations([self.builddir / Path(name).with_suffix("") for name in templates])
-        self.copy_memory_files()
+        outputs = [self.builddir / Path(name).with_suffix("") for name in templates] + [self.builddir / "sim.vvp"]
+        if self.args.wavedump:
+            outputs.append(self.builddir / f"waves.{self.args.wavedump}")
+        self.check_output_destinations(outputs)
+        memory_outputs = [self.builddir / file.path.name for file in self.files if self.is_type(file, "memoryfile")]
+        for index, output in enumerate(outputs):
+            if any(same_path(output, other) for other in [*outputs[:index], *memory_outputs]):
+                raise FlowError(f"Simulation output {output} aliases another output")
         env = Environment(loader=FileSystemLoader(resources_files(icarustemplates)), trim_blocks=True)
+        # Icarus expands environment references after tokenizing command files.
+        # Use that mechanism where literal paths would be split or substituted.
+        bindings = []
+
+        def command_path(value, *, include=False):
+            path = str(value)
+            if "\n" in path or "\r" in path:
+                raise FlowError(f"Icarus input path contains a newline: {path!r}")
+            if "$(" in path or "${" in path or (include and any(c.isspace() or c == "+" for c in path)):
+                name = f"SIMPLHDL_ICARUS_PATH_{len(bindings)}"
+                bindings.append(f"{name}={shlex.quote(path).replace('$', '$$')}")
+                return f"$({name})"
+            return path
+
+        def make_prerequisite(value):
+            path = str(value).replace("$", "$$")
+            return re.sub(r"(\\*)([\s#:;|*?\[])", lambda match: match[1] * 2 + "\\" + match[2], path)
+
+        incdirs = [command_path(path, include=True) for path in self.include_dirs()]
+        sources = [command_path(file.path) for file in files]
+        self.copy_memory_files()
+        env.filters["make_prerequisite"] = make_prerequisite
         tops = " ".join(shlex.quote(top) for top in self.toplevels)
         params = " ".join(
             shlex.quote(f"-P{top}.{key}={value}") for top in self.toplevels for key, value in project.parameters.items()
@@ -89,7 +118,9 @@ class IcarusFlow(SimulationFlowV1):
             "timescale": self.args.timescale,
             "wavedump": self.args.wavedump,
             "files": files,
-            "incdirs": self.include_dirs(),
+            "incdirs": incdirs,
+            "sources": sources,
+            "path_bindings": " ".join(bindings),
             "defines": [f"+define+{key}={value}" for key, value in project.defines.items()],
             "toplevels": tops,
             "dump_toplevels": ", ".join(self.toplevels),

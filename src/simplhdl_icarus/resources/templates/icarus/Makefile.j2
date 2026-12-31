@@ -14,7 +14,7 @@ VVP_FLAGS := {{vvp_args}}
 -include sources.mk
 
 $(VVP_FILE): $(SRCS) $(CMDS_FILE) Makefile
-	$(IVERILOG) $(IVERILOG_FLAGS) -f $(CMDS_FILE) $(TOP) -o $(VVP_FILE)
+	{{path_bindings}} $(IVERILOG) $(IVERILOG_FLAGS) -f $(CMDS_FILE) $(TOP) -o $(VVP_FILE)
 
 compile: $(VVP_FILE)
 
