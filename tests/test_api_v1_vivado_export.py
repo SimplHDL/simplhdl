@@ -276,6 +276,16 @@ def test_export_respects_parent_traversal_through_symlinked_build_root(tmp_path,
     assert (tmp_path / "data/init.coe").read_text() == "coefficients"
 
 
+def test_vivado_respects_parent_traversal_through_symlinked_build_root(tmp_path, export_project):
+    (tmp_path / "actual/inside").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "actual/inside", target_is_directory=True)
+    command = [sys.executable, "-m", "simplhdl", "-o", "link/../output", "vivado", "--step", "project"]
+    result = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "actual/output/vivado/demo.xpr").is_file()
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+
+
 @pytest.mark.parametrize("options", [["--parallel-generators"], ["--validate-after-each-generator"]])
 def test_export_runs_with_generator_scheduling_modes(tmp_path, export_project, options):
     (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
@@ -674,7 +684,7 @@ def test_export_cannot_replace_an_earlier_owned_workspace_output(tmp_path, expor
     assert project.read_bytes() == original
 
 
-@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("linked", [False, True, "parent"])
 def test_export_mcp_log_requires_its_run_path_and_server_session(tmp_path, export_project, monkeypatch, linked):
     import asyncio
 
@@ -685,7 +695,11 @@ def test_export_mcp_log_requires_its_run_path_and_server_session(tmp_path, expor
 
     monkeypatch.setenv("PATH", export_project["PATH"])
     outputdir = "_build"
-    if linked:
+    if linked == "parent":
+        (tmp_path / "actual/inside").mkdir(parents=True)
+        (tmp_path / "build-link").symlink_to(tmp_path / "actual/inside", target_is_directory=True)
+        outputdir = "build-link/../output"
+    elif linked:
         (tmp_path / "actual").mkdir()
         (tmp_path / "build-link").symlink_to(tmp_path / "actual", target_is_directory=True)
         outputdir = "build-link"
@@ -711,5 +725,44 @@ def test_export_mcp_log_requires_its_run_path_and_server_session(tmp_path, expor
             await first.call_tool("read_flow_log", {"flow": "vivado-export", "project_dir": str(tmp_path)})
         with pytest.raises(ToolError, match="no longer verifiable"):
             await second.call_tool("read_flow_log", options)
+
+    asyncio.run(exercise())
+
+
+def test_vivado_mcp_log_survives_parent_traversal_through_symlink(tmp_path, export_project, monkeypatch):
+    import asyncio
+
+    pytest.importorskip("mcp.server.mcpserver")
+    from simplhdl_mcp.server import create_server
+
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    (tmp_path / "actual/inside").mkdir(parents=True)
+    (tmp_path / "build-link").symlink_to(tmp_path / "actual/inside", target_is_directory=True)
+    server = create_server()
+
+    async def exercise():
+        run = await server.call_tool(
+            "run_flow",
+            {
+                "flow": "vivado",
+                "project_dir": str(tmp_path),
+                "outputdir": "build-link/../output",
+                "step": "project",
+                "verbose": 1,
+            },
+        )
+        result = run.structured_content
+        assert result["returncode"] == 0, result
+        report = await server.call_tool(
+            "read_flow_log",
+            {
+                "flow": "vivado",
+                "project_dir": str(tmp_path),
+                "outputdir": "build-link/../output",
+                "log_file": result["log_file"],
+            },
+        )
+        assert "project.tcl" in report.structured_content["logs"]["simplhdl.log"]
+        assert "vivado.log" in report.structured_content["unavailable_logs"]
 
     asyncio.run(exercise())

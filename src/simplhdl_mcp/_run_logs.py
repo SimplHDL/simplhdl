@@ -30,7 +30,10 @@ class _RunLog:
         self.dir_fd = self.log_fd = self.marker_fd = None
         self.log_state = None
         try:
-            directory = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=build_dir))
+            created = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=build_dir))
+            # mkdtemp returns an abspath that collapses '..' lexically, which may
+            # differ from traversal through a symlink in the selected build root.
+            directory = build_dir / created.name
             self.path = directory / "simplhdl.log"
             self.dir_fd = os.open(directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.root_fd)
             self.log_fd = os.open(

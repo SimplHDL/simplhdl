@@ -11,7 +11,7 @@ from .staging import _atomic_copy, _file_state, _identity
 
 
 def _write_json(path: Path, value, *, identify_marker=False) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent.resolve(), delete=False) as stream:
         temporary = Path(stream.name)
         if identify_marker:
             info = os.fstat(stream.fileno())

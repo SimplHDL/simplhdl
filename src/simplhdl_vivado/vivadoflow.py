@@ -311,7 +311,8 @@ class VivadoFlow(Flow):
                 raise ValueError("Unsafe session Vivado Flow log directory")
             return directory
         for _ in range(8):
-            directory = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=builddir))
+            created = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=builddir.resolve()))
+            directory = builddir / created.name
             if not any(path.is_relative_to(directory.resolve()) for path in protected):
                 return directory
         raise ValueError("Cannot allocate a Vivado Flow log without colliding with a project input")
