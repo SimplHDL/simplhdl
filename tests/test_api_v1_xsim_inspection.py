@@ -176,3 +176,57 @@ def test_xsim_inspection_graph_cannot_alias_flow_log(tmp_path, monkeypatch, caps
     assert not log.read_bytes().startswith(b"\x89PNG")
     assert not (directory / "filesets.png").exists()
     assert not calls.exists()
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling", "reverse-dangling", "distinct"])
+def test_xsim_single_graph_inspection_preserves_other_graph(tmp_path, monkeypatch, capsys, named_target, alias):
+    output = tmp_path / "build"
+    directory = output / "info"
+    directory.mkdir(parents=True)
+    graph, other = directory / "files.png", directory / "filesets.png"
+    if alias in {"symlink", "hardlink", "distinct"}:
+        other.write_text("existing graph\n")
+    if alias == "hardlink":
+        os.link(other, graph)
+    elif alias in {"symlink", "dangling"}:
+        graph.symlink_to(other.name)
+    elif alias == "reverse-dangling":
+        other.symlink_to(graph.name)
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2]\ntargets: {show: 'info --flow xsim --files --generate'}\n"
+    )
+    calls = tmp_path / "vendor-called"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("xvhdl", "xvlog", "xsim"):
+        tool = bindir / name
+        tool.write_text(f'#!/bin/sh\ntouch "{calls}"\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "xsim": XsimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    invocation = ["run", "-t", "show"] if named_target else ["info", "--flow", "xsim", "--files", "--generate"]
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), *invocation])
+
+    assert main() == (None if alias == "distinct" else 1)
+    if alias == "distinct":
+        assert graph.read_bytes().startswith(b"\x89PNG")
+        assert other.read_text() == "existing graph\n"
+    else:
+        error = capsys.readouterr().err.lower()
+        assert "files.png" in error and "filesets.png" in error
+        if alias in {"symlink", "hardlink"}:
+            assert graph.read_text() == other.read_text() == "existing graph\n"
+        else:
+            assert not graph.exists() and not other.exists()
+            assert (graph if alias == "dangling" else other).is_symlink()
+    assert (output / "info/xsim/jinja2/top.sv").read_text() == "module top; endmodule"
+    assert not calls.exists()
