@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import logging
 from argparse import Namespace
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from inspect import getattr_static
+from itertools import groupby
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import networkx as nx
@@ -177,6 +180,8 @@ class Simplhdl:
                 "verbose",
                 "diagnostic_severity",
                 "validate_after_each_generator",
+                "parallel_generators",
+                "generator_workers",
             )
             for name in names:
                 setattr(target_args, name, getattr(self.args, name))
@@ -250,6 +255,8 @@ class Simplhdl:
                 "verbose",
                 "diagnostic_severity",
                 "validate_after_each_generator",
+                "parallel_generators",
+                "generator_workers",
             )
             namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
             args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
@@ -268,9 +275,7 @@ class Simplhdl:
             self._run_generators(flow, generators)
 
     def _run_generators(self, flow, generators=None):
-        if generators is None:
-            generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
-        for generator in generators:
+        def run(generator):
             if isinstance(generator, V1Generator):
                 info = FlowInfo(
                     categories={flow.category.name.lower()},
@@ -278,10 +283,10 @@ class Simplhdl:
                     build_dir=flow.builddir,
                 )
                 self.run_v1_generator(generator, info)
-                continue
+                return
             with self.project_view.legacy_execution():
                 if generator.supported_file_types is not None and not generator.get_files(flow):
-                    continue
+                    return
                 generator.run(flow)
                 try:
                     self.project_view.check_healthy()
@@ -290,6 +295,8 @@ class Simplhdl:
                     self.project_view.generator_completed()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
+
+        self._schedule_generators(flow.args, flow.project, flow.builddir, run, generators)
 
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
@@ -382,7 +389,7 @@ class Simplhdl:
             self._run_v1_generators(project, builddir, info)
 
     def _run_v1_generators(self, project, builddir, info):
-        for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
+        def run(generator):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
             else:
@@ -414,3 +421,72 @@ class Simplhdl:
                     self.project_view.prepare()
                     self.project_view.check_healthy()
                     self.project_view.generator_completed()
+
+        self._schedule_generators(self.args, project, builddir, run)
+
+    def _schedule_generators(self, args, project, builddir, run, generators=None):
+        """Admit bounded peers, stopping admissions immediately on worker failure."""
+        ordered = GeneratorFactory.get_ordered_generators()
+        supplied = {generator.name: generator for generator in generators} if generators is not None else None
+        if supplied is not None:
+            ordered = [item for item in ordered if item[0] in supplied]
+        parallel = getattr(args, "parallel_generators", False) and not getattr(
+            args, "validate_after_each_generator", False
+        )
+        workers = getattr(args, "generator_workers", 1)
+        if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+            raise GeneratorError("Generator worker limit must be a positive integer")
+        gate = Lock()
+        failed = False
+
+        def invoke(name):
+            nonlocal failed
+            with gate:
+                if failed or self.context.diagnostics.failed:
+                    return
+            try:
+                self.project_view.check_healthy()
+                generator = (
+                    supplied[name]
+                    if supplied is not None
+                    else GeneratorFactory.get_generator(name, args, project, builddir, context=self.context)
+                )
+                run(generator)
+            except BaseException:
+                with gate:
+                    failed = True
+                self.project_view.abort()
+                raise
+
+        for _, group in groupby(ordered, key=lambda item: item[2]):
+            names = iter(item[0] for item in group)
+            if not parallel:
+                for name in names:
+                    invoke(name)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending = set()
+
+                    def admit():
+                        with gate:
+                            if failed or self.context.diagnostics.failed:
+                                return False
+                            name = next(names, None)
+                            if name is None:
+                                return False
+                            pending.add(pool.submit(invoke, name))
+                            return True
+
+                    for _ in range(workers):
+                        if not admit():
+                            break
+                    while pending:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            future.result()
+                        for _ in done:
+                            if not admit():
+                                break
+            self.project_view.check_healthy()
+            self.project_view.prepare()
+            self.project_view.check_healthy()

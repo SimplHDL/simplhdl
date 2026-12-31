@@ -36,11 +36,14 @@ operations rather than complete installable plugins.
 
 The core creates a run context with a diagnostic reporter before loading plugins. It then creates a project and passes
 it to the selected parser. After parsing, the core prepares and validates the model, runs generators according to
-priority, and then runs the selected flow. Generators with the same priority may run in parallel; visibility between
-concurrent generators remains under review.
+priority, and then runs the selected flow. Equal-priority generators run sequentially in registered-name order by
+default. `--parallel-generators` opts into concurrent peers, bounded by `--generator-workers` (a positive number,
+defaulting to the detected CPU count or one). Peers must not depend on one another's outputs; all peers finish before
+the next priority group starts. Reads observe completed edits, not partial edits.
 
 The core validates after parsing and, by default, after all generators before the flow. The provisional
-`--validate-after-each-generator` debugging option instead validates after each generator, including a no-op generator.
+`--validate-after-each-generator` debugging option instead validates after each generator, including a no-op generator;
+it serializes generators even when parallel execution was requested.
 In both modes, the core prepares edits for later priorities. Validation uses one stable model state, waiting for an
 active edit or using a consistent snapshot as needed. Structural errors stop progression; warnings do not, unless
 promoted by configuration.
