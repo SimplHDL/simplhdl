@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from inspect import getattr_static
 
 from argparse import Namespace
@@ -34,14 +35,23 @@ def _check_input_collisions(destinations, paths, description):
             raise FlowError(f"{description} {destination} would overwrite a declared project source")
 
 
-def _acquire_flow_log(log_path):
+def _acquire_flow_log(log_path, inherited_fd=None):
     root = logging.getLogger()
     for handler in root.handlers:
         if isinstance(handler, _FlowLogHandler) and same_path(Path(handler.baseFilename), log_path):
             handler.users += 1
             return handler
     # FileHandler normalizes '..' lexically; resolve only the log path so symlinked roots keep filesystem semantics.
-    handler = _FlowLogHandler(log_path.resolve(), mode="w")
+    if inherited_fd is None:
+        handler = _FlowLogHandler(log_path.resolve(), mode="w")
+    else:
+        handler = _FlowLogHandler.__new__(_FlowLogHandler)
+        logging.StreamHandler.__init__(handler, os.fdopen(os.dup(inherited_fd), "a", encoding="utf-8"))
+        handler.baseFilename = str(log_path.resolve())
+        handler.mode = "a"
+        handler.encoding = "utf-8"
+        handler.errors = None
+        handler.delay = False
     handler.setLevel(logging.NOTSET)
     handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
     handler.users = 1

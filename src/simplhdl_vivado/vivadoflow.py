@@ -57,6 +57,7 @@ from .workspace import (
     marker_state,
     prepare_workspace,
     publish_output,
+    record_flow_log,
     record_workspace,
     verify_marker,
 )
@@ -243,11 +244,30 @@ class VivadoFlow(Flow):
         """Use a fresh private log directory without touching a user's build files."""
         builddir.mkdir(parents=True, exist_ok=True)
         protected = {ref.path.resolve() for view in ("source", "active") for ref in project.files(view=view)}
+        requested = os.environ.pop("SIMPLHDL_SESSION_LOG_DIR", None)
+        if requested is not None:
+            directory = Path(requested)
+            if (
+                not directory.is_absolute()
+                or directory.parent.resolve() != builddir.resolve()
+                or not directory.name.startswith(".simplhdl-vivado-log-")
+                or directory.is_symlink()
+                or not directory.is_dir()
+                or any(path.is_relative_to(directory.resolve()) for path in protected)
+            ):
+                raise ValueError("Unsafe session Vivado Flow log directory")
+            return directory
         for _ in range(8):
             directory = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-log-", dir=builddir))
             if not any(path.is_relative_to(directory.resolve()) for path in protected):
                 return directory
         raise ValueError("Cannot allocate a Vivado Flow log without colliding with a project input")
+
+    _flow_log_acquired = staticmethod(record_flow_log)
+
+    @staticmethod
+    def _read_flow_log(text):
+        return {"logs": {"simplhdl.log": text}, "unavailable_logs": ["vivado.log"]}
 
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)

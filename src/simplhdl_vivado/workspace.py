@@ -23,6 +23,23 @@ def _write_json(path: Path, value, *, identify_marker=False) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def record_flow_log(log_path: Path) -> None:
+    """Record identities for a newly allocated private Flow log."""
+    directory = log_path.parent
+    marker = directory / ".simplhdl-log-owner.json"
+    with marker.open("x") as stream:
+        info = os.fstat(stream.fileno())
+        json.dump(
+            {
+                "root": _identity(directory.parent),
+                "directory": _identity(directory),
+                "log": _identity(log_path),
+                "marker": [info.st_dev, info.st_ino],
+            },
+            stream,
+        )
+
+
 def prepare_workspace(build_dir: Path, protected: set[Path]) -> Path:
     """Check every existing tool output before Vivado can use its working directory."""
     workspace = build_dir / ".simplhdl-vivado-work"

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import json
+import os
+import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from inspect import getattr_static
@@ -38,15 +41,20 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _flow_log(builddir, project):
+def _flow_log(builddir, project, inherited_fd=None):
     """Keep the v1 Flow log scoped to its invocation."""
     log_path = builddir / "simplhdl.log"
     sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
     _check_input_collisions([log_path], sources, "Flow log")
     builddir.mkdir(parents=True, exist_ok=True)
-    handler = _acquire_flow_log(log_path)
+    if inherited_fd is not None:
+        info = log_path.lstat()
+        held = os.fstat(inherited_fd)
+        if log_path.is_symlink() or info.st_nlink != 1 or (info.st_dev, info.st_ino) != (held.st_dev, held.st_ino):
+            raise FlowError("Session Flow log identity changed before acquisition")
+    handler = _acquire_flow_log(log_path, inherited_fd)
     try:
-        yield
+        yield log_path
     except Exception as exc:
         _record_flow_failure(handler, exc)
         raise
@@ -147,7 +155,18 @@ class Simplhdl:
                     logdir = flow_class._flow_log_directory(self.project_view, builddir)
                 if not isinstance(logdir, Path) or not logdir.is_absolute() or not logdir.is_relative_to(builddir):
                     raise FlowError("Flow log directory must be absolute and within the build directory")
-            with _flow_log(logdir, self.project_view):
+            descriptor = os.environ.pop("SIMPLHDL_SESSION_LOG_FD", None) if log_directory is not None else None
+            with _flow_log(logdir, self.project_view, int(descriptor) if descriptor is not None else None) as log_path:
+                if log_directory is not None:
+                    acquired = getattr_static(flow_class, "_flow_log_acquired", None)
+                    if acquired is not None:
+                        if not isinstance(acquired, (staticmethod, classmethod)):
+                            raise FlowError("Flow log acquired hook must be static")
+                        with plugin_errors(self.context):
+                            flow_class._flow_log_acquired(log_path)
+                    report = os.environ.pop("SIMPLHDL_PRIVATE_LOG_REPORT", None)
+                    if report:
+                        print(f"SIMPLHDL_PRIVATE_LOG:{report}:{json.dumps(str(log_path))}", file=sys.stderr, flush=True)
                 self.run_v1_flow(flow_class, project, builddir)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)

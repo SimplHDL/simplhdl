@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
 from contextlib import contextmanager
 from importlib import metadata
 import logging
 import shlex
 import sys
+import uuid
 from argparse import Namespace
 from pathlib import Path
 from typing import Any, Generator, cast
@@ -974,6 +977,8 @@ async def run_simpl_cli(
     cwd: str | Path = ".",
     timeout: int = 600,
     env: dict[str, str] | None = None,
+    report_private_log: bool = False,
+    session_log=None,
 ) -> dict[str, Any]:
     """Run `python -m simplhdl` in an isolated async subprocess and capture output."""
     cwd_path = Path(cwd).resolve()
@@ -981,12 +986,22 @@ async def run_simpl_cli(
         raise FileNotFoundError(f"Working directory does not exist: {cwd_path}")
 
     cmd = [sys.executable, "-m", "simplhdl", *cli_args]
+    report_id = uuid.uuid4().hex if report_private_log else None
+    if report_id:
+        env = dict(os.environ if env is None else env)
+        env["SIMPLHDL_PRIVATE_LOG_REPORT"] = report_id
+    process_options = {}
+    if session_log is not None:
+        env["SIMPLHDL_SESSION_LOG_DIR"] = str(session_log.path.parent)
+        env["SIMPLHDL_SESSION_LOG_FD"] = str(session_log.log_fd)
+        process_options["pass_fds"] = (session_log.log_fd,)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(cwd_path),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        **process_options,
     )
 
     timed_out = False
@@ -997,14 +1012,34 @@ async def run_simpl_cli(
         proc.kill()
         stdout_bytes, stderr_bytes = await proc.communicate()
 
-    return {
+    stderr = stderr_bytes.decode(errors="replace")
+    log_file = None
+    if report_id:
+        prefix = f"SIMPLHDL_PRIVATE_LOG:{report_id}:"
+        messages = []
+        retained = []
+        for line in stderr.splitlines(keepends=True):
+            if line.startswith(prefix):
+                try:
+                    messages.append(json.loads(line[len(prefix) :]))
+                except ValueError:
+                    messages.append(None)
+            else:
+                retained.append(line)
+        if len(messages) == 1 and isinstance(messages[0], str):
+            log_file = messages[0]
+        stderr = "".join(retained)
+    result = {
         "returncode": -1 if timed_out else (proc.returncode or 0),
         "timed_out": timed_out,
         "command": cmd,
         "cwd": str(cwd_path),
         "stdout": stdout_bytes.decode(errors="replace").strip(),
-        "stderr": stderr_bytes.decode(errors="replace").strip(),
+        "stderr": stderr.strip(),
     }
+    if report_private_log:
+        result["_private_log_file"] = log_file
+    return result
 
 
 def read_log_file(

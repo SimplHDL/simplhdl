@@ -97,6 +97,17 @@ simpl-mcp --version
 | `run_lint`         | Runs `simpl lint` (Verible, VSG, Flake8) with optional `files` and `fix` arguments.                                                           |
 | `read_flow_log`    | Reads the tail of `<outputdir>/<flow>/simplhdl.log` and tool-specific logs.                                                                   |
 
+For Vivado, pass the `log_file` returned by the specific `run_flow` call to `read_flow_log` together with the same
+project and output directory. The server verifies that path against its own current-session record; it does not guess
+which run is latest or read an existing build-root log. The 32 most recent session records are retained. A path from a
+previous server session, an expired record, or a replaced log cannot be verified; run the flow again. The SimplHDL log
+may be available even when Vivado fails, but a failure before logging starts returns `log_file: null`. Vivado's reused
+tool log is reported in `unavailable_logs` rather than attributed to a particular invocation. Other Flows retain their
+existing log lookup behavior. Session log handles currently require POSIX descriptor support.
+
+Use separate output directories for overlapping Vivado runs: they otherwise share a tool workspace, and this log
+tracking does not make that workspace concurrent or sandbox Vivado or Tcl scripts.
+
 For `list_files` and `get_fileset_tree`, set `flow` to inspect that flow's modeled inputs. Before generation, the view
 also includes declared generator inputs. Set `generate=true` with a flow to run generators first; this may write files
 and invoke external tools. Generated files include `generated` and `parent_file` in `list_files`. The older
