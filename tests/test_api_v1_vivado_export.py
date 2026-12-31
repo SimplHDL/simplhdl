@@ -684,6 +684,25 @@ def test_export_cannot_replace_an_earlier_owned_workspace_output(tmp_path, expor
     assert project.read_bytes() == original
 
 
+@pytest.mark.parametrize("replacement", ["missing", "unrelated"])
+def test_export_allows_selected_path_no_longer_owned_by_an_earlier_workspace(tmp_path, export_project, replacement):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    (workspace,) = (tmp_path / "_build/vivado-export").glob(".simplhdl-vivado-export-*")
+    project = workspace / "demo.xpr"
+    project.rename(workspace / "saved-project.xpr")
+    if replacement == "unrelated":
+        project.write_text("explicitly selected replacement")
+    second = subprocess.run(
+        [*command, "-o", str(project)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode == 0, second.stderr
+    with ZipFile(project) as archive:
+        assert archive.testzip() is None
+    assert (workspace / "saved-project.xpr").read_text() == "project"
+
+
 @pytest.mark.parametrize("linked", [False, True, "parent"])
 def test_export_mcp_log_requires_its_run_path_and_server_session(tmp_path, export_project, monkeypatch, linked):
     import asyncio

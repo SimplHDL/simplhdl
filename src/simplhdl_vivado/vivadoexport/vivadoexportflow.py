@@ -205,13 +205,18 @@ def _known_export_outputs(builddir: Path) -> set[Path]:
             if data["root"] != _identity(directory) or data["marker"] != _identity(marker):
                 continue
             files = data["files"]
-            if not isinstance(files, list):
+            if not isinstance(files, dict):
                 continue
-            relatives = [Path(name) for name in files if isinstance(name, str)]
-            if len(relatives) != len(files) or any(path.is_absolute() or ".." in path.parts for path in relatives):
+            if any(not isinstance(name, str) for name in files):
+                continue
+            relatives = [Path(name) for name in files]
+            if any(path.is_absolute() or ".." in path.parts for path in relatives):
                 continue
             outputs.add(marker)
-            outputs.update(directory / path for path in relatives)
+            for name, state in files.items():
+                path = directory / name
+                if not path.is_symlink() and path.is_file() and _archive_state(path) == state:
+                    outputs.add(path)
         except (OSError, ValueError, KeyError, TypeError):
             continue
     for directory in builddir.glob(".simplhdl-vivado-log-*"):
@@ -234,12 +239,12 @@ def _known_export_outputs(builddir: Path) -> set[Path]:
 
 
 def _record_export_workspace(workspace: Path) -> None:
-    files = []
+    files = {}
     for path in workspace.rglob("*"):
         if path.is_symlink() or (not path.is_dir() and (not path.is_file() or path.stat().st_nlink > 1)):
             raise ValueError(f"Unsafe Vivado export entry: {path}")
         if path.is_file():
-            files.append(str(path.relative_to(workspace)))
+            files[str(path.relative_to(workspace))] = _archive_state(path)
     marker = workspace / ".simplhdl-export-owner.json"
     with marker.open("x") as stream:
         info = os.fstat(stream.fileno())
