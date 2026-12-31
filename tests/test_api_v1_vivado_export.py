@@ -590,6 +590,22 @@ def test_export_allows_selected_unrelated_file_in_a_similarly_named_directory(tm
         assert archive.testzip() is None
 
 
+def test_export_allows_explicit_unowned_file_named_like_default_ownership_record(tmp_path, export_project):
+    output = tmp_path / "_build/vivado-export/.simplhdl-vivado-export.json"
+    output.parent.mkdir(parents=True)
+    output.write_text("unrelated selected file")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+
+
 def test_export_cannot_replace_an_earlier_owned_workspace_output(tmp_path, export_project):
     command = [sys.executable, "-m", "simplhdl", "vivado-export"]
     first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)

@@ -113,9 +113,14 @@ class VivadoExportFlow(Flow):
         output = Path(args.archivefile).absolute() if args.archivefile else default_output
         if default:
             _check_export_destination(marker, protected | {output})
-        protected.add(marker)
-        if not default and (marker.exists() or marker.is_symlink()):
-            protected.add(default_output)
+            protected.add(marker)
+        elif marker.exists() or marker.is_symlink():
+            try:
+                _check_default_archive(default_output, marker)
+            except ValueError:
+                pass  # An unverified file is not a known plugin output.
+            else:
+                protected.update((marker, default_output))
         _check_export_destination(output, protected)
         if default:
             _check_default_archive(output, marker)
