@@ -767,8 +767,7 @@ class ProjectView(Project):
         try:
             yield
         except BaseException:
-            with self._lock:
-                self._failed = True
+            self.abort()
             raise
 
     @contextmanager
@@ -952,6 +951,10 @@ class ProjectView(Project):
         self._context.check_diagnostics()
         if self._failed:
             raise ProjectError("A v1 project edit failed; the run cannot continue")
+
+    def abort(self):
+        """Immediately prevent further mutations, including in an already active edit."""
+        self._failed = True
 
     @_stable_read
     def filesets(self):

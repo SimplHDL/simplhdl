@@ -158,8 +158,9 @@ class Inspector:
                 parent.add(Text(label))
                 return
             visited.add(fileset)
+            library = fileset.library if fileset.library is not None else self.project.default_library
             label = Text(str(fileset.name), style="bold")
-            label.append(f" ({fileset.library})")
+            label.append(f" ({library})")
             width = max(width, 4 * depth + cell_len(label.plain))
             node = parent.add(label, style=self.styles["fileset"])
             for file in self.files:

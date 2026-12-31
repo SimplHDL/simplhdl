@@ -5,15 +5,18 @@ import json
 import os
 import sys
 from argparse import Namespace
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from inspect import getattr_static
+from itertools import groupby
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 
 import networkx as nx
 
 from .api.v1 import Flow as V1Flow
-from .api.v1 import CliArguments, FlowInfo, RunContext
+from .api.v1 import CliArguments, DiagnosticFailure, FlowInfo, RunContext
 from .api.v1 import Generator as V1Generator
 from .api.v1 import Parser as V1Parser
 from .api.v1._model import ProjectView
@@ -30,14 +33,69 @@ from .plugin.flow import (
     _release_flow_log,
     inspection_selection,
 )
-from .plugin.generator import GeneratorError, GeneratorFactory
+from .plugin.generator import GeneratorBase, GeneratorError, GeneratorFactory
 from .plugin.parser import ParserFactory
 from .project.attributes import Library
 from .project.design import Design
 from .project.project import Project, ProjectError
-from .utils import chdir
+from .utils import chdir, same_path
 
 logger = logging.getLogger(__name__)
+
+
+def _preflight_generator_directories(builddir, names, project, *, include_active=True):
+    """Reject known aliases without treating the directories as a sandbox."""
+    directories = [(name, builddir / name) for name in names]
+
+    def contains(directory, path):
+        return any(same_path(directory, ancestor) for ancestor in (path, *path.parents))
+
+    def direct_parent(directory, source):
+        # Either spelling of the user's output root is legitimate; links below
+        # the Generator directory are still aliases rather than direct paths.
+        for base in (directory, directory.resolve()):
+            try:
+                relative = source.parent.relative_to(base)
+            except ValueError:
+                continue
+            current = base
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    break
+            else:
+                return True
+        return False
+
+    for index, (name, directory) in enumerate(directories):
+        if (directory.exists() or directory.is_symlink()) and not directory.is_dir():
+            raise GeneratorError(f"Generator directory '{directory}' is not an existing directory")
+        for other_name, other in directories[:index]:
+            if contains(directory, other.resolve()) or contains(other, directory.resolve()):
+                raise GeneratorError(f"Generator directories for '{name}' and '{other_name}' overlap")
+
+    sources = (
+        reference.path
+        for view in (("source", "active") if include_active else ("source",))
+        for reference in project.files(view=view)
+        if not reference.generated and not reference.path.is_dir()
+    )
+    for source in sources:
+        for name, directory in directories:
+            # A symlink in the user-selected output root is not redirection by a
+            # Generator directory. Preserve that root's actual filesystem semantics.
+            ordinary = Path(os.path.abspath(builddir.resolve() / name))
+            redirected = directory.resolve() != ordinary
+            source_parent = source.resolve().parent
+            filesystem_alias = any(
+                ancestor != directory.resolve() and same_path(directory, ancestor)
+                for ancestor in (source_parent, *source_parent.parents)
+            )
+            if same_path(directory, source) or (
+                (redirected or filesystem_alias or source.is_symlink() or not direct_parent(directory, source))
+                and contains(directory, source_parent)
+            ):
+                raise GeneratorError(f"Generator directory '{directory}' aliases declared source '{source}'")
 
 
 @contextmanager
@@ -56,7 +114,8 @@ def _flow_log(builddir, project, inherited_fd=None):
     try:
         yield log_path
     except Exception as exc:
-        _record_flow_failure(handler, exc)
+        cause = exc.__cause__ if isinstance(exc, DiagnosticFailure) and exc.__cause__ is not None else exc
+        _record_flow_failure(handler, cause)
         raise
     finally:
         _release_flow_log(handler)
@@ -205,6 +264,8 @@ class Simplhdl:
                 "verbose",
                 "diagnostic_severity",
                 "validate_after_each_generator",
+                "parallel_generators",
+                "generator_workers",
             )
             for name in names:
                 setattr(target_args, name, getattr(self.args, name))
@@ -236,12 +297,8 @@ class Simplhdl:
                         self.args = target_args
                         self.context.cli = CliArguments(target_args)
                         try:
-                            generators = list(
-                                GeneratorFactory.get_generators(
-                                    target_args, project, target_flow.builddir, context=self.context
-                                )
-                            )
-                            self.run_generators(target_flow, generators)
+                            self.run_generators(target_flow)
+                            generators = GeneratorFactory.inspection_generators()
                         finally:
                             self.args, self.context.cli = original_args, original_cli
                     else:
@@ -278,6 +335,8 @@ class Simplhdl:
                 "verbose",
                 "diagnostic_severity",
                 "validate_after_each_generator",
+                "parallel_generators",
+                "generator_workers",
             )
             namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
             args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
@@ -296,9 +355,7 @@ class Simplhdl:
             self._run_generators(flow, generators)
 
     def _run_generators(self, flow, generators=None):
-        if generators is None:
-            generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
-        for generator in generators:
+        def run(generator):
             if isinstance(generator, V1Generator):
                 info = FlowInfo(
                     categories={flow.category.name.lower()},
@@ -306,11 +363,10 @@ class Simplhdl:
                     build_dir=flow.builddir,
                 )
                 self.run_v1_generator(generator, info)
-                continue
+                return
             with self.project_view.legacy_execution():
-                if generator.supported_file_types is not None and not generator.get_files(flow):
-                    continue
-                generator.run(flow)
+                if generator.supported_file_types is None or generator.get_files(flow):
+                    generator.run(flow)
                 try:
                     self.project_view.check_healthy()
                     self.project_view.prepare()
@@ -318,6 +374,8 @@ class Simplhdl:
                     self.project_view.generator_completed()
                 except ProjectError as exc:
                     raise GeneratorError(exc) from exc
+
+        self._schedule_generators(flow.args, flow.project, flow.builddir, run, generators)
 
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
@@ -410,7 +468,7 @@ class Simplhdl:
             self._run_v1_generators(project, builddir, info)
 
     def _run_v1_generators(self, project, builddir, info):
-        for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
+        def run(generator):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
             else:
@@ -421,6 +479,21 @@ class Simplhdl:
                     "implementation": FlowCategory.IMPLEMENTATION,
                 }
                 if len(info.categories) != 1 or next(iter(info.categories)) not in categories:
+                    # The default legacy execution selector cannot select an input when its
+                    # declared types are absent. Do not infer this for overridden selectors.
+                    if (
+                        generator.supported_file_types is not None
+                        and type(generator).get_files is GeneratorBase.get_files
+                        and type(generator).accepts_file is GeneratorBase.accepts_file
+                        and not any(
+                            isinstance(file, generator.supported_file_types) for file in project.defaultDesign.files()
+                        )
+                    ):
+                        self.project_view.check_healthy()
+                        self.project_view.prepare()
+                        self.project_view.check_healthy()
+                        self.project_view.generator_completed()
+                        return
                     raise FlowError("Cannot represent v1 flow purposes for a legacy generator")
                 try:
                     tools = {FlowTools[name.upper()] for name in info.tools}
@@ -442,3 +515,76 @@ class Simplhdl:
                     self.project_view.prepare()
                     self.project_view.check_healthy()
                     self.project_view.generator_completed()
+
+        self._schedule_generators(self.args, project, builddir, run)
+
+    def _schedule_generators(self, args, project, builddir, run, generators=None):
+        """Admit bounded peers, stopping admissions immediately on worker failure."""
+        ordered = GeneratorFactory.get_ordered_generators()
+        supplied = {generator.name: generator for generator in generators} if generators is not None else None
+        if supplied is not None:
+            ordered = [item for item in ordered if item[0] in supplied]
+        _preflight_generator_directories(builddir, (item[0] for item in ordered), self.project_view)
+        parallel = getattr(args, "parallel_generators", False) and not getattr(
+            args, "validate_after_each_generator", False
+        )
+        workers = getattr(args, "generator_workers", 1)
+        if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+            raise GeneratorError("Generator worker limit must be a positive integer")
+        gate = Lock()
+        failed = False
+
+        def invoke(name):
+            nonlocal failed
+            with gate:
+                if failed or self.context.diagnostics.failed:
+                    return
+            try:
+                self.project_view.check_healthy()
+                generator = (
+                    supplied[name]
+                    if supplied is not None
+                    else GeneratorFactory.get_generator(name, args, project, builddir, context=self.context)
+                )
+                run(generator)
+            except BaseException:
+                with gate:
+                    failed = True
+                self.project_view.abort()
+                raise
+
+        for _, group in groupby(ordered, key=lambda item: item[2]):
+            _preflight_generator_directories(
+                builddir, (item[0] for item in ordered), self.project_view, include_active=False
+            )
+            names = iter(item[0] for item in group)
+            if not parallel:
+                for name in names:
+                    invoke(name)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending = set()
+
+                    def admit():
+                        with gate:
+                            if failed or self.context.diagnostics.failed:
+                                return False
+                            name = next(names, None)
+                            if name is None:
+                                return False
+                            pending.add(pool.submit(invoke, name))
+                            return True
+
+                    for _ in range(workers):
+                        if not admit():
+                            break
+                    while pending:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            future.result()
+                        for _ in done:
+                            if not admit():
+                                break
+            self.project_view.check_healthy()
+            self.project_view.prepare()
+            self.project_view.check_healthy()

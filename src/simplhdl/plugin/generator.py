@@ -84,7 +84,9 @@ class GeneratorFactory:
                     generator = cls.registry[name]()
                 generator.name = name
                 return generator
-            return cls.registry[name](name, args, project, builddir)
+            generator_dir = builddir / name
+            generator_dir.mkdir(parents=True, exist_ok=True)
+            return cls.registry[name](name, args, project, generator_dir)
         raise Exception(f"Couldn't find Generator named {name}")
 
     @classmethod
@@ -106,8 +108,8 @@ class GeneratorFactory:
             (
                 name,
                 generator,
-                overrides.get(name, overrides.get(generator.__name__, getattr(generator, "priority", 50))),
+                overrides.get(name, getattr(generator, "priority", 50)),
             )
             for name, generator in cls.registry.items()
         ]
-        return sorted(ordered, key=lambda item: item[2], reverse=True)
+        return sorted(ordered, key=lambda item: (-item[2], item[0]))
