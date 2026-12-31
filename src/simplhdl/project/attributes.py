@@ -3,7 +3,15 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
-from .project import Project
+from ._guarded_settings import (
+    GuardedCell,
+    GuardedNamespace,
+    SettingsCoordinator,
+    _copy_value,
+    _UnsafeLegacyValue,
+    _validate_namespace_keys,
+)
+from .project import Project, ProjectError
 
 
 class Library:
@@ -39,26 +47,55 @@ class Library:
 
 class Target:
     def __init__(self, name: str, args: Namespace | None = None, cwd: Path | None = None) -> None:
-        self.name = name
-        self._args = args
-        self._cwd = cwd or Path(".")
+        self._settings_coordinator = SettingsCoordinator()
+        self._name = GuardedCell(self._settings_coordinator, self._name_text(name))
+        self._args = self._copy_args(args)
+        self._cwd = GuardedCell(self._settings_coordinator, cwd or Path("."))
+
+    @staticmethod
+    def _name_text(name):
+        if not isinstance(name, str):
+            raise ProjectError("Target name must be text")
+        return str.__str__(name)
+
+    @staticmethod
+    def _copy_args(args):
+        if args is None:
+            return None
+        if not isinstance(args, Namespace):
+            raise _UnsafeLegacyValue("Cannot safely represent Target arguments outside an argparse Namespace")
+        values = _copy_value(vars(args))
+        _validate_namespace_keys(values)
+        return values
+
+    @property
+    def name(self) -> str:
+        return self._name.value
+
+    @name.setter
+    def name(self, name: str) -> None:
+        with self._settings_coordinator.write():
+            self._name.value = self._name_text(name)
 
     @property
     def args(self) -> Namespace:
-        if self._args is None:
-            raise FileNotFoundError(f"Target '{self.name}' has no arguments defined")
-        return self._args
+        with self._settings_coordinator.read():
+            if self._args is None:
+                raise FileNotFoundError(f"Target '{self.name}' has no arguments defined")
+            return GuardedNamespace(self._settings_coordinator, self._args)
 
     @args.setter
     def args(self, args: Namespace) -> None:
-        self._args = args
+        with self._settings_coordinator.write():
+            self._args = self._copy_args(args)
 
     @property
     def cwd(self) -> Path:
-        if self._cwd is None:
+        cwd = self._cwd.value
+        if cwd is None:
             raise FileNotFoundError(f"Target '{self.name}' has no cwd defined")
-        return self._cwd.resolve()
+        return cwd.resolve()
 
     @cwd.setter
     def cwd(self, path: Path) -> None:
-        self._cwd = path
+        self._cwd.value = path

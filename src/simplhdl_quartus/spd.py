@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from copy import copy as copy_object
 from pathlib import Path
 from shutil import copy, copytree, ignore_patterns, rmtree
 from typing import Generator
@@ -224,8 +225,7 @@ class _LegacyQuartusGenerator(GeneratorBase):
             if fileid in seen:
                 file._path = seen.get(fileid)._path
                 continue
-            source = object.__new__(type(file))
-            source.__dict__ = file.__dict__.copy()
+            source = copy_object(file)
             if isinstance(file, QuartusQipFile):
                 continue
             elif isinstance(file, QuartusIpZipFile):
