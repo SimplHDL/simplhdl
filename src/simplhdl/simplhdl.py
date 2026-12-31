@@ -462,7 +462,11 @@ class Simplhdl:
                             isinstance(file, generator.supported_file_types) for file in project.defaultDesign.files()
                         )
                     ):
-                        continue
+                        self.project_view.check_healthy()
+                        self.project_view.prepare()
+                        self.project_view.check_healthy()
+                        self.project_view.generator_completed()
+                        return
                     raise FlowError("Cannot represent v1 flow purposes for a legacy generator")
                 try:
                     tools = {FlowTools[name.upper()] for name in info.tools}

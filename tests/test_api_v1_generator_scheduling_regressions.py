@@ -355,3 +355,54 @@ def test_filtered_legacy_generator_validates_before_later_generator(tmp_path, mo
     )
     assert main() == 1
     assert events == []
+
+
+def test_unrepresentable_flow_filtered_legacy_generator_has_debug_boundary(tmp_path, monkeypatch):
+    original, other = tmp_path / "original.sv", tmp_path / "other.sv"
+    original.write_text("a")
+    other.write_text("b")
+    first, second = tmp_path / "first.sv", tmp_path / "second.sv"
+    first.symlink_to(original)
+    second.symlink_to(other)
+    events = []
+
+    class InputParser(EmptyParser):
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(first)
+                fileset.add_file(second)
+
+    class Filtered(GeneratorBase):
+        priority = 100
+        supported_file_types = ()
+
+        def __init__(self, name, args, project, builddir):
+            super().__init__(name, args, project, builddir)
+            second.unlink()
+            second.symlink_to(original)
+
+        def run(self, flow):
+            events.append("filtered hook")
+
+    class Later(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            events.append("later")
+
+    class OtherFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"lint"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": InputParser, "test": OtherFlow, "a": Filtered, "b": Later})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        sys.argv[:1]
+        + ["--validate-after-each-generator", "--diagnostic-severity", "simplhdl.duplicate_reference=error"]
+        + sys.argv[1:],
+    )
+    assert main() == 1
+    assert events == []
