@@ -333,7 +333,7 @@ def _dependencies(
 
 
 def _atomic_copy(source: Path, destination: Path) -> None:
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(dir=destination.parent.resolve(), delete=False) as stream:
         temporary = Path(stream.name)
     try:
         shutil.copyfile(source, temporary)
@@ -356,7 +356,7 @@ def _identity(path: Path) -> list[int]:
 
 
 def _write_owner_marker(marker: Path, value: dict) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent.resolve(), delete=False) as stream:
         temporary = Path(stream.name)
         info = os.fstat(stream.fileno())
         json.dump({**value, "marker_identity": [info.st_dev, info.st_ino]}, stream)
@@ -622,7 +622,7 @@ def record_project_ownership(projectfile: Path, identity, *, complete: bool = Tr
     if projectfile.is_symlink() or not projectfile.is_file() or projectfile.stat().st_nlink > 1:
         raise ValueError(f"Unsafe Vivado project path: {projectfile}")
     marker = projectfile.parent / ".simplhdl-vivado-project.json"
-    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent.resolve(), delete=False) as stream:
         temporary = Path(stream.name)
         json.dump(
             {
@@ -761,7 +761,7 @@ def unpack_sim_archive(source: Path, root: Path, protected: set[Path]) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         for member, relative, destination in files:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+            with tempfile.NamedTemporaryFile(dir=destination.parent.resolve(), delete=False) as stream:
                 temporary = Path(stream.name)
                 with archive.open(member) as input_stream:
                     shutil.copyfileobj(input_stream, stream)

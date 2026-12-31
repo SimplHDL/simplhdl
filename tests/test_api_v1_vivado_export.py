@@ -1,0 +1,645 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from importlib.metadata import EntryPoint
+from zipfile import ZipFile
+
+import pytest
+
+from simplhdl.__main__ import main
+from simplhdl.api.v1 import Generator
+from simplhdl.plugin.flow import FlowFactory
+from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.parser import ParserFactory
+from simplhdl.project.project import Project as CoreProject
+from simplhdl_jinja2.jinja2 import Jinja2Generator
+from simplhdl_parser.simplhdlparser import SimplHdlParser
+from simplhdl_vivado.ipxact import VivadoGenerator
+from simplhdl_vivado.vivadoexport.vivadoexportflow import VivadoExportFlow
+
+
+def test_vivado_export_parsed_generated_and_ip_inputs(tmp_path, monkeypatch):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    ip = tmp_path / "core.xci"
+    ip.write_text("<component><value>data/init.coe</value></component>")
+    related = tmp_path / "data/init.coe"
+    related.parent.mkdir()
+    related.write_text("original")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2, core.xci]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport pathlib, re\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        'ip = pathlib.Path(re.search(r\'import_ip "([^"]+)"\', script).group(1))\n'
+        'assert (ip.parent / "data/init.coe").read_text() == "original"\n'
+        'pathlib.Path("demo.xpr").write_text("project")\n'
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "jinja2": Jinja2Generator,
+        "vivado_generator": VivadoGenerator,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "vivado-export"]
+    )
+
+    assert main() is None
+    output = tmp_path / "build/vivado-export/demo.zip"
+    with ZipFile(output) as archive:
+        names = archive.namelist()
+        assert any(name.endswith("/top.sv") and archive.read(name) == b"module top; endmodule" for name in names)
+        assert any(name.endswith("/core.xci") for name in names)
+        assert any(name.endswith("/data/init.coe") and archive.read(name) == b"original" for name in names)
+        assert any(name.endswith("/demo.xpr") for name in names)
+    assert ip.read_text() == "<component><value>data/init.coe</value></component>"
+    assert related.read_text() == "original"
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
+@pytest.fixture
+def export_project(tmp_path):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "core.xci").write_text("<component><value>data/init.coe</value></component>")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data/init.coe").write_text("coefficients")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        'targets: {release: "vivado-export --structure flat -o release.zip"}\n'
+        "files: [top.sv, core.xci]\n"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport os, pathlib, re, sys\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        'ip = pathlib.Path(re.search(r\'import_ip "([^"]+)"\', script).group(1))\n'
+        'assert (ip.parent / "data/init.coe").read_text() == "coefficients"\n'
+        'pathlib.Path("demo.xpr").write_text("project")\n'
+        'if os.environ.get("TOOL_CALLED"): pathlib.Path(os.environ["TOOL_CALLED"]).write_text("called")\n'
+        'print("fake vendor invocation")\n'
+        'sys.exit(int(os.environ.get("FAIL_TOOL", "0")))\n'
+    )
+    tool.chmod(0o755)
+    return dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+
+
+def test_export_reruns_and_failure_preserves_previous_archive(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    output = tmp_path / "_build/vivado-export/demo.zip"
+    original = output.read_bytes()
+    failed = subprocess.run(
+        command, cwd=tmp_path, env={**export_project, "FAIL_TOOL": "1"}, text=True, capture_output=True
+    )
+    assert failed.returncode != 0
+    assert output.read_bytes() == original
+    retry = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert retry.returncode == 0, retry.stderr
+    assert (tmp_path / "core.xci").read_text() == "<component><value>data/init.coe</value></component>"
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+    logs = list((tmp_path / "_build/vivado-export").glob(".simplhdl-vivado-log-*/simplhdl.log"))
+    assert len(logs) == 3
+    assert any("fake vendor invocation" in path.read_text() or "CalledShError" in path.read_text() for path in logs)
+
+
+@pytest.mark.parametrize("kind", ["source", "related", "symlink", "hardlink", "staged"])
+def test_export_rejects_archive_destinations_that_alias_inputs(tmp_path, export_project, kind):
+    source = tmp_path / "data/init.coe"
+    if kind == "source":
+        destination = tmp_path / "top.sv"
+    elif kind == "related":
+        destination = source
+    elif kind == "staged":
+        destination = tmp_path / "_build/vivado-export/vivado_generator/ips/core/data/init.coe"
+    else:
+        destination = tmp_path / "alias.zip"
+        if kind == "symlink":
+            destination.symlink_to(source)
+        else:
+            os.link(source, destination)
+    called = tmp_path / "called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(destination)],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not called.exists()
+    assert source.read_text() == "coefficients"
+    assert (tmp_path / "top.sv").read_text() == "module top; endmodule\n"
+
+
+def test_export_cannot_replace_the_explicit_project_specification(tmp_path, export_project):
+    spec = tmp_path / "project.yml"
+    original = spec.read_text()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", str(spec), "vivado-export", "-o", str(spec)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert spec.read_text() == original
+
+
+def test_export_cannot_replace_the_discovered_project_specification(tmp_path, export_project):
+    spec = tmp_path / "project.yml"
+    original = spec.read_text()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(spec)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert spec.read_text() == original
+
+
+def test_export_target_cannot_replace_a_relative_selected_specification(tmp_path, export_project):
+    design = tmp_path / "design"
+    design.mkdir()
+    (design / "top.sv").write_text("module top; endmodule\n")
+    spec = design / "project.yml"
+    original = (
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        'targets: {release: "vivado-export -o project.yml"}\nfiles: [top.sv]\n'
+    )
+    spec.write_text(original)
+    (tmp_path / "bin/vivado").write_text("#!/bin/sh\necho project > demo.xpr\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "--projectspec", "design/project.yml", "run", "-t", "release"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert spec.read_text() == original
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO files are unavailable")
+def test_export_does_not_replace_a_special_file(tmp_path, export_project):
+    fifo = tmp_path / "pipe.zip"
+    os.mkfifo(fifo)
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(fifo)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert fifo.is_fifo()
+
+
+def test_export_target_replaces_explicit_archive_with_symlinked_build_root(tmp_path, export_project):
+    actual = tmp_path / "actual/nested"
+    actual.mkdir(parents=True)
+    (tmp_path / "build-link").symlink_to(actual, target_is_directory=True)
+    output = tmp_path / "release.zip"
+    output.write_text("replace this selected file")
+    command = [sys.executable, "-m", "simplhdl", "-o", "build-link", "run", "-t", "release"]
+    for _ in range(2):
+        result = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        with ZipFile(output) as archive:
+            assert "release/src/top.sv" in archive.namelist()
+            assert any(name.endswith("/data/init.coe") for name in archive.namelist())
+    assert (actual / "vivado-export/vivado_generator/ips/core/data/init.coe").read_text() == "coefficients"
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+
+
+def test_export_target_resolves_output_in_specification_context(tmp_path, export_project):
+    design = tmp_path / "design"
+    design.mkdir()
+    (design / "top.sv").write_text("module top; endmodule\n")
+    (design / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        'targets: {release: "vivado-export -o release.zip"}\nfiles: [top.sv]\n'
+    )
+    tool = tmp_path / "bin/vivado"
+    tool.write_text("#!/bin/sh\necho project > demo.xpr\n")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            "design/project.yml",
+            "-o",
+            "build",
+            "run",
+            "-t",
+            "release",
+        ],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (design / "release.zip").is_file()
+    assert not (tmp_path / "release.zip").exists()
+
+
+def test_export_respects_parent_traversal_through_symlinked_build_root(tmp_path, export_project):
+    (tmp_path / "actual/inside").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "actual/inside", target_is_directory=True)
+    command = [sys.executable, "-m", "simplhdl", "-o", "link/../output", "vivado-export"]
+    result = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "actual/output/vivado-export/demo.zip").is_file()
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+
+
+@pytest.mark.parametrize("options", [["--parallel-generators"], ["--validate-after-each-generator"]])
+def test_export_runs_with_generator_scheduling_modes(tmp_path, export_project, options):
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2, core.xci]\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", *options, "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(tmp_path / "_build/vivado-export/demo.zip") as archive:
+        assert any(name.endswith("/top.sv") for name in archive.namelist())
+        assert any(name.endswith("/data/init.coe") for name in archive.namelist())
+
+
+def test_export_does_not_replace_unowned_default_archive(tmp_path, export_project):
+    output = tmp_path / "_build/vivado-export/demo.zip"
+    output.parent.mkdir(parents=True)
+    output.write_text("unrelated")
+    called = tmp_path / "called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert output.read_text() == "unrelated"
+    assert not called.exists()
+
+
+def test_export_does_not_replace_declared_source_at_ownership_record(tmp_path, export_project):
+    marker = tmp_path / "_build/vivado-export/.simplhdl-vivado-export.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("declared data")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        "files: [top.sv, _build/vivado-export/.simplhdl-vivado-export.json]\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert marker.read_text() == "declared data"
+
+
+def test_explicit_export_cannot_replace_its_default_archive_ownership_record(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    marker = tmp_path / "_build/vivado-export/.simplhdl-vivado-export.json"
+    original = marker.read_bytes()
+    second = subprocess.run(
+        [*command, "-o", str(marker)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode != 0
+    assert marker.read_bytes() == original
+
+
+def test_export_preserves_active_staging_and_generated_provenance(tmp_path, export_project, monkeypatch):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2, core.xci]\n"
+    )
+    observed = []
+
+    class Observe(Generator):
+        priority = 0
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.append((project.files(view="source"), project.files(usage="implementation")))
+
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "jinja2": Jinja2Generator,
+        "vivado_generator": VivadoGenerator,
+        "observe": Observe,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "vivado-export"])
+    assert main() is None
+    source, active = observed[0]
+    assert [ref.path for ref in source] == [template, tmp_path / "core.xci"]
+    assert [ref.path.name for ref in active] == ["top.sv", "core.xci"]
+    assert active[0].generated and [ref.path for ref in active[0].inputs] == [template]
+    assert active[1].path == tmp_path / "_build/vivado-export/vivado_generator/ips/core/core.xci"
+    assert active[1].usage == {"simulation", "implementation"}
+    assert active[1].path.read_text() == (tmp_path / "core.xci").read_text()
+
+
+def test_export_rechecks_staging_after_other_generators(tmp_path, export_project, monkeypatch):
+    called = tmp_path / "called"
+
+    class ReplaceStagedInput(Generator):
+        priority = 0
+
+        def run(self, context, config, project, flow, generator_dir):
+            ip = next(ref.path for ref in project.files() if ref.path.suffix == ".xci")
+            ip.unlink()
+            ip.symlink_to(tmp_path / "core.xci")
+
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "vivado_generator": VivadoGenerator,
+        "replace": ReplaceStagedInput,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    monkeypatch.setenv("TOOL_CALLED", str(called))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "vivado-export"])
+    assert main() == 1
+    assert not called.exists()
+    assert (tmp_path / "core.xci").read_text() == "<component><value>data/init.coe</value></component>"
+
+
+def test_export_rejects_vendor_modification_of_staging_ownership(tmp_path, export_project):
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport pathlib, re\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        'ip = pathlib.Path(re.search(r\'import_ip "([^"]+)"\', script).group(1))\n'
+        '(ip.parent / ".simplhdl-owner.json").write_text("modified")\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "ownership marker changed" in result.stderr.lower()
+    assert not (tmp_path / "_build/vivado-export/demo.zip").exists()
+    assert (tmp_path / "data/init.coe").read_text() == "coefficients"
+
+
+def test_export_preserves_parent_relative_ip_inputs(tmp_path, export_project):
+    (tmp_path / "ip").mkdir()
+    (tmp_path / "shared").mkdir()
+    ip = tmp_path / "ip/core.xci"
+    ip.write_text("<component><value>../shared/init.coe</value></component>")
+    related = tmp_path / "shared/init.coe"
+    related.write_text("shared data")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [ip/core.xci]\n"
+    )
+    tool = tmp_path / "bin/vivado"
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport pathlib, re\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        'ip = pathlib.Path(re.search(r\'import_ip "([^"]+)"\', script).group(1))\n'
+        'assert (ip.parent / "../shared/init.coe").read_text() == "shared data"\n'
+        '(ip.parent / "../shared/init.coe").write_text("vendor change")\n'
+        'pathlib.Path("demo.xpr").write_text(script)\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(tmp_path / "_build/vivado-export/demo.zip") as archive:
+        project = archive.read("demo/demo.xpr").decode()
+        assert 'import_ip "src/ips/core/ip/core.xci"' in project
+        assert str(tmp_path) not in project
+        assert archive.read("demo/src/ips/core/shared/init.coe") == b"vendor change"
+    assert related.read_text() == "shared data"
+
+
+@pytest.mark.parametrize("kind", ["bd", "xcix"])
+def test_export_supports_block_designs_and_ip_containers(tmp_path, export_project, kind):
+    ip = tmp_path / f"core.{kind}"
+    if kind == "bd":
+        ip.write_text('{"files": ["data/init.coe"]}')
+    else:
+        with ZipFile(ip, "w") as archive:
+            archive.writestr("core/core.xml", "<component/>")
+    (tmp_path / "project.yml").write_text(
+        f"#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [core.{kind}]\n"
+    )
+    tool = tmp_path / "bin/vivado"
+    expression = r'import_bd_file "([^"]+)"' if kind == "bd" else r'add_files -norecurse "([^"]+)"'
+    tool.write_text(
+        "#!/usr/bin/env python3\nimport pathlib, re\n"
+        'script = pathlib.Path("project.tcl").read_text()\n'
+        f"ip = pathlib.Path(re.search({expression!r}, script).group(1))\n"
+        "assert ip.is_file()\n"
+        + ('assert (ip.parent / "data/init.coe").read_text() == "coefficients"\n' if kind == "bd" else "")
+        + 'pathlib.Path("demo.xpr").write_text(script)\n'
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export"],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(tmp_path / "_build/vivado-export/demo.zip") as archive:
+        assert any(name.endswith(f"/core.{kind}") for name in archive.namelist())
+        if kind == "bd":
+            assert any(name.endswith("/data/init.coe") for name in archive.namelist())
+
+
+def test_export_inspection_selects_ip_and_generated_inputs_without_running_tool(tmp_path, export_project):
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "info", "--flow", "vivado-export", "--generate", "--files"],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(tmp_path / "called")},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "core.xci" in result.stdout.replace("\n", "")
+    assert "top.sv" in result.stdout.replace("\n", "")
+    assert not (tmp_path / "called").exists()
+
+
+def test_export_flat_structure_rejects_colliding_filenames(tmp_path, export_project):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a/core.sv").write_text("first")
+    (tmp_path / "b/core.sv").write_text("second")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [a/core.sv, b/core.sv]\n"
+    )
+    called = tmp_path / "called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "--structure", "flat"],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collision" in result.stderr.lower()
+    assert not called.exists()
+    assert (tmp_path / "a/core.sv").read_text() == "first"
+    assert (tmp_path / "b/core.sv").read_text() == "second"
+
+
+def test_export_encrypt_reports_unsupported_before_tool_execution(tmp_path, export_project):
+    called = tmp_path / "called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "--encrypt"],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "not implemented" in result.stderr.lower()
+    assert not called.exists()
+    assert (tmp_path / "top.sv").read_text() == "module top; endmodule\n"
+
+
+def test_export_cannot_replace_an_earlier_flow_log(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    (log,) = (tmp_path / "_build/vivado-export").glob(".simplhdl-vivado-log-*/simplhdl.log")
+    contents = log.read_bytes()
+    second = subprocess.run(
+        [*command, "-o", str(log)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode != 0
+    assert log.read_bytes() == contents
+
+
+def test_export_allows_selected_unrelated_file_in_a_similarly_named_directory(tmp_path, export_project):
+    directory = tmp_path / "_build/vivado-export/.simplhdl-vivado-export-user"
+    directory.mkdir(parents=True)
+    output = directory / "selected.zip"
+    output.write_text("replace the selected unrelated file")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+
+
+def test_export_cannot_replace_an_earlier_owned_workspace_output(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    (workspace,) = (tmp_path / "_build/vivado-export").glob(".simplhdl-vivado-export-*")
+    project = workspace / "demo.xpr"
+    original = project.read_bytes()
+    second = subprocess.run(
+        [*command, "-o", str(project)], cwd=tmp_path, env=export_project, text=True, capture_output=True
+    )
+    assert second.returncode != 0
+    assert project.read_bytes() == original
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_export_mcp_log_requires_its_run_path_and_server_session(tmp_path, export_project, monkeypatch, linked):
+    import asyncio
+
+    pytest.importorskip("mcp.server.mcpserver")
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from simplhdl_mcp.server import create_server
+
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    outputdir = "_build"
+    if linked:
+        (tmp_path / "actual").mkdir()
+        (tmp_path / "build-link").symlink_to(tmp_path / "actual", target_is_directory=True)
+        outputdir = "build-link"
+    first, second = create_server(), create_server()
+
+    async def exercise():
+        run = await first.call_tool(
+            "run_flow", {"flow": "vivado-export", "project_dir": str(tmp_path), "outputdir": outputdir, "verbose": 1}
+        )
+        assert not run.is_error
+        result = run.structured_content
+        assert result["returncode"] == 0, result
+        options = {
+            "flow": "vivado-export",
+            "project_dir": str(tmp_path),
+            "outputdir": outputdir,
+            "log_file": result["log_file"],
+        }
+        report = await first.call_tool("read_flow_log", options)
+        assert "project.tcl" in report.structured_content["logs"]["simplhdl.log"]
+        assert "vivado.log" in report.structured_content["unavailable_logs"]
+        with pytest.raises(ToolError, match="log_file"):
+            await first.call_tool("read_flow_log", {"flow": "vivado-export", "project_dir": str(tmp_path)})
+        with pytest.raises(ToolError, match="no longer verifiable"):
+            await second.call_tool("read_flow_log", options)
+
+    asyncio.run(exercise())

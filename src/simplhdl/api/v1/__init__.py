@@ -650,6 +650,8 @@ class RunContext:
         diagnostic_registry: Core-managed diagnostic registry for plugin registration.
         file_types: Core-managed file-type registry for plugin registration and discovery.
         options: Optional helper for resolving plugin configuration options.
+        specification_path: Selected root project specification, or None before Parser selection. It does not list
+            files subsequently read by the Parser.
     """
 
     cli: CliArguments
@@ -657,6 +659,7 @@ class RunContext:
     diagnostic_registry: DiagnosticRegistry
     file_types: FileTypeRegistry
     options: OptionResolver
+    specification_path: Path | None
 
     def __init__(
         self,
@@ -672,6 +675,7 @@ class RunContext:
         )
         self.file_types = FileTypeRegistry(self.diagnostics)
         self.options = OptionResolver(self.diagnostics)
+        self.specification_path = None
         self._plugin_config: dict[str, dict[str, dict[str, object]]] | None = None
 
     def check_diagnostics(self) -> None:

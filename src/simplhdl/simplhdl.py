@@ -192,6 +192,7 @@ class Simplhdl:
         project.defaultDesign.defaultLibrary = Library("work")
         self.project_view = ProjectView(project, self.context)
         parser, spec_path, parser_name = ParserFactory.select_for_run(filename, self.context)
+        self.context.specification_path = Path(spec_path).absolute() if spec_path is not None else None
         if isinstance(parser, V1Parser):
             config = plugin_config(self.context, "parser", parser_name)
             with plugin_errors(self.context):

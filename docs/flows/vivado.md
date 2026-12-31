@@ -64,3 +64,19 @@ location for the active inputs.
 
 For `--gui` and `--archive`, the existing `.xpr` must have been produced by this Flow and match the current input
 selection. Unowned or externally changed project and generated script files are reported rather than overwritten.
+
+## Project export (`vivado-export`)
+
+`simpl vivado-export` creates a ZIP containing a Vivado project and copies of its implementation inputs. Use
+`-s flat` or `-s hierarchy` to select the source layout; hierarchy is the default. IP descriptions and their recognized
+related inputs retain their required relative layout in either mode. The shared Project Model keeps its declared and
+staged references unchanged by export. HDL encryption via `--encrypt` is not implemented.
+
+The default archive is `<build>/vivado-export/<project>.zip`. A later run replaces it only when its plugin ownership can
+still be verified. `-o FILE` selects an explicit destination; an existing non-conflicting file can be replaced, but a
+destination that aliases a known input, staged input, log, or other known output is rejected. Each invocation uses a
+fresh export workspace, which is retained, including after a tool failure. These checks are plugin-specific and do not
+sandbox Vivado or arbitrary Tcl scripts. Archive contents and destination policies remain provisional.
+
+MCP log reads for `vivado-export` require the specific `log_file` returned by `run_flow`, and verification is limited to
+the current server session. A reused Vivado tool log is not attributed to the invocation.

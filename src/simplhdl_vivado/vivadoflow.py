@@ -88,6 +88,59 @@ def configure_template_filters(environment):
     environment.filters.update(tcl_path=tcl_path, tcl_text=tcl_text, tcl_word=tcl_word)
 
 
+def render_project(context, project, references, directory, *, paths=None):
+    """Render the common Vivado scripts using model references and optional tool paths."""
+    model = SimpleNamespace(
+        name=project.name,
+        part=project.part,
+        parameters=project.parameters,
+        generics=project.generics,
+        defines=project.defines,
+        defaultDesign=SimpleNamespace(
+            defaultLibrary=SimpleNamespace(name=project.default_library), toplevels=project.top_levels
+        ),
+    )
+    files = [
+        SimpleNamespace(
+            path=ref.path if paths is None else paths[ref],
+            file_type=ref.file_type,
+            library=SimpleNamespace(name=ref.library),
+            scope=ref.properties.get("scope"),
+        )
+        for ref in references
+    ]
+
+    def is_kind(file, cls):
+        if file.file_type is None:
+            return cls is UnknownFile
+        return context.file_types.is_kind_of(file.file_type, cls.__name__.lower())
+
+    environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
+    configure_template_filters(environment)
+    generate_from_template(
+        environment.get_template("project.tcl.j2"),
+        directory,
+        isinstance=is_kind,
+        files=files,
+        dict2str=dict2str,
+        VerilogIncludeFile=VerilogIncludeFile,
+        VerilogFile=VerilogFile,
+        SystemVerilogFile=SystemVerilogFile,
+        VhdlFile=VhdlFile,
+        VivadoXdcFile=VivadoXdcFile,
+        VivadoXciFile=VivadoXciFile,
+        VivadoXcixFile=VivadoXcixFile,
+        VivadoStepFile=VivadoStepFile,
+        VivadoBdTclFile=VivadoBdTclFile,
+        VivadoBdFile=VivadoBdFile,
+        EdifFile=EdifFile,
+        VivadoDcpFile=VivadoDcpFile,
+        project=model,
+        UsedIn=UsedIn,
+    )
+    generate_from_template(environment.get_template("run.tcl.j2"), directory, project=model)
+
+
 class LegacyVivadoFlow(ImplementationFlow):
     supported_file_types = (
         VerilogFile,
@@ -410,56 +463,7 @@ class VivadoFlow(Flow):
         references = self.inspection_files(context, config, project, info)
         if not project.validate_compile_plan(references).can_continue:
             return
-        model = SimpleNamespace(
-            name=project.name,
-            part=project.part,
-            parameters=project.parameters,
-            generics=project.generics,
-            defines=project.defines,
-            defaultDesign=SimpleNamespace(
-                defaultLibrary=SimpleNamespace(name=project.default_library), toplevels=project.top_levels
-            ),
-        )
-        files = [
-            SimpleNamespace(
-                path=ref.path,
-                file_type=ref.file_type,
-                library=SimpleNamespace(name=ref.library),
-                scope=ref.properties.get("scope"),
-            )
-            for ref in references
-        ]
-
-        def is_kind(file, cls):
-            if file.file_type is None:
-                return cls is UnknownFile
-            return context.file_types.is_kind_of(file.file_type, cls.__name__.lower())
-
-        environment = Environment(loader=FileSystemLoader(resources_files(templates)), trim_blocks=True)
-        configure_template_filters(environment)
-        template = environment.get_template("project.tcl.j2")
-        generate_from_template(
-            template,
-            builddir,
-            isinstance=is_kind,
-            files=files,
-            dict2str=dict2str,
-            VerilogIncludeFile=VerilogIncludeFile,
-            VerilogFile=VerilogFile,
-            SystemVerilogFile=SystemVerilogFile,
-            VhdlFile=VhdlFile,
-            VivadoXdcFile=VivadoXdcFile,
-            VivadoXciFile=VivadoXciFile,
-            VivadoXcixFile=VivadoXcixFile,
-            VivadoStepFile=VivadoStepFile,
-            VivadoBdTclFile=VivadoBdTclFile,
-            VivadoBdFile=VivadoBdFile,
-            EdifFile=EdifFile,
-            VivadoDcpFile=VivadoDcpFile,
-            project=model,
-            UsedIn=UsedIn,
-        )
-        generate_from_template(environment.get_template("run.tcl.j2"), builddir, project=model)
+        render_project(context, project, references, builddir)
         record_flow_scripts(builddir)
         copy_scripts(builddir, workspace, protected)
         invoke(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], output=True)

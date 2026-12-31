@@ -1,35 +1,35 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
+import tempfile
 import zipfile
-from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 
-from simplhdl import Project
-from simplhdl.plugin import FlowTools, ImplementationFlow
-from simplhdl.project.files import (
-    ConstraintFile,
-    File,
-    SystemVerilogFile,
-    UsedIn,
-    VerilogFile,
-    VerilogIncludeFile,
-    VhdlFile,
-)
-from simplhdl_encrypt.encrypt.encryptflow import encrypt
+from simplhdl.api.v1 import Flow, FlowInfo
+from simplhdl.utils import CalledShError, same_path, sh
 
-from ..resources.templates import vivado as templates
-from ..vivadoflow import VivadoFlow
-
-logger = logging.getLogger(__name__)
+from ..staging import check_staging_root, require_staged, stage_ip, staged_input_paths
+from ..vivadoflow import VivadoFlow, render_project
+from ..workspace import marker_state, verify_marker
 
 
-class VivadoExportFlow(ImplementationFlow):
+class VivadoExportFlow(Flow):
+    """Export a Vivado project from the prepared shared model."""
+
+    _flow_log_acquired = staticmethod(VivadoFlow._flow_log_acquired)
+    _read_flow_log = staticmethod(VivadoFlow._read_flow_log)
+
+    @staticmethod
+    def _flow_log_directory(project, builddir):
+        directory = VivadoFlow._flow_log_directory(project, builddir.resolve())
+        return builddir / directory.name
+
     @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("vivado-export", help="Export Vivado project")
+    def add_arguments(cls, parser):
         parser.add_argument("--encrypt", action="store_true", help="Encrypt HDL source files")
         parser.add_argument(
             "-o",
@@ -49,135 +49,255 @@ class VivadoExportFlow(ImplementationFlow):
             help="Output zip file",
         )
 
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
-        super().__init__(name, args, project, builddir)
-        self.vendors = ["mentor", "synopsys"]
-        self.templates = templates
-        self.tools.add(FlowTools.VIVADO)
-        self.rootdir = self.directory_root()
+    @classmethod
+    def parse_args(cls, subparsers):
+        cls.add_arguments(subparsers.add_parser("vivado-export", help="Export Vivado project"))
 
-    def directory_root(self):
-        files = []
-        for file in [f for f in self.project.defaultDesign.files(usedin=UsedIn.IMPLEMENTATION)]:
-            resolved = file.path.resolve()
-            # Ignore files generated inside builddir when determining source root
-            if not resolved.is_relative_to(self.builddir.resolve()):
-                files.append(resolved)
-        return Path(os.path.commonpath(files)) if files else self.builddir
+    def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
 
-    def copy_files(self):
-        seen = {}
-        files = [f for f in self.project.defaultDesign.files(usedin=UsedIn.IMPLEMENTATION)]
-        for file in files:
-            fileid = str(file.path.resolve())
-            resolved_path = file.path.resolve()
+    inspection_files = staticmethod(VivadoFlow.inspection_files)
 
-            # Determine destination based on structure or relative path existence
-            if self.args.structure == "flat":
-                dest = self.builddir.joinpath("src", file.path.name)
-            elif resolved_path.is_relative_to(self.rootdir):
-                dest = self.builddir.joinpath("src", resolved_path.relative_to(self.rootdir))
-            else:
-                # Fallback for builddir/generated files outside rootdir
-                dest = self.builddir.joinpath("src", file.path.name)
-
-            if fileid in seen:
-                file._path = seen.get(fileid)._path
-                continue
-            elif isinstance(file, (ConstraintFile)):
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(file.path, dest)
-            elif isinstance(file, (VerilogFile, VerilogIncludeFile, SystemVerilogFile, VhdlFile)):
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if self.args.encrypt and file.encrypt:
-                    raise NotImplementedError("Encryption of HDL source files is not implemented yet for Vivado export")
-                    encrypt(
-                        file.path,
-                        dest,
-                        language=get_language(file),
-                        vendors=self.vendors,
-                    )
-                else:
-                    shutil.copyfile(file.path, dest)
-            else:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(file.path, dest)
-
-            # Convert to relative path
-            file._path = dest
-            seen[fileid] = file
-
-    def create_project(self) -> None:
-        args = Namespace(step="project", archive=False, gui=False)
-        vivado = VivadoFlow("vivado", args, self.project, self.builddir)
-        vivado.run()
-        try:
-            os.remove(self.builddir.joinpath("project.tcl"))
-        except FileNotFoundError:
-            pass
-
-    def archive_project(self) -> None:
-        if self.args.archivefile:
-            tmp = self.builddir.parent.joinpath(self.args.archivefile.name)
-            output = self.args.archivefile
-        else:
-            tmp = self.builddir.parent.joinpath(f"{self.project.name}.zip")
-            output = self.builddir.joinpath(tmp.name)
-        archive(self.builddir, tmp)
-        if tmp == output:
+    def run(self, context, config, project, info):
+        args = context.cli.args
+        builddir = info.build_dir.resolve()
+        if (
+            not isinstance(project.name, str)
+            or not project.name
+            or project.name in (".", "..")
+            or "/" in project.name
+            or "\\" in project.name
+        ):
+            raise ValueError(f"Unsafe Vivado project name: {project.name!r}")
+        references = project.files(usage="implementation")
+        selected = self.inspection_files(context, config, project, info)
+        if not project.validate_compile_plan(selected).can_continue:
             return
-        elif not output.parent.exists():
-            raise FileNotFoundError(f"Output directory {output.parent.resolve()} does not exist")
-        elif output.exists():
-            os.remove(output)
-        shutil.move(tmp, output)
+        ip_refs = [
+            ref
+            for ref in references
+            if ref.file_type is not None
+            and any(
+                context.file_types.is_kind_of(ref.file_type, kind)
+                for kind in ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
+            )
+        ]
+        protected = {ref.path.resolve() for ref in project.files(view="source")}
+        protected.update(ref.path.resolve() for ref in project.files() if ref not in ip_refs)
+        if context.specification_path is not None:
+            protected.add(context.specification_path)
 
-    def run(self) -> None:
-        self.copy_files()
-        # NOTE: Set path relative to builddir for all files
-        File.set_path_relative_to(self.builddir)
-        self.create_project()
-        self.archive_project()
+        def staging_path(ref):
+            try:
+                return builddir / ref.path.relative_to(info.build_dir)
+            except ValueError:
+                return ref.path
 
-    def is_tool_setup(self) -> None:
-        exit: bool = False
+        workspaces = {require_staged(staging_path(ref), builddir, protected) for ref in ip_refs}
+        for root in {workspace.parent for workspace in workspaces}:
+            workspaces.update(check_staging_root(root, protected))
+        for workspace in workspaces:
+            protected.update(staged_input_paths(workspace))
+            protected.update(path for path in workspace.rglob("*") if path.is_file())
+        protected.update(ref.path for ref in project.files())
+        protected.update(ref.path for ref in project.files(view="source"))
+        protected.update(_known_export_outputs(builddir))
+        for handler in logging.getLogger().handlers:
+            filename = getattr(handler, "baseFilename", None)
+            if filename:
+                protected.add(Path(filename))
+
+        default = args.archivefile is None
+        marker = builddir / ".simplhdl-vivado-export.json"
+        default_output = builddir / f"{project.name}.zip"
+        output = Path(args.archivefile).absolute() if args.archivefile else default_output
+        if default:
+            _check_export_destination(marker, protected | {output})
+        protected.add(marker)
+        if not default and (marker.exists() or marker.is_symlink()):
+            protected.add(default_output)
+        _check_export_destination(output, protected)
+        if default:
+            _check_default_archive(output, marker)
         if shutil.which("vivado") is None:
-            logger.error("vivado: not found in PATH")
-            exit = True
-        if exit:
-            raise FileNotFoundError("Vivado is not setup correctly")
+            raise FileNotFoundError("vivado: not found in PATH")
+
+        workspace = Path(tempfile.mkdtemp(prefix=".simplhdl-vivado-export-", dir=builddir))
+        paths = {}
+        excluded = {workspace / "project.tcl", workspace / ".simplhdl-export-owner.json"}
+        ip_markers = []
+        if ip_refs:
+            export_refs = [SimpleNamespace(path=ref.path.resolve()) for ref in ip_refs]
+            staged = stage_ip(export_refs, workspace / "src/ips", protected, selected_root=builddir)
+            for ref, (_, destination) in zip(ip_refs, staged):
+                paths[ref] = destination.relative_to(workspace)
+                ip_marker = workspace / "src/ips" / ref.path.stem / ".simplhdl-owner.json"
+                excluded.add(ip_marker)
+                ip_markers.append((ip_marker, marker_state(ip_marker, ip_marker.parent)))
+
+        ordinary = [ref for ref in references if ref not in ip_refs]
+        roots = [
+            ref.path.resolve().parent for ref in ordinary if not ref.path.resolve().is_relative_to(builddir.resolve())
+        ]
+        root = Path(os.path.commonpath(roots)) if roots else None
+        copied = {}
+        for ref in ordinary:
+            source = ref.path
+            if args.encrypt and ref.properties.get("encrypt", False):
+                raise NotImplementedError("Encryption of HDL source files is not implemented yet for Vivado export")
+            if not source.is_file():
+                raise ValueError(f"Unsupported Vivado export input: {source}")
+            resolved = source.resolve()
+            relative = (
+                resolved.relative_to(root)
+                if args.structure == "hierarchy" and root is not None and resolved.is_relative_to(root)
+                else Path(source.name)
+            )
+            destination = workspace / "src" / relative
+            if destination in copied:
+                if not same_path(source, copied[destination]):
+                    raise ValueError(f"Vivado export input collision: {destination}")
+            else:
+                if destination.exists() or destination.is_symlink():
+                    raise ValueError(f"Vivado export input collision: {destination}")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+                copied[destination] = source
+            paths[ref] = destination.relative_to(workspace)
+        render_project(context, project, selected, workspace, paths=paths)
+        failure = None
+        try:
+            sh(["vivado", "-mode", "batch", "-notrace", "-source", "project.tcl"], cwd=workspace, output=True)
+        except CalledShError as exc:
+            failure = exc
+        for ip_marker, state in ip_markers:
+            verify_marker(ip_marker, ip_marker.parent, state)
+        _record_export_workspace(workspace)
+        if failure is not None:
+            raise failure
+        _check_export_destination(output, protected)
+        if default:
+            _check_default_archive(output, marker)
+        _write_export_archive(workspace, output, excluded)
+        if default:
+            _record_default_archive(output, marker)
 
 
-def get_language(file: File) -> str:
-    fileMap = {
-        SystemVerilogFile: "systemverilog",
-        VerilogFile: "verilog",
-        VerilogIncludeFile: "systemverilog",
-        VhdlFile: "vhdl",
-    }
-    return fileMap[type(file)]
+def _identity(path: Path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
 
 
-def archive(directory: Path, destination: Path) -> Path:
-    """
-    Recursively zip all contents of the given folder into a zip file.
-    The zip archive will contain a top-level folder with the same name
-    as the zip file (excluding the extension).
+def _known_export_outputs(builddir: Path) -> set[Path]:
+    """Use only verified plugin records; a similar directory name is not ownership."""
+    outputs = set()
+    for directory in builddir.glob(".simplhdl-vivado-export-*"):
+        marker = directory / ".simplhdl-export-owner.json"
+        try:
+            if directory.is_symlink() or marker.is_symlink() or not marker.is_file():
+                continue
+            data = json.loads(marker.read_text())
+            if data["root"] != _identity(directory) or data["marker"] != _identity(marker):
+                continue
+            files = data["files"]
+            if not isinstance(files, list):
+                continue
+            relatives = [Path(name) for name in files if isinstance(name, str)]
+            if len(relatives) != len(files) or any(path.is_absolute() or ".." in path.parts for path in relatives):
+                continue
+            outputs.add(marker)
+            outputs.update(directory / path for path in relatives)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for directory in builddir.glob(".simplhdl-vivado-log-*"):
+        marker = directory / ".simplhdl-log-owner.json"
+        log = directory / "simplhdl.log"
+        try:
+            if directory.is_symlink() or marker.is_symlink() or log.is_symlink():
+                continue
+            data = json.loads(marker.read_text())
+            if data == {
+                "root": _identity(builddir),
+                "directory": _identity(directory),
+                "log": _identity(log),
+                "marker": _identity(marker),
+            }:
+                outputs.update((marker, log))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return outputs
 
-    Parameters:
-        directory (Path): The folder whose contents will be zipped.
-        destination (Path): The path to the resulting zip file.
-                           Its stem will be used as the top-level folder name.
 
-    Returns:
-        Path: The path to the created zip archive.
-    """
-    top_folder = destination.stem  # top folder inside the archive
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as zipf:
-        # Walk through all files in the directory
-        for file in directory.rglob("*"):
-            if file.is_file():
-                # Place each file under the top_folder
-                arcname = Path(top_folder) / file.relative_to(directory)
-                zipf.write(file, arcname=arcname)
-    return destination
+def _record_export_workspace(workspace: Path) -> None:
+    files = []
+    for path in workspace.rglob("*"):
+        if path.is_symlink() or (not path.is_dir() and (not path.is_file() or path.stat().st_nlink > 1)):
+            raise ValueError(f"Unsafe Vivado export entry: {path}")
+        if path.is_file():
+            files.append(str(path.relative_to(workspace)))
+    marker = workspace / ".simplhdl-export-owner.json"
+    with marker.open("x") as stream:
+        info = os.fstat(stream.fileno())
+        json.dump({"root": _identity(workspace), "marker": [info.st_dev, info.st_ino], "files": files}, stream)
+
+
+def _check_export_destination(output: Path, protected) -> None:
+    if not output.parent.is_dir():
+        raise FileNotFoundError(f"Output directory {output.parent.resolve()} does not exist")
+    if output.is_dir():
+        raise ValueError(f"Vivado export destination is a directory: {output}")
+    if output.exists() and not output.is_file():
+        raise ValueError(f"Unsupported Vivado export destination: {output}")
+    if any(same_path(output, source) or source.resolve().is_relative_to(output.resolve()) for source in protected):
+        raise ValueError(f"Vivado export destination collides with an input or output: {output}")
+
+
+def _archive_state(path: Path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _check_default_archive(output: Path, marker: Path) -> None:
+    if not output.exists() and not output.is_symlink() and not marker.exists() and not marker.is_symlink():
+        return
+    try:
+        if (
+            output.is_symlink()
+            or marker.is_symlink()
+            or not output.is_file()
+            or not marker.is_file()
+            or marker.stat().st_nlink > 1
+        ):
+            raise ValueError
+        data = json.loads(marker.read_text())
+        info = marker.stat()
+        if data != {"output": _archive_state(output), "marker_identity": [info.st_dev, info.st_ino]}:
+            raise ValueError
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError(f"Unknown Vivado export archive ownership: {output}") from exc
+
+
+def _record_default_archive(output: Path, marker: Path) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write("{}")
+    # Record the marker identity after writing; timestamps are not stable until the contents are complete.
+    marker_info = temporary.stat()
+    data = {"output": _archive_state(output), "marker_identity": [marker_info.st_dev, marker_info.st_ino]}
+    temporary.write_text(json.dumps(data))
+    os.replace(temporary, marker)
+
+
+def _write_export_archive(workspace: Path, output: Path, excluded: set[Path]) -> None:
+    with tempfile.NamedTemporaryFile(dir=output.parent.resolve(), delete=False) as stream:
+        temporary = Path(stream.name)
+    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as result:
+        for path in workspace.rglob("*"):
+            if path.is_symlink():
+                raise ValueError(f"Unsafe Vivado export entry: {path}")
+            if path.is_file():
+                if path.stat().st_nlink > 1:
+                    raise ValueError(f"Unsafe Vivado export entry: {path}")
+                if path not in excluded:
+                    result.write(path, Path(output.stem) / path.relative_to(workspace))
+    os.replace(temporary, output)
