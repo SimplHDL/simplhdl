@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import json
 import os
+import sys
 from argparse import Namespace
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
@@ -101,18 +103,30 @@ def _preflight_generator_directories(builddir, names, project, *, include_active
 
 
 @contextmanager
-def _flow_log(builddir, project, flow_class=None):
+def _flow_log(builddir, project, flow_class=None, inherited_fd=None, on_acquired=None):
     """Keep the v1 Flow log scoped to its invocation."""
     log_path = builddir / "simplhdl.log"
     sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
     _check_input_collisions([log_path], sources, "Flow log")
     builddir.mkdir(parents=True, exist_ok=True)
+
+    def check_descriptor():
+        if inherited_fd is not None:
+            info = log_path.lstat()
+            held = os.fstat(inherited_fd)
+            if log_path.is_symlink() or info.st_nlink != 1 or (info.st_dev, info.st_ino) != (held.st_dev, held.st_ino):
+                raise FlowError("Session Flow log identity changed before acquisition")
+
+    check_descriptor()
     # Temporary internal bridge for bundled Flows with pre-existing, plugin-owned log records.
     declaration = getattr_static(flow_class, "_flow_log_guard", None) if flow_class is not None else None
     guard = getattr(flow_class, "_flow_log_guard") if isinstance(declaration, (staticmethod, classmethod)) else None
     with guard(project, builddir) if guard is not None else nullcontext() as log_guard:
         deferred = callable(getattr(log_guard, "before_log_open", None))
-        handler = _acquire_buffered_flow_log(log_path) if deferred else _acquire_flow_log(log_path)
+        handler = _acquire_buffered_flow_log(log_path) if deferred else _acquire_flow_log(log_path, inherited_fd)
+        if not deferred and getattr(handler, "deferred", False):
+            _release_flow_log(handler)
+            raise FlowError(f"Flow log has not been acquired: {log_path}")
         published = not deferred
 
         def publish():
@@ -122,11 +136,16 @@ def _flow_log(builddir, project, flow_class=None):
             sources = [file.path for view in ("source", "active") for file in project.files(view=view)]
             _check_input_collisions([log_path], sources, "Flow log")
             log_guard.before_log_open()
-            handler = _publish_buffered_flow_log(handler)
+            check_descriptor()
+            handler = _publish_buffered_flow_log(handler, inherited_fd)
             log_guard.log_opened()
             published = True
+            if on_acquired is not None:
+                on_acquired(log_path)
 
         try:
+            if published and on_acquired is not None:
+                on_acquired(log_path)
             yield publish
         except Exception as exc:
             if published:
@@ -223,7 +242,35 @@ class Simplhdl:
                 self.run_info(flow_class, project, builddir)
             return
         if issubclass(flow_class, V1Flow):
-            with _flow_log(builddir, self.project_view, flow_class) as publish_log:
+            logdir = builddir
+            log_directory = getattr_static(flow_class, "_flow_log_directory", None)
+            if log_directory is not None:
+                if not isinstance(log_directory, (staticmethod, classmethod)):
+                    raise FlowError("Flow log directory hook must be static")
+                with plugin_errors(self.context):
+                    logdir = flow_class._flow_log_directory(self.project_view, builddir)
+                if not isinstance(logdir, Path) or not logdir.is_absolute() or not logdir.is_relative_to(builddir):
+                    raise FlowError("Flow log directory must be absolute and within the build directory")
+            descriptor = os.environ.pop("SIMPLHDL_SESSION_LOG_FD", None) if log_directory is not None else None
+            report = os.environ.pop("SIMPLHDL_PRIVATE_LOG_REPORT", None) if log_directory is not None else None
+
+            def on_acquired(log_path):
+                acquired = getattr_static(flow_class, "_flow_log_acquired", None)
+                if acquired is not None:
+                    if not isinstance(acquired, (staticmethod, classmethod)):
+                        raise FlowError("Flow log acquired hook must be static")
+                    with plugin_errors(self.context):
+                        flow_class._flow_log_acquired(log_path)
+                if report:
+                    print(f"SIMPLHDL_PRIVATE_LOG:{report}:{json.dumps(str(log_path))}", file=sys.stderr, flush=True)
+
+            with _flow_log(
+                logdir,
+                self.project_view,
+                flow_class,
+                int(descriptor) if descriptor is not None else None,
+                on_acquired if log_directory is not None else None,
+            ) as publish_log:
                 self.run_v1_flow(flow_class, project, builddir, publish_log=publish_log)
             return
         flow = FlowFactory.get_flow(self.args.flow, self.args, project, builddir)

@@ -3,16 +3,21 @@ from __future__ import annotations
 import argparse
 import json
 from functools import wraps
+from inspect import getattr_static
 from pathlib import Path
 import subprocess
 import sys
 import traceback
+from contextvars import ContextVar
 from collections.abc import Callable, Mapping
 from typing import Any, TypedDict, cast
+from weakref import finalize
 
 from simplhdl import __version__
 from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
+from simplhdl.plugin.flow import FlowFactory
 
+from ._run_logs import RunLogSession
 from .context import (
     build_flow_cli_args,
     build_server_instructions,
@@ -30,6 +35,13 @@ from .context import (
     serialize_targets,
     verify_loaded_v1_plugins,
 )
+
+_direct_run_logs = RunLogSession()
+_run_logs_context: ContextVar[RunLogSession | None] = ContextVar("simplhdl_mcp_run_logs", default=None)
+
+
+def _run_logs():
+    return _run_logs_context.get() or _direct_run_logs
 
 
 def _generated_inspection(operation: str, project: dict[str, Any], options: dict[str, Any]) -> Any:
@@ -230,9 +242,28 @@ async def run_flow(
         verbose=verbose,
         allow_gui=allow_gui,
     )
-    result = await run_simpl_cli(cli_args, cwd=project_dir, timeout=timeout)
-    log_path = Path(project_dir).resolve() / outputdir / flow / "simplhdl.log"
-    result["log_file"] = str(log_path) if log_path.is_file() else None
+    private_reader = _private_flow_log_reader(flow)
+    if private_reader is not None:
+        build_dir = (Path(project_dir).resolve() / outputdir / flow).absolute()
+        session = _run_logs()
+        pending = session.prepare(build_dir)
+        registered = False
+        try:
+            result = await run_simpl_cli(
+                cli_args, cwd=project_dir, timeout=timeout, report_private_log=True, session_log=pending
+            )
+            reported = result.pop("_private_log_file")
+            if reported is not None:
+                session.register(pending, reported)
+                registered = True
+            result["log_file"] = reported
+        finally:
+            if not registered:
+                pending.close()
+    else:
+        result = await run_simpl_cli(cli_args, cwd=project_dir, timeout=timeout)
+        log_path = Path(project_dir).resolve() / outputdir / flow / "simplhdl.log"
+        result["log_file"] = str(log_path) if log_path.is_file() else None
     return result
 
 
@@ -287,15 +318,38 @@ async def run_lint(
     )
 
 
+def _private_flow_log_reader(flow: str):
+    ensure_plugins_loaded()
+    flow_class = FlowFactory.get_flows().get(flow)
+    if flow_class is None:
+        return None
+    reader = getattr_static(flow_class, "_read_flow_log", None)
+    if reader is None:
+        return None
+    if not isinstance(reader, (staticmethod, classmethod)):
+        raise ValueError(f"Flow '{flow}' log reader must be static")
+    return flow_class._read_flow_log
+
+
 def read_flow_log(
     flow: str,
     project_dir: str = ".",
     outputdir: str = "_build",
     tail_lines: int = 200,
+    log_file: str | None = None,
 ) -> dict[str, Any]:
     """
     Read the tail of `<outputdir>/<flow>/simplhdl.log` and any tool-specific `.log` files in that build directory.
     """
+    reader = _private_flow_log_reader(flow)
+    if reader is not None:
+        if not log_file:
+            raise ValueError("Pass the log_file returned by the specific run_flow invocation")
+        build_dir = (Path(project_dir).resolve() / outputdir / flow).absolute()
+        text = _run_logs().read(build_dir, log_file, tail_lines)
+        return {"flow": flow, "build_dir": str(build_dir), **reader(text)}
+    if log_file is not None:
+        raise ValueError(f"Flow '{flow}' does not support a run-specific log_file")
     return read_log_file(flow=flow, project_dir=project_dir, outputdir=outputdir, tail_lines=tail_lines)
 
 
@@ -323,6 +377,40 @@ def create_server(
         verify_loaded_v1_plugins(startup)
     instructions = build_server_instructions()
     mcp = MCPServer("simplhdl", instructions=instructions)
+    run_logs = RunLogSession()
+    finalize(mcp, run_logs.close)
+
+    @wraps(run_flow)
+    async def session_run_flow(*args, **kwargs):
+        token = _run_logs_context.set(run_logs)
+        try:
+            return await run_flow(*args, **kwargs)
+        finally:
+            _run_logs_context.reset(token)
+
+    @wraps(run_lint)
+    async def session_run_lint(*args, **kwargs):
+        token = _run_logs_context.set(run_logs)
+        try:
+            return await run_lint(*args, **kwargs)
+        finally:
+            _run_logs_context.reset(token)
+
+    @wraps(read_flow_log)
+    def session_read_flow_log(*args, **kwargs):
+        token = _run_logs_context.set(run_logs)
+        try:
+            try:
+                return read_flow_log(*args, **kwargs)
+            except ValueError as exc:
+                flow = kwargs.get("flow", args[0] if args else None)
+                if flow is None or _private_flow_log_reader(flow) is None:
+                    raise
+                from mcp.server.mcpserver.exceptions import ToolError
+
+                raise ToolError(str(exc)) from exc
+        finally:
+            _run_logs_context.reset(token)
 
     mcp.tool()(get_project_info)
 
@@ -346,10 +434,10 @@ def create_server(
     mcp.tool()(list_flows)
     mcp.tool()(list_plugins)
     mcp.tool()(get_skill)
-    mcp.tool()(run_flow)
+    mcp.tool()(session_run_flow)
     mcp.tool()(run_target)
-    mcp.tool()(run_lint)
-    mcp.tool()(read_flow_log)
+    mcp.tool()(session_run_lint)
+    mcp.tool()(session_read_flow_log)
 
     mcp.resource("simplhdl://skills/project-spec")(project_spec_skill_resource)
 

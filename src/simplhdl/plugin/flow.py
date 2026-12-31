@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from io import StringIO
 from inspect import getattr_static
 
@@ -53,13 +54,17 @@ def _acquire_buffered_flow_log(log_path):
     return handler
 
 
-def _publish_buffered_flow_log(buffer):
+def _publish_buffered_flow_log(buffer, inherited_fd=None):
     buffer.acquire()
     try:
         if buffer.users != 1:
             raise FlowError(f"Flow log is still in use: {buffer.baseFilename}")
         previous = buffer.stream
-        stream = open(buffer.baseFilename, mode="w", encoding=buffer.encoding)
+        stream = (
+            open(buffer.baseFilename, mode="w", encoding=buffer.encoding)
+            if inherited_fd is None
+            else os.fdopen(os.dup(inherited_fd), "a", encoding=buffer.encoding)
+        )
         try:
             stream.write(previous.getvalue())
             stream.flush()
@@ -67,6 +72,8 @@ def _publish_buffered_flow_log(buffer):
             stream.close()
             raise
         buffer.stream = stream
+        if inherited_fd is not None:
+            buffer.mode = "a"
         buffer.deferred = False
         previous.close()
         return buffer
@@ -91,14 +98,29 @@ def _check_input_collisions(destinations, paths, description):
             raise FlowError(f"{description} {destination} would overwrite a declared project source")
 
 
-def _acquire_flow_log(log_path):
+def _acquire_flow_log(log_path, inherited_fd=None):
     root = logging.getLogger()
     for handler in root.handlers:
         if isinstance(handler, _FlowLogHandler) and same_path(Path(handler.baseFilename), log_path):
+            if inherited_fd is not None:
+                if getattr(handler, "deferred", False):
+                    raise FlowError(f"Flow log has not been acquired: {log_path}")
+                current, held = os.fstat(handler.stream.fileno()), os.fstat(inherited_fd)
+                if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+                    raise FlowError("Session Flow log identity changed before acquisition")
             handler.users += 1
             return handler
     # FileHandler normalizes '..' lexically; resolve only the log path so symlinked roots keep filesystem semantics.
-    handler = _FlowLogHandler(log_path.resolve(), mode="w")
+    if inherited_fd is None:
+        handler = _FlowLogHandler(log_path.resolve(), mode="w")
+    else:
+        handler = _FlowLogHandler.__new__(_FlowLogHandler)
+        logging.StreamHandler.__init__(handler, os.fdopen(os.dup(inherited_fd), "a", encoding="utf-8"))
+        handler.baseFilename = str(log_path.resolve())
+        handler.mode = "a"
+        handler.encoding = "utf-8"
+        handler.errors = None
+        handler.delay = False
     handler.setLevel(logging.NOTSET)
     handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s:%(filename)s:%(lineno)d - %(message)s"))
     handler.users = 1

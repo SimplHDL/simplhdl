@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 from weakref import WeakValueDictionary
@@ -48,6 +49,290 @@ pytestmark = pytest.mark.skipif(sys.version_info < (3, 10), reason="MCP server r
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ALU_SYN_DIR = REPO_ROOT / "examples" / "hdl" / "alu" / "syn"
 ALU_UVM_DIR = REPO_ROOT / "examples" / "hdl" / "alu" / "sim" / "uvm" / "testcases" / "test_add"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_vivado_mcp_returns_current_invocation_logs(tmp_path, monkeypatch, stale):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles:\n  - core.xci\n"
+    )
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text('#!/bin/sh\necho "CURRENT-VIVADO-MESSAGE" > vivado.log\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    old = tmp_path / "_build/vivado/simplhdl.log"
+    if stale:
+        old.parent.mkdir(parents=True)
+        old.write_text("STALE-USER-DATA")
+
+    result = asyncio.run(run_flow(flow="vivado", project_dir=str(tmp_path), step="project", verbose=1))
+
+    assert result["returncode"] == 0, result
+    assert result["log_file"] is not None
+    assert "project.tcl" in Path(result["log_file"]).read_text()
+    with pytest.raises(ValueError, match="log_file"):
+        read_flow_log(flow="vivado", project_dir=str(tmp_path))
+    report = read_flow_log(flow="vivado", project_dir=str(tmp_path), log_file=result["log_file"])
+    logs = report["logs"]
+    assert "project.tcl" in logs["simplhdl.log"]
+    assert "vivado.log" not in logs
+    assert "vivado.log" in report["unavailable_logs"]
+    if stale:
+        assert old.read_text() == "STALE-USER-DATA"
+
+
+def test_vivado_mcp_reports_only_the_log_acquired_by_each_run(tmp_path, monkeypatch):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho failure > vivado.log\nexit 1\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+
+    failed = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), step="project", verbose=1))
+    assert failed["returncode"] != 0
+    assert failed["log_file"] is not None
+    assert "simplhdl.log" in read_flow_log("vivado", project_dir=str(tmp_path), log_file=failed["log_file"])["logs"]
+    early = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), projectspec="missing.yml", step="project"))
+    assert early["returncode"] != 0
+    assert early["log_file"] is None
+    tool.write_text("#!/bin/sh\necho success > vivado.log\n")
+    retry = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), step="project", verbose=1))
+    assert retry["returncode"] == 0, retry
+    assert retry["log_file"] != failed["log_file"]
+
+
+@pytest.mark.parametrize(
+    "replacement", ["log", "marker", "symlink", "hardlink", "outside", "root-symlink", "dir-symlink", "modified"]
+)
+def test_vivado_mcp_rejects_unverified_log_paths(tmp_path, monkeypatch, replacement):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    result = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), step="project"))
+    assert result["returncode"] == 0
+    log = Path(result["log_file"])
+    if replacement == "outside":
+        log = tmp_path / "unrelated.log"
+        log.write_text("private user data")
+    elif replacement == "marker":
+        marker = log.parent / ".simplhdl-log-owner.json"
+        other = tmp_path / "other.json"
+        other.write_bytes(marker.read_bytes())
+        os.replace(other, marker)
+    elif replacement == "log":
+        other = tmp_path / "replacement.log"
+        other.write_bytes(log.read_bytes())
+        os.replace(other, log)
+    elif replacement == "symlink":
+        other = tmp_path / "unrelated.log"
+        other.write_text("private user data")
+        log.unlink()
+        log.symlink_to(other)
+    elif replacement == "root-symlink":
+        build = log.parent.parent
+        moved = tmp_path / "moved-build"
+        os.rename(build, moved)
+        build.symlink_to(moved, target_is_directory=True)
+    elif replacement == "dir-symlink":
+        directory = log.parent
+        moved = tmp_path / "moved-log"
+        os.rename(directory, moved)
+        directory.symlink_to(moved, target_is_directory=True)
+    elif replacement == "modified":
+        log.write_text("unowned replacement contents")
+    else:
+        os.link(log, tmp_path / "unrelated.log")
+
+    with pytest.raises(ValueError, match="log_file"):
+        read_flow_log("vivado", project_dir=str(tmp_path), log_file=str(log))
+
+
+def test_vivado_mcp_rejects_fabricated_log_ownership(tmp_path):
+    build = tmp_path / "_build/vivado"
+    forged = build / ".simplhdl-vivado-log-fabricated"
+    forged.mkdir(parents=True)
+    log = forged / "simplhdl.log"
+    log.write_text("unowned data")
+    marker = forged / ".simplhdl-log-owner.json"
+
+    def identity(path):
+        info = path.stat()
+        return [info.st_dev, info.st_ino]
+
+    with marker.open("w") as stream:
+        info = os.fstat(stream.fileno())
+        json.dump(
+            {
+                "root": identity(build),
+                "directory": identity(forged),
+                "log": identity(log),
+                "marker": [info.st_dev, info.st_ino],
+            },
+            stream,
+        )
+
+    with pytest.raises(ValueError, match="log_file"):
+        read_flow_log("vivado", project_dir=str(tmp_path), log_file=str(log))
+
+
+def test_vivado_mcp_isolated_overlapping_runs_keep_their_own_log_paths(tmp_path, monkeypatch):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    barrier = tmp_path / "barrier"
+    barrier.mkdir()
+    tool.write_text(
+        '#!/bin/sh\nname=$(basename "$(dirname "$(dirname "$PWD")")")\n'
+        'touch "$BARRIER/$name"\n'
+        'i=0\nwhile ! test -f "$BARRIER/build-a" || ! test -f "$BARRIER/build-b"; do\n'
+        '  i=$((i + 1)); if test "$i" -gt 500; then exit 2; fi; sleep 0.02\ndone\n'
+        'echo "$name" > vivado.log\n'
+    )
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("BARRIER", str(barrier))
+
+    async def both():
+        return await asyncio.gather(
+            run_flow("vivado", project_dir=str(tmp_path), outputdir="build-a", step="project", verbose=1),
+            run_flow("vivado", project_dir=str(tmp_path), outputdir="build-b", step="project", verbose=1),
+        )
+
+    a, b = asyncio.run(both())
+    assert a["returncode"] == b["returncode"] == 0, (a, b)
+    assert a["log_file"] != b["log_file"]
+    for output, result in [("build-a", a), ("build-b", b)]:
+        report = read_flow_log("vivado", project_dir=str(tmp_path), outputdir=output, log_file=result["log_file"])
+        assert "project.tcl" in report["logs"]["simplhdl.log"]
+        with pytest.raises(ValueError, match="log_file"):
+            read_flow_log(
+                "vivado",
+                project_dir=str(tmp_path),
+                outputdir=output,
+                log_file=(b if output == "build-a" else a)["log_file"],
+            )
+
+
+def test_vivado_mcp_log_path_expires_on_restart_with_symlinked_output(tmp_path, monkeypatch):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho vendor > vivado.log\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    (tmp_path / "actual").mkdir()
+    (tmp_path / "build").symlink_to(tmp_path / "actual", target_is_directory=True)
+    result = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), outputdir="build", step="project", verbose=1))
+    assert result["returncode"] == 0, result
+    report = read_flow_log("vivado", project_dir=str(tmp_path), outputdir="build", log_file=result["log_file"])
+    assert "project.tcl" in report["logs"]["simplhdl.log"]
+    code = (
+        "import json, sys\nfrom simplhdl_mcp.server import read_flow_log\n"
+        "print(json.dumps(read_flow_log('vivado', project_dir=sys.argv[1], outputdir='build', log_file=sys.argv[2])))\n"
+    )
+    restarted = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path), result["log_file"]], capture_output=True, text=True
+    )
+    assert restarted.returncode != 0
+    assert "no longer verifiable" in restarted.stderr
+
+
+def test_vivado_log_records_are_scoped_to_the_mcp_server(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho vendor > vivado.log\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    first, second = create_server(), create_server()
+
+    async def exercise():
+        run = await first.call_tool(
+            "run_flow", {"flow": "vivado", "project_dir": str(tmp_path), "step": "project", "verbose": 1}
+        )
+        assert not run.is_error
+        result = run.structured_content
+        assert result["returncode"] == 0
+        options = {"flow": "vivado", "project_dir": str(tmp_path), "log_file": result["log_file"]}
+        own = await first.call_tool("read_flow_log", options)
+        assert not own.is_error
+        assert "project.tcl" in own.structured_content["logs"]["simplhdl.log"]
+        with pytest.raises(ToolError, match="no longer verifiable"):
+            await second.call_tool("read_flow_log", options)
+
+    asyncio.run(exercise())
+
+
+def test_vivado_old_run_log_expires_from_the_bounded_session(tmp_path, monkeypatch):
+    (tmp_path / "core.xci").write_text("<component/>")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\nproject: demo\npart: device\nfiles: [core.xci]\n")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho vendor > vivado.log\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+
+    async def runs():
+        return [await run_flow("vivado", project_dir=str(tmp_path), step="project") for _ in range(33)]
+
+    results = asyncio.run(runs())
+    assert all(result["returncode"] == 0 for result in results)
+    with pytest.raises(ValueError, match="no longer verifiable"):
+        read_flow_log("vivado", project_dir=str(tmp_path), log_file=results[0]["log_file"])
+    assert (
+        "simplhdl.log" in read_flow_log("vivado", project_dir=str(tmp_path), log_file=results[-1]["log_file"])["logs"]
+    )
+
+
+def test_vivado_mcp_does_not_open_a_session_log_that_aliases_a_declared_source(tmp_path, monkeypatch):
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "source_guard.py").write_text(
+        "import os\nfrom pathlib import Path\nfrom simplhdl.api.v1 import Parser\n"
+        "class GuardParser(Parser):\n"
+        " def recognize(self, context, config, requested):\n"
+        "  return requested.resolve() if requested and requested.suffix == '.probe' else None\n"
+        " def parse(self, context, config, project, spec_path):\n"
+        "  source = spec_path.parent / 'important.txt'\n"
+        "  log = Path(os.environ['SIMPLHDL_SESSION_LOG_DIR']) / 'simplhdl.log'\n"
+        "  log.unlink()\n  os.link(source, log)\n"
+        "  with project.edit(): project.add_fileset('inputs').add_file(source)\n"
+    )
+    dist = plugin / "source_guard-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: source-guard\nVersion: 1.0\n")
+    (dist / "entry_points.txt").write_text("[simplhdl.plugins]\nsource_guard = source_guard:GuardParser\n")
+    (tmp_path / "project.probe").write_text("project")
+    source = tmp_path / "important.txt"
+    source.write_text("protected source")
+    tool = tmp_path / "bin/vivado"
+    tool.parent.mkdir()
+    tool.write_text(f"#!/bin/sh\ntouch '{tmp_path / 'called'}'\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(plugin), os.environ.get("PYTHONPATH", "")]))
+
+    result = asyncio.run(run_flow("vivado", project_dir=str(tmp_path), projectspec="project.probe", step="project"))
+
+    assert result["returncode"] != 0
+    assert result["log_file"] is None
+    assert "Flow log" in (result["stdout"] + result["stderr"])
+    assert source.read_text() == "protected source"
+    assert not (tmp_path / "called").exists()
 
 
 def test_get_project_info_and_state_isolation():

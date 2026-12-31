@@ -99,26 +99,26 @@ proc add_filesets {} {
 }
 
 
-create_project -force -part {{project.part}} {{project.name}} [pwd]
+create_project -force -part {{project.part|tcl_word}} {{project.name|tcl_word}} [pwd]
 set_msg_config -suppress -id {Board 49-26}
 add_filesets
 {% if project.parameters or project.generics %}
 foreach fileset [get_filesets -filter {FILESET_TYPE =~ *Srcs}] {
-    set_property generic "{{dict2str(project.parameters, project.generics)}}" $fileset
+    set_property generic "{{dict2str(project.parameters, project.generics)|tcl_text}}" $fileset
 }
 {% endif %}
 {% if project.defines %}
 foreach fileset [get_filesets -filter {FILESET_TYPE =~ *Srcs}] {
-    set_property verilog_define "{{dict2str(project.defines)}}" $fileset
+    set_property verilog_define "{{dict2str(project.defines)|tcl_text}}" $fileset
 }
 {% endif %}
 {% for file in files %}
 {% if isinstance(file, VerilogIncludeFile) %}
-add_files "{{file.path|replace('\\', '/')}}"
+add_files "{{file.path|tcl_path}}"
 {% elif isinstance(file, SystemVerilogFile) %}
-read_verilog -sv "{{file.path|replace('\\', '/')}}"
+read_verilog -sv "{{file.path|tcl_path}}"
 {% elif isinstance(file, VerilogFile) %}
-read_verilog "{{file.path|replace('\\', '/')}}"
+read_verilog "{{file.path|tcl_path}}"
 {% elif isinstance(file, VhdlFile) %}
 {# NOTE: Do not specify a library for VHDL components unless it differs from the default.
    All Verilog modules are compiled into 'xil_defaultlib' by default.
@@ -128,46 +128,46 @@ read_verilog "{{file.path|replace('\\', '/')}}"
    in the unified Verilog namespace.
 #}
 {% if file.library.name == project.defaultDesign.defaultLibrary.name %}
-read_vhdl -vhdl2008 "{{file.path|replace('\\', '/')}}"
+read_vhdl -vhdl2008 "{{file.path|tcl_path}}"
 {% else %}
-read_vhdl -vhdl2008 -library {{file.library.name}} "{{file.path|replace('\\', '/')}}"
+read_vhdl -vhdl2008 -library {{file.library.name|tcl_word}} "{{file.path|tcl_path}}"
 {% endif %}
 {% elif isinstance(file, VivadoXdcFile) %}
 {% if file.scope is not none %}
-read_xdc "{{file.path|replace('\\', '/')}}" -ref "{{file.scope}}"
+read_xdc "{{file.path|tcl_path}}" -ref "{{file.scope|tcl_text}}"
 {% else %}
-read_xdc "{{file.path|replace('\\', '/')}}"
+read_xdc "{{file.path|tcl_path}}"
 {% endif %}
 {% elif isinstance(file, VivadoXciFile) %}
-import_ip "{{file.path|replace('\\', '/')}}"
+import_ip "{{file.path|tcl_path}}"
 {% elif isinstance(file, VivadoBdFile) %}
-import_bd_file "{{file.path|replace('\\', '/')}}"
+import_bd_file "{{file.path|tcl_path}}"
 {% elif isinstance(file, VivadoXcixFile) %}
-add_files -norecurse "{{file.path|replace('\\', '/')}}"
+add_files -norecurse "{{file.path|tcl_path}}"
 {% elif isinstance(file, VivadoDcpFile) %}
-add_files "{{file.path|replace('\\', '/')}}"
+add_files "{{file.path|tcl_path}}"
 {% elif isinstance(file, EdifFile) %}
-read_edif "{{file.path|replace('\\', '/')}}"
+read_edif "{{file.path|tcl_path}}"
 {% elif isinstance(file, VivadoBdTclFile) %}
-send_msg_id {SimplHDL PRJ-3} {INFO} "Sourcing BD tcl file {{file.path|replace('\\', '/')}}: this might take some time."
-source_bd_script "{{file.path|replace('\\', '/')}}"
+send_msg_id {SimplHDL PRJ-3} {INFO} "Sourcing BD tcl file {{file.path|tcl_path}}: this might take some time."
+source_bd_script "{{file.path|tcl_path}}"
 {% elif isinstance(file, VivadoStepFile) %}
-add_files -fileset utils_1 "{{file.path|replace('\\', '/')}}"
+add_files -fileset utils_1 "{{file.path|tcl_path}}"
 global step
 set step {project}
-send_msg_id {SimplHDL PRJ-2} {INFO} "Sourcing step tcl file {{file.path|replace('\\', '/')}}."
-source_step_script "{{file.path|replace('\\', '/')}}"
+send_msg_id {SimplHDL PRJ-2} {INFO} "Sourcing step tcl file {{file.path|tcl_path}}."
+source_step_script "{{file.path|tcl_path}}"
 unset step
 {% else %}
-add_files -fileset utils_1 "{{file.path|replace('\\', '/')}}"
+add_files -fileset utils_1 "{{file.path|tcl_path}}"
 {% endif %}
 {% endfor %}
 {% if project.garameters or project.generics %}
-set_property generic "{{dict2str(project.parameters, project.generics)}}" [current_fileset]
+set_property generic "{{dict2str(project.parameters, project.generics)|tcl_text}}" [current_fileset]
 {% endif %}
 {% if project.defines %}
-set_property verilog_define "{{dict2str(project.defines)}}" [current_fileset]
+set_property verilog_define "{{dict2str(project.defines)|tcl_text}}" [current_fileset]
 {% endif %}
-set_property top {{project.defaultDesign.toplevels[0]}} [current_fileset]
+set_property top {{project.defaultDesign.toplevels[0]|tcl_word}} [current_fileset]
 add_reports
 update_compile_order -fileset [current_fileset]
