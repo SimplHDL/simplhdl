@@ -901,6 +901,11 @@ dependencies satisfy compile-plan constraints; that remains a separate open desi
 - Audit the generated reference and examples against the final public docstrings and repeat the public contract,
   fake-tool, optional MCP and SDK-absent tests, supported Python checks, and strict documentation build on the release
   candidate. Real vendor-tool interoperability requires separate verification.
+- Resolve the type-check environment and stub issues and rerun the repository type checks before release, or document a
+  deliberate release decision about the remaining blockage. In the environment used for this readiness review, full
+  checks encountered a NumPy stub internal error in mypy 1.4.1 and missing imports or stubs. Focused checks with imports
+  skipped and `no-redef` suppressed passed, but are not a clean full type check. These failures are not asserted for
+  every platform or environment.
 - Document the migration and packaging constraints for third-party plugins, review remaining temporary legacy bridges,
   and announce that API v1 is supported through SimplHDL 2.x over one shared Project Model. The unversioned 0.14
   interface has no permanent compatibility promise.
