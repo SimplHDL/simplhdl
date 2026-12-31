@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 from importlib.metadata import EntryPoint
 
+import pytest
+
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import EditSession, Flow, FlowInfo, Generator, Parser
 from simplhdl.plugin.flow import FlowBase, FlowFactory
@@ -81,6 +83,85 @@ def test_v1_plugins_share_a_core_created_model_through_cli(tmp_path, monkeypatch
     ]
     assert all(event[1] is events[1][1] and event[2] is events[1][2] for event in events[2:])
     assert events[3][3] is events[4][3]
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("failure", [None, "exception", "diagnostic"])
+def test_v1_flow_preflight_runs_before_generator_construction(tmp_path, monkeypatch, named_target, failure):
+    spec = tmp_path / "example.spec"
+    spec.write_text("example")
+    source = tmp_path / "input.txt"
+    source.write_text("source")
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('[plugins.flow.test]\nlabel = "configured"\n')
+    events = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+                project.add_target("selected", flow="test", args=["--message", "hello"], cwd=tmp_path)
+
+    class TestGenerator(Generator):
+        def __init__(self):
+            events.append("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            assert project.defines["PREFLIGHT"] == "enabled"
+            events.append("generate")
+
+    class TestFlow(Flow):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("test.preflight", default_severity="error")
+
+        @classmethod
+        def add_arguments(cls, parser):
+            parser.add_argument("--message")
+
+        def describe(self, context, config, project, build_dir):
+            events.append("describe")
+            self.info = FlowInfo(categories={"test"}, build_dir=build_dir)
+            self.project = project
+            self.context = context
+            return self.info
+
+        def preflight(self, context, config, project, info):
+            events.append("preflight")
+            assert context.cli.args.message == "hello"
+            assert config["label"] == "configured"
+            assert info is self.info and project is self.project and context is self.context
+            assert [ref.path for ref in project.files()] == [source]
+            if failure == "exception":
+                raise ValueError("preflight stopped the run")
+            if failure == "diagnostic":
+                context.diagnostics.emit("test.preflight", message="preflight stopped the run")
+                return
+            with project.edit():
+                project.defines["PREFLIGHT"] = "enabled"
+
+        def run(self, context, config, project, info):
+            assert info is self.info and project is self.project and context is self.context
+            events.append("flow")
+
+    classes = {"parser": TestParser, "generator": TestGenerator, "test": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config_file))
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    invocation = ["run", "-t", "selected"] if named_target else ["test", "--message", "hello"]
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), *invocation])
+
+    assert main() == (1 if failure else None)
+    assert events == (
+        ["describe", "preflight"] if failure else ["describe", "preflight", "constructed", "generate", "flow"]
+    )
 
 
 def test_legacy_inspection_can_list_inputs_with_a_v1_generator(tmp_path, monkeypatch, capsys):

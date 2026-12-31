@@ -333,6 +333,9 @@ def test_public_flow_inspection_reports_incomplete_hints_without_constructing_ge
         def describe(self, context, config, project, build_dir):
             return FlowInfo(categories={"simulation"}, build_dir=build_dir)
 
+        def preflight(self, context, config, project, info):
+            raise AssertionError("inspection must not run execution preflight")
+
         @staticmethod
         def inspection_files(context, config, project, info):
             return project.files(file_type="systemverilogfile")
@@ -356,6 +359,57 @@ def test_public_flow_inspection_reports_incomplete_hints_without_constructing_ge
     assert all(item["selection_declared"] is False for item in files)
     assert tree["selection_declared"] is False
     assert {Path(path).name for fs in tree["filesets"] for path in fs["files"]} == {"design.sv", "other.txt"}
+
+
+@pytest.mark.parametrize("generate", [False, True])
+def test_mcp_export_inspection_does_not_preflight_an_archive(tmp_path, monkeypatch, generate):
+    pytest.importorskip("mcp.server.mcpserver")
+    from simplhdl_jinja2.jinja2 import Jinja2Generator
+    from simplhdl_parser.simplhdlparser import SimplHdlParser
+    from simplhdl_vivado.vivadoexport.vivadoexportflow import VivadoExportFlow
+
+    source = tmp_path / "_build/info/vivado-export/demo.zip"
+    source.parent.mkdir(parents=True)
+    source.write_text("declared source")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        "files: [_build/info/vivado-export/demo.zip, top.sv.j2]\n"
+    )
+    events = []
+
+    class Probe(Generator):
+        def __init__(self):
+            events.append("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            events.append((context.cli.args.flow, flow.categories, flow.tools))
+
+    classes = {"parser": SimplHdlParser, "jinja2": Jinja2Generator, "probe": Probe, "vivado-export": VivadoExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.delenv("SIMPLHDL_CONFIG", raising=False)
+    server = create_server()
+    result = asyncio.run(
+        server.call_tool("list_files", {"project_dir": str(tmp_path), "flow": "vivado-export", "generate": generate})
+    )
+    assert not result.is_error
+    assert str(source) in {item["path"] for item in result.structured_content["result"]}
+    assert source.read_text() == "declared source"
+    if generate:
+        # Generated MCP inspection runs in an isolated worker process.
+        assert events == []
+        assert any(
+            Path(item["path"]).name == "top.sv" and item["generated"] for item in result.structured_content["result"]
+        )
+        assert (tmp_path / "_build/info/vivado-export/jinja2/top.sv").read_text() == "module top; endmodule"
+    else:
+        assert events == []
+        assert not (tmp_path / "_build/info/vivado-export/jinja2").exists()
 
 
 @pytest.mark.parametrize("complete", [False, True])

@@ -59,6 +59,9 @@ def test_info_inspects_v1_flow_with_normal_context_without_running_it(
             assert context.cli.explicit("outputdir") == tmp_path / "build"
             return FlowInfo(categories={"simulation"}, build_dir=build_dir)
 
+        def preflight(self, context, config, project, info):
+            raise AssertionError("inspection must not run execution preflight")
+
         def run(self, context, config, project, info):
             raise AssertionError("inspection must not run the inspected Flow")
 

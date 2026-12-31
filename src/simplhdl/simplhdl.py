@@ -504,6 +504,11 @@ class Simplhdl:
 
     def run_v1_flow(self, flow_class, project, builddir, *, publish_log=None):
         flow, info = self.describe_v1_flow(flow_class, builddir)
+        config = plugin_config(self.context, "flow", self.args.flow)
+        with plugin_errors(self.context):
+            flow.preflight(self.context, config, self.project_view, info)
+        self.context.check_diagnostics()
+        self.project_view.check_healthy()
         if self.args.flow != "run":
             self.run_v1_generators(project, builddir, info)
         if publish_log is not None:

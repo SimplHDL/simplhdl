@@ -1856,10 +1856,12 @@ class Flow:
     """Draft interface for a flow plugin.
 
     The core creates the flow's CLI subcommand from its registered name and supplies its argparse parser to the
-    optional add_arguments hook. The flow describes its categories and tools before generators run, then carries out
-    its workflow after generation. The same flow instance receives describe and run. Like other plugins, a flow may
-    query or edit the Project Model; edits use project.edit(). Parsed arguments are available through context.cli.args;
-    context.cli.explicit() distinguishes user-supplied values from argument-parser defaults when resolving settings.
+    optional add_arguments hook. The flow describes its categories and tools, optionally preflights an actual execution
+    before any Generator is constructed, then carries out its workflow after generation. The same flow instance receives
+    describe, preflight, and run. Inspection uses describe but does not execute preflight, even when generation is
+    requested. Like other plugins, a flow may query or edit the Project Model; edits use project.edit(). Parsed arguments
+    are available through context.cli.args; context.cli.explicit() distinguishes user-supplied values from argument-parser
+    defaults when resolving settings.
 
     For provisional inspection, a Flow may offer a side-effect-free static or class method
     ``inspection_files(context, config, project, info)`` returning all active references the Flow may consume. The
@@ -1910,6 +1912,28 @@ class Flow:
             The description of the flow for this run.
         """
         raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def preflight(
+        self,
+        context: RunContext,
+        config: Mapping[str, object],
+        project: Project,
+        info: FlowInfo,
+    ) -> None:
+        """Optionally check a Flow execution before the core constructs any Generator.
+
+        The core calls this hook after describe and before generation for an actual Flow invocation. It does not call
+        this hook for inspection, including inspection that requests generation. A failure prevents Generator and Flow
+        execution. This is a plugin-defined check, not a filesystem sandbox or a concurrency guarantee. Model edits, if
+        needed, follow the normal project.edit() rules; plugin-managed workers must finish before the hook returns.
+
+        Args:
+            context: Run-scoped context provided by the core.
+            config: This plugin's TOML section, or an empty mapping when absent.
+            project: Current project model.
+            info: The flow description supplied to generators.
+        """
+        pass
 
     def run(
         self,

@@ -61,19 +61,21 @@ class VivadoExportFlow(Flow):
         cls.add_arguments(subparsers.add_parser("vivado-export", help="Export Vivado project"))
 
     def describe(self, context, config, project, build_dir):
+        return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
+
+    def preflight(self, context, config, project, info):
         args = context.cli.args
         archivefile = getattr(args, "archivefile", None)
-        builddir = build_dir.resolve()
+        builddir = info.build_dir.resolve()
         default_output = builddir / f"{project.name}.zip"
         marker = builddir / ".simplhdl-vivado-export.json"
         output = Path(archivefile).absolute() if archivefile is not None else default_output
         protected = _known_project_inputs(context, project)
         protected.update(ref.path.resolve() for ref in project.files())
-        protected.update(_known_sibling_vivado_outputs(build_dir))
+        protected.update(_known_sibling_vivado_outputs(info.build_dir))
         _check_export_collisions(output, protected)
         if archivefile is None or _selected_owned_default(output, default_output, marker):
             _check_export_collisions(marker, protected)
-        return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
 
     inspection_files = staticmethod(VivadoFlow.inspection_files)
 

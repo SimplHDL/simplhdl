@@ -218,11 +218,21 @@ def test_export_target_rejects_selected_spec_alias_before_generators(tmp_path, e
 
 
 @pytest.mark.parametrize("options", [[], ["--parallel-generators"], ["--validate-after-each-generator"]])
-def test_export_preflight_does_not_construct_generators(tmp_path, monkeypatch, options):
+@pytest.mark.parametrize("source_kind", ["template", "spec"])
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_export_preflight_does_not_construct_generators(tmp_path, monkeypatch, options, source_kind, alias_kind):
     template = tmp_path / "top.sv.j2"
     template.write_text("module {{ 'top' }}; endmodule\n")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2]\n")
+    source = template if source_kind == "template" else spec
+    output = source
+    if alias_kind != "direct":
+        output = tmp_path / "selected-output.zip"
+        if alias_kind == "symlink":
+            output.symlink_to(source)
+        else:
+            os.link(source, output)
     events = []
 
     class Probe(Generator):
@@ -251,13 +261,124 @@ def test_export_preflight_does_not_construct_generators(tmp_path, monkeypatch, o
             *options,
             "vivado-export",
             "-o",
-            str(template),
+            str(output),
         ],
     )
     assert main() == 1
     assert "probe" in GeneratorFactory.registry
     assert events == []
     assert not (tmp_path / "build/vivado-export/jinja2").exists()
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("generate", [False, True])
+def test_inspection_does_not_preflight_export_archive(tmp_path, monkeypatch, capsys, named_target, generate):
+    source = tmp_path / "_build/info/vivado-export/demo.zip"
+    source.parent.mkdir(parents=True)
+    source.write_text("declared source")
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    options = "info --flow vivado-export --files" + (" --generate" if generate else "")
+    spec.write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        f'targets: {{inspect: "{options}"}}\nfiles: [_build/info/vivado-export/demo.zip, top.sv.j2]\n'
+    )
+    events = []
+
+    class Probe(Generator):
+        def __init__(self):
+            events.append("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            events.append((context.cli.args.flow, flow.categories, flow.tools))
+
+    classes = {
+        "parser": SimplHdlParser,
+        "jinja2": Jinja2Generator,
+        "probe": Probe,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setenv("COLUMNS", "240")
+    monkeypatch.chdir(tmp_path)
+    args = ["run", "-t", "inspect"] if named_target else options.split()
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), *args])
+
+    assert main() is None
+    assert str(source) in capsys.readouterr().out.replace("\n", "")
+    assert source.read_text() == "declared source"
+    if generate:
+        assert events == ["constructed", ("vivado-export", frozenset({"implementation"}), frozenset({"vivado"}))]
+        assert (tmp_path / "_build/info/vivado-export/jinja2/top.sv").read_text() == "module top; endmodule"
+    else:
+        assert events == []
+        assert not (tmp_path / "_build/info/vivado-export/jinja2").exists()
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+def test_cli_export_inspection_reports_an_archive_named_source(tmp_path, export_project, named_target):
+    source = tmp_path / "_build/info/vivado-export/demo.zip"
+    source.parent.mkdir(parents=True)
+    source.write_text("declared source")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        'targets: {inspect: "info --flow vivado-export --files"}\n'
+        "files: [_build/info/vivado-export/demo.zip, top.sv.j2]\n"
+    )
+    called = tmp_path / "vendor-called"
+    args = ["run", "-t", "inspect"] if named_target else ["info", "--flow", "vivado-export", "--files"]
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", *args],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called), "COLUMNS": "240"},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert str(source) in result.stdout.replace("\n", "")
+    assert source.read_text() == "declared source"
+    assert not (tmp_path / "_build/info/vivado-export/jinja2").exists()
+    assert not called.exists()
+
+
+@pytest.mark.parametrize("named_target", [False, True])
+@pytest.mark.parametrize("generate", [False, True])
+def test_export_inspection_keeps_graph_output_protection(tmp_path, export_project, named_target, generate):
+    archive_source = tmp_path / "_build/info/vivado-export/demo.zip"
+    archive_source.parent.mkdir(parents=True)
+    archive_source.write_text("archive source")
+    graph_source = tmp_path / "_build/info/files.png"
+    graph_source.write_text("graph source")
+    (tmp_path / "top.sv.j2").write_text("module {{ 'top' }}; endmodule\n")
+    options = "info --flow vivado-export --files" + (" --generate" if generate else "")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        f'targets: {{inspect: "{options}"}}\n'
+        "files: [_build/info/vivado-export/demo.zip, _build/info/files.png, top.sv.j2]\n"
+    )
+    called = tmp_path / "vendor-called"
+    args = ["run", "-t", "inspect"] if named_target else options.split()
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", *args],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "graph output" in result.stderr.lower()
+    assert archive_source.read_text() == "archive source"
+    assert graph_source.read_text() == "graph source"
+    assert not called.exists()
+    generated = tmp_path / "_build/info/vivado-export/jinja2/top.sv"
+    assert generated.exists() is generate
 
 
 def test_export_preflight_allows_nonconflicting_generator_directory_destination(tmp_path, export_project):

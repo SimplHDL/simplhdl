@@ -145,7 +145,9 @@ The core creates a flow's CLI subcommand from its registered name. An optional `
 flow-specific arguments using the supplied standard `argparse` parser. This differs from the current API, where
 `parse_args(subparsers)` creates the subcommand itself; see [Flow plugins](plugins.md#flow-plugins-flowbase).
 
-The draft `describe()` hook reports the purposes and tools for generators before they run. The same flow instance then
+The draft `describe()` hook reports the purposes and tools for generators before they run. For an actual Flow
+invocation, the optional `preflight()` hook runs after `describe()` and before any Generator is constructed. Inspection
+uses `describe()` but does not invoke `preflight()`, even when it requests generation. The same flow instance then
 receives `run()` after generation, with the description and current Project Model:
 
 ```python
@@ -159,6 +161,10 @@ class MyFlow(Flow):
 
     def describe(self, context, config, project, build_dir):
         return FlowInfo(categories={"implementation"}, tools={"example.tool"}, build_dir=build_dir)
+
+    def preflight(self, context, config, project, info) -> None:
+        # Check execution-specific destinations before generators run.
+        ...
 
     def run(self, context, config, project, info) -> None:
         step = context.cli.args.step
