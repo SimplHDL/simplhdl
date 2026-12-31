@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from argparse import Namespace
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -35,9 +36,46 @@ from .plugin.parser import ParserFactory
 from .project.attributes import Library
 from .project.design import Design
 from .project.project import Project, ProjectError
-from .utils import chdir
+from .utils import chdir, same_path
 
 logger = logging.getLogger(__name__)
+
+
+def _preflight_generator_directories(builddir, names, project, *, include_active=True):
+    """Reject known aliases without treating the directories as a sandbox."""
+    directories = [(name, builddir / name) for name in names]
+
+    def contains(directory, path):
+        return any(same_path(directory, ancestor) for ancestor in (path, *path.parents))
+
+    for index, (name, directory) in enumerate(directories):
+        if (directory.exists() or directory.is_symlink()) and not directory.is_dir():
+            raise GeneratorError(f"Generator directory '{directory}' is not an existing directory")
+        for other_name, other in directories[:index]:
+            if contains(directory, other.resolve()) or contains(other, directory.resolve()):
+                raise GeneratorError(f"Generator directories for '{name}' and '{other_name}' overlap")
+
+    sources = (
+        reference.path
+        for view in (("source", "active") if include_active else ("source",))
+        for reference in project.files(view=view)
+        if not reference.generated and not reference.path.is_dir()
+    )
+    for source in sources:
+        for name, directory in directories:
+            # A symlink in the user-selected output root is not redirection by a
+            # Generator directory. Preserve that root's actual filesystem semantics.
+            ordinary = Path(os.path.abspath(builddir.resolve() / name))
+            redirected = directory.resolve() != ordinary
+            source_parent = source.resolve().parent
+            filesystem_alias = any(
+                ancestor != directory.resolve() and same_path(directory, ancestor)
+                for ancestor in (source_parent, *source_parent.parents)
+            )
+            if same_path(directory, source) or (
+                (redirected or filesystem_alias or source.is_symlink()) and contains(directory, source_parent)
+            ):
+                raise GeneratorError(f"Generator directory '{directory}' aliases declared source '{source}'")
 
 
 @contextmanager
@@ -213,12 +251,8 @@ class Simplhdl:
                         self.args = target_args
                         self.context.cli = CliArguments(target_args)
                         try:
-                            generators = list(
-                                GeneratorFactory.get_generators(
-                                    target_args, project, target_flow.builddir, context=self.context
-                                )
-                            )
-                            self.run_generators(target_flow, generators)
+                            self.run_generators(target_flow)
+                            generators = GeneratorFactory.inspection_generators()
                         finally:
                             self.args, self.context.cli = original_args, original_cli
                     else:
@@ -285,9 +319,8 @@ class Simplhdl:
                 self.run_v1_generator(generator, info)
                 return
             with self.project_view.legacy_execution():
-                if generator.supported_file_types is not None and not generator.get_files(flow):
-                    return
-                generator.run(flow)
+                if generator.supported_file_types is None or generator.get_files(flow):
+                    generator.run(flow)
                 try:
                     self.project_view.check_healthy()
                     self.project_view.prepare()
@@ -430,6 +463,7 @@ class Simplhdl:
         supplied = {generator.name: generator for generator in generators} if generators is not None else None
         if supplied is not None:
             ordered = [item for item in ordered if item[0] in supplied]
+        _preflight_generator_directories(builddir, (item[0] for item in ordered), self.project_view)
         parallel = getattr(args, "parallel_generators", False) and not getattr(
             args, "validate_after_each_generator", False
         )
@@ -459,6 +493,9 @@ class Simplhdl:
                 raise
 
         for _, group in groupby(ordered, key=lambda item: item[2]):
+            _preflight_generator_directories(
+                builddir, (item[0] for item in ordered), self.project_view, include_active=False
+            )
             names = iter(item[0] for item in group)
             if not parallel:
                 for name in names:

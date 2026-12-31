@@ -156,6 +156,11 @@ The Project Model remains shared and edits are exclusive. Generator-specific dir
 the Flow build directory remains accessible and neither directory is a filesystem sandbox. Legacy Generators receive
 their own directory as `self.builddir` and the shared Flow directory as `flow.builddir`.
 
+Before generation and at priority barriers, the core checks default Generator directories for overlapping identities
+and for redirections into directories containing declared file sources. It preserves symlinked user-selected output
+roots and directory search paths. These checks do not protect arbitrary plugin-selected paths or prevent plugins from
+modifying source files placed directly inside an ordinary Generator directory.
+
 The model is fully validated after parsing and after all Generators. `--validate-after-each-generator` is a debugging
 mode that serializes Generators even if parallel execution was requested, so validation really occurs after each one.
 Plugins must finish or join their own background Project Model work before their hook returns. On failure, core-owned
