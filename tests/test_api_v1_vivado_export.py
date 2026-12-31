@@ -9,7 +9,7 @@ from zipfile import ZipFile
 import pytest
 
 from simplhdl.__main__ import main
-from simplhdl.api.v1 import Generator
+from simplhdl.api.v1 import FileProperty, FileType, Generator
 from simplhdl.plugin.flow import FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
@@ -383,6 +383,60 @@ def test_export_preserves_active_staging_and_generated_provenance(tmp_path, expo
     assert active[1].path == tmp_path / "_build/vivado-export/vivado_generator/ips/core/core.xci"
     assert active[1].usage == {"simulation", "implementation"}
     assert active[1].path.read_text() == (tmp_path / "core.xci").read_text()
+
+
+def test_export_retains_specialized_ip_properties_and_compile_order(tmp_path, export_project, monkeypatch):
+    ip = tmp_path / "core.custom"
+    ip.write_text("<component/>")
+    (tmp_path / "before.sv").write_text("module before; endmodule")
+    (tmp_path / "after.sv").write_text("module after; endmodule")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nlibrary: custom\n"
+        "files: [before.sv, core.custom, after.sv]\n"
+    )
+    (tmp_path / "bin/vivado").write_text(
+        '#!/usr/bin/env python3\nfrom pathlib import Path\nPath("demo.xpr").write_text(Path("project.tcl").read_text())\n'
+    )
+    observed = []
+
+    class Observe(Generator):
+        priority = 0
+
+        @classmethod
+        def register_file_types(cls, registry):
+            registry.register(
+                FileType("vendor.export-ip", parents=["vivadoxcifile"], properties={"flavor": FileProperty("gold")}),
+                extensions=[".custom"],
+            )
+
+        def run(self, context, config, project, flow, generator_dir):
+            observed.extend(project.files(usage="implementation"))
+
+    classes = {
+        "simplhdl_parser": SimplHdlParser,
+        "vivado_generator": VivadoGenerator,
+        "observe": Observe,
+        "vivado-export": VivadoExportFlow,
+    }
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setenv("PATH", export_project["PATH"])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simpl", "vivado-export"])
+    assert main() is None
+    assert [ref.path.name for ref in observed] == ["before.sv", "core.custom", "after.sv"]
+    assert observed[1].path != ip
+    assert observed[1].file_type == "vendor.export-ip"
+    assert observed[1].library == "custom"
+    assert observed[1].properties["flavor"] == "gold"
+    with ZipFile(tmp_path / "_build/vivado-export/demo.zip") as archive:
+        script = archive.read("demo/demo.xpr").decode()
+        assert script.index("before.sv") < script.index("core.custom") < script.index("after.sv")
+    assert ip.read_text() == "<component/>"
 
 
 def test_export_rechecks_staging_after_other_generators(tmp_path, export_project, monkeypatch):
