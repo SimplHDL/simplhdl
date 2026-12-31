@@ -1153,6 +1153,29 @@ def test_export_leaves_replaced_sibling_workspace_record_untouched(tmp_path, exp
         assert archive.testzip() is None
 
 
+def test_export_ignores_unverifiable_sibling_public_link_for_unrelated_destination(tmp_path, export_project):
+    vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
+    first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    sibling = tmp_path / "_build/vivado"
+    public = sibling / "demo.xpr"
+    public.unlink()
+    public.symlink_to(public.name)
+    output = sibling / "unrelated.zip"
+    output.write_text("explicitly selected")
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)],
+        cwd=tmp_path,
+        env=export_project,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert public.is_symlink() and os.readlink(public) == public.name
+    with ZipFile(output) as archive:
+        assert archive.testzip() is None
+
+
 def test_export_replaces_selected_unrelated_file_inside_sibling_generator_directory(tmp_path, export_project):
     vivado = [sys.executable, "-m", "simplhdl", "vivado", "--step", "project"]
     first = subprocess.run(vivado, cwd=tmp_path, env=export_project, text=True, capture_output=True)

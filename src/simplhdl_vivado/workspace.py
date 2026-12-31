@@ -205,7 +205,7 @@ def known_public_outputs(build_dir: Path, workspace_outputs: set[Path]) -> set[P
             ):
                 continue
             outputs.update((marker, public))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             continue
     return outputs
 
