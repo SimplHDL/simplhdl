@@ -3,6 +3,9 @@
 The `xsim` flow compiles (`xvlog`, `xvhdl`), elaborates (`xelab`), and simulates (`xsim`) HDL designs using the Vivado
 Xsim simulator.
 
+Xsim currently does not support Cocotb projects. The flow compiles simulation HDL inputs in Project Model order,
+including generated inputs, and recompiles them on each invocation.
+
 ## Usage
 
 ```bash
