@@ -7,6 +7,7 @@ from simplhdl.api.v1 import FileProperty, FileType, Flow, FlowInfo, Generator, P
 from simplhdl.plugin.flow import FlowBase
 
 from tests.test_api_v1_fileset_hierarchies import install_plugins
+from tests.validation_observation import ValidationObservation
 
 
 def test_model_validation_rejects_subset_order_conflict_before_generator_or_flow(tmp_path, monkeypatch):
@@ -17,7 +18,7 @@ def test_model_validation_rejects_subset_order_conflict_before_generator_or_flow
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 declarations = (
                     ("simulation", "implementation"),
                     (["implementation", "formal"], ["simulation", "formal"]),
@@ -31,7 +32,7 @@ def test_model_validation_rejects_subset_order_conflict_before_generator_or_flow
                             source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
                         )
                 project.add_fileset("lint").add_file(tmp_path / "other", usage="lint")
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
@@ -295,7 +296,7 @@ def test_repeated_multicontext_declarations_do_not_drop_opposing_constraints(tmp
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 for index, usages in enumerate((["simulation", "formal"], ["implementation", "formal"])):
                     project.add_fileset(str(index)).add_file(
                         tmp_path / "source", usage=usages, source_location=SourceLocation(spec_path, line=index + 1)
@@ -307,7 +308,7 @@ def test_repeated_multicontext_declarations_do_not_drop_opposing_constraints(tmp
                         usage=["simulation", "implementation"],
                         source_location=SourceLocation(spec_path, line=line),
                     )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -357,12 +358,12 @@ def test_ordered_union_selects_overlapping_equivalent_reference_once(tmp_path, m
             declarations = (["simulation", "implementation"], ["simulation"])
             if reverse:
                 declarations = tuple(reversed(declarations))
-            with project.edit() as edit:
+            with project.edit():
                 for index, usage in enumerate(declarations):
                     project.add_fileset(str(index)).add_file(
                         tmp_path / "source", usage=usage, source_location=SourceLocation(spec_path, line=index + 1)
                     )
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -400,7 +401,7 @@ def test_ordered_union_preserves_contexts_symlink_paths_and_both_orders(tmp_path
             context.file_types.register(
                 FileType("plugin.source", properties={"flags": FileProperty([], affects_compilation=True)})
             )
-            with project.edit() as edit:
+            with project.edit():
                 both = project.add_fileset("both", library="work")
                 both.add_file(tmp_path / "x")
                 both.add_file(alias, file_type="plugin.source", source_location=SourceLocation(spec_path, line=1))
@@ -417,7 +418,7 @@ def test_ordered_union_preserves_contexts_symlink_paths_and_both_orders(tmp_path
                 project.add_fileset("other", library="other").add_file(target, file_type="plugin.source")
                 different = project.add_fileset("different", library="work").add_file(target, file_type="plugin.source")
                 project.update_file(different, properties={"flags": ["different"]})
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -460,7 +461,7 @@ def test_ordered_union_diagnoses_conflict_created_only_by_partial_overlap(tmp_pa
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 first = project.add_fileset("first")
                 first.add_file(tmp_path / "a", source_location=SourceLocation(spec_path, line=1))
                 first.add_file(
@@ -469,7 +470,7 @@ def test_ordered_union_diagnoses_conflict_created_only_by_partial_overlap(tmp_pa
                 second = project.add_fileset("second")
                 second.add_file(tmp_path / "b", source_location=SourceLocation(spec_path, line=3))
                 second.add_file(tmp_path / "a", usage="simulation", source_location=SourceLocation(spec_path, line=4))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -489,10 +490,10 @@ def test_ordered_union_keeps_disjoint_uses_distinct_without_duplicate_warning(tm
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 for usage in ("simulation", "implementation"):
                     project.add_fileset(usage).add_file(tmp_path / "source", usage=usage)
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -515,10 +516,10 @@ def test_ordered_union_coalesces_transitive_overlap_regardless_of_declaration_or
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 for index, usages in enumerate(("simulation", "implementation", ["simulation", "implementation"])):
                     project.add_fileset(str(index)).add_file(tmp_path / "source", usage=usages)
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -541,7 +542,7 @@ def test_ordered_subset_cycle_reports_declaration_contexts_during_validation(tmp
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 declarations = (
                     ("simulation", "implementation"),
                     (["implementation", "lint"], ["simulation", "lint"]),
@@ -554,7 +555,7 @@ def test_ordered_subset_cycle_reports_declaration_contexts_during_validation(tmp
                             usage=usage,
                             source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
                         )
-            observed.extend(edit.result.diagnostics)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -562,7 +563,7 @@ def test_ordered_subset_cycle_reports_declaration_contexts_during_validation(tmp
 
     install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
     assert main() == 1
-    error = next(d for d in observed if d.severity == "error")
+    error = next(d for d in observed[0].diagnostics if d.severity == "error")
     assert {loc.source_location.line for loc in error.locations if loc.source_location} == {1, 2, 3, 4}
 
 
@@ -624,7 +625,7 @@ def test_equivalent_overlapping_declarations_warn_but_disjoint_usages_do_not(tmp
 
         def parse(self, context, config, project, spec_path):
             context.file_types.register(FileType("plugin.source", properties={"description": FileProperty("")}))
-            with project.edit() as edit:
+            with project.edit():
                 for line, usage in enumerate(("simulation", "simulation", "implementation"), 1):
                     fileset = project.add_fileset(str(line))
                     ref = fileset.add_file(
@@ -634,7 +635,7 @@ def test_equivalent_overlapping_declarations_warn_but_disjoint_usages_do_not(tmp
                         source_location=SourceLocation(spec_path, line=line),
                     )
                     project.update_file(ref, properties={"description": str(line)})
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -658,14 +659,14 @@ def test_equivalent_declarations_with_contradictory_orders_stop_the_flow(tmp_pat
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 for index, paths in enumerate((("a", "b"), ("b", "a"))):
                     fileset = project.add_fileset(str(index))
                     for offset, path in enumerate(paths):
                         fileset.add_file(
                             tmp_path / path, source_location=SourceLocation(spec_path, line=2 * index + offset + 1)
                         )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -718,11 +719,11 @@ def test_compilation_affecting_properties_keep_same_path_uses_distinct(tmp_path,
             context.file_types.register(
                 FileType("plugin.source", properties={"flags": FileProperty([], affects_compilation=True)})
             )
-            with project.edit() as edit:
+            with project.edit():
                 for flag in ("one", "two"):
                     ref = project.add_fileset(flag).add_file(tmp_path / "source", file_type="plugin.source")
                     project.update_file(ref, properties={"flags": [flag]})
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -793,10 +794,10 @@ def test_later_edit_that_makes_contexts_equivalent_detects_conflicting_orders(tm
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with project.edit() as edit:
+            with project.edit():
                 for ref in references:
                     project.update_file(ref, properties={"flags": []})
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -819,10 +820,10 @@ def test_partial_usage_overlap_warns_without_erasing_disjoint_use(tmp_path, monk
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 project.add_fileset("both").add_file(tmp_path / "source", usage=["simulation", "implementation"])
                 project.add_fileset("sim").add_file(tmp_path / "source", usage="simulation")
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -874,7 +875,7 @@ def test_ordered_union_conflict_is_diagnosed_across_disjoint_usages(tmp_path, mo
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 for index, paths in enumerate((("a", "b"), ("b", "a"))):
                     fileset = project.add_fileset(str(index))
                     for offset, path in enumerate(paths):
@@ -883,7 +884,7 @@ def test_ordered_union_conflict_is_diagnosed_across_disjoint_usages(tmp_path, mo
                             usage="simulation" if path == "a" else "implementation",
                             source_location=SourceLocation(spec_path, line=2 * index + offset + 1),
                         )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -906,7 +907,7 @@ def test_coalesced_cycle_reports_empty_hierarchy_path_declarations(tmp_path, mon
             def location(line):
                 return SourceLocation(spec_path, line=line)
 
-            with project.edit() as edit:
+            with project.edit():
                 dependency = project.add_fileset("dependency", source_location=location(1))
                 dependency.add_file(tmp_path / "a", source_location=location(2))
                 middle = project.add_fileset("empty", source_location=location(3))
@@ -915,7 +916,7 @@ def test_coalesced_cycle_reports_empty_hierarchy_path_declarations(tmp_path, mon
                 parent.add_file(tmp_path / "b", source_location=location(6))
                 parent.add_file(tmp_path / "a", source_location=location(7))
                 parent.depends_on(middle, source_location=location(8))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -935,12 +936,12 @@ def test_order_override_created_by_coalescing_warns(tmp_path, monkeypatch):
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 project.add_fileset("first").add_file(tmp_path / "a", order=90)
                 other = project.add_fileset("other")
                 other.add_file(tmp_path / "a", order=10)
                 other.add_file(tmp_path / "b", order=50)
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):

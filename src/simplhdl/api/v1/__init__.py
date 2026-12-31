@@ -472,7 +472,8 @@ class DiagnosticReporter:
         """Report unmatched overrides after all diagnostic definitions have been registered.
 
         Call once after registration and configuration are complete for this scope. The
-        returned result contains only diagnostics produced by this check.
+        returned result contains only diagnostics produced by this check, but its continuation
+        status also reflects any earlier effective error or fatal diagnostic in the scope.
         """
         diagnostics = []
         for pattern in self._overrides:
@@ -483,7 +484,7 @@ class DiagnosticReporter:
                         message=f"No registered diagnostic matches severity override '{pattern}'",
                     )
                 )
-        return ValidationResult(diagnostics)
+        return ValidationResult(diagnostics, can_continue=not self.failed)
 
     @property
     def diagnostics(self) -> Sequence[Diagnostic]:
@@ -691,25 +692,30 @@ class ValidationResult:
     Attributes:
         diagnostics: Diagnostics produced by validation.
         can_continue: Whether execution can continue after validation.
+
+    Args:
+        diagnostics: Diagnostics produced by this validation.
+        can_continue: Whether earlier failures permit continuation, independently of these diagnostics.
     """
 
     diagnostics: Sequence[Diagnostic]
     can_continue: bool
 
-    def __init__(self, diagnostics: Sequence[Diagnostic] = ()) -> None:
+    def __init__(self, diagnostics: Sequence[Diagnostic] = (), *, can_continue: bool = True) -> None:
         self.diagnostics = tuple(diagnostics)
-        self.can_continue = not any(item.severity in ("error", "fatal") for item in self.diagnostics)
+        self.can_continue = can_continue and not any(item.severity in ("error", "fatal") for item in self.diagnostics)
 
 
 class EditSession:
     """The result of a grouped Project Model edit.
 
-    The result becomes available after the outermost edit block exits when validation is enabled. It is None while
-    validation has not yet run or when full validation is deferred to the end of generation. A failed result marks the
-    run failed whether or not a plugin inspects it.
+    Provisionally, the result records preparation diagnostics after an outermost edit. It is not a full Project Model
+    validation result. It is None before outermost exit, for a nested session, or when preparation did not run. A failed
+    preparation marks the run failed whether or not a plugin inspects the result. Full validation diagnostics are
+    reported through the run context at the configured lifecycle boundaries.
 
     Attributes:
-        result: Validation result for the completed edit, or None when not yet available or deferred.
+        result: Provisional preparation result, or None when preparation has not run for this session.
     """
 
     result: ValidationResult | None
@@ -1232,8 +1238,9 @@ class Project:
     rules. A successful recognition identifies the discovered specification, and the core passes that same result to
     the parser rather than requiring it to discover the specification again. A parser populates the core-created
     project directly and returns no root fileset. The core prepares and validates the model after parsing. By default,
-    validation at edit exit counts as that generator's validation; a generator without an edit block is validated at
-    completion. A faster mode defers generator validation until all generators finish. Generators at the same priority
+    full validation runs after all generators, before the flow. The provisional CLI option
+    --validate-after-each-generator enables full validation after every generator for debugging. Edits are prepared on
+    outermost exit in both modes. Generators at the same priority
     may run in parallel. The core serializes plugin mutations of the shared model, prevents other plugins' reads from
     observing half-finished edits, and validates against one stable model state. The core provides a reusable check for
     a flow's final compile plan and returns structured diagnostics. Flows remain responsible for tool-specific checks.
@@ -1242,11 +1249,16 @@ class Project:
     further model edits and safely stops or awaits other workers. Historical references remain usable where explicitly
     supported, such as provenance. Instances are created by the core.
 
+    Each plugin must finish or join its own background work that accesses the Project Model before its hook returns.
+    Plugins may use threads or processes; this responsibility does not require plugin-managed model locks. The core
+    manages its own Generator workers and does not promise to discover arbitrary plugin-created work after a hook returns.
+
     Parsers interpret project specifications and populate the model. Generators normally add their own outputs and
     decide those outputs' types and properties, without changing existing files or their properties. A generator handles
     the IP staging workaround, which can relocate an existing active reference to a copy. Flows consume the model for
     tool-specific work; the core coordinates plugins and maintains the model's consistency.
 
+    The project name is exposed as text; an incompatible legacy value is rejected rather than exposing a mutable alias.
     The part and top_levels attributes use the shared model's device part and default design top levels. Assignments
     require an edit. Part must be text or None, including when read from a legacy-populated model; string subclasses
     are interpreted by their underlying text and exposed as ordinary strings. Top levels accept a single text value or
@@ -1254,20 +1266,23 @@ class Project:
     Top levels are detached on assignment and read, so changes to a retrieved collection must be reassigned inside an
     edit. Top-level strings, including string subclasses, are exposed as ordinary strings. Other values use the same
     provisional safe detachment rules as settings; unsupported values are rejected rather than exposing a mutable
-    alias. Their exact value representations remain provisional. Legacy plugins do not use these v1 guards.
+    alias. Their exact value representations remain provisional. Legacy access is coordinated, but does not require
+    a v1 edit context.
 
     The settings mappings are live views of the shared model. Mapping updates and deletions require an edit, regardless
     of plugin role. Values are detached on assignment and on every read, including reads inside an edit. To change a
     mutable value, edit a detached copy and reassign it inside an edit; in-place changes to a retrieved value alone do
     not update the model. The same applies to values returned by mapping methods such as get and setdefault.
     Setting names are strings; string subclasses are interpreted by their underlying text and exposed as ordinary
-    strings. If distinct legacy names have the same underlying text, v1 access fails rather than silently merging them.
+    strings. Legacy names whose equality or hashing cannot be safely preserved are rejected rather than silently merged.
 
     Supported value types and exact operations remain provisional. For now, detached values can contain built-in
-    None, bool, int, float, complex, str, bytes, bytearray, list, tuple, dict, set, and frozenset values, including
-    nested and cyclic containers. Other types are rejected on v1 reads and writes because arbitrary copying cannot
-    safely guarantee isolation. Legacy plugins continue to access the same underlying settings through their legacy
-    interface, which does not provide the v1 edit guard or detached-value guarantee.
+    None, bool, int, float, complex, str, bytes, bytearray, range, list, tuple, dict, set, frozenset, and standard
+    pathlib path values, including nested and cyclic containers. Other types are rejected on v1 reads and writes because
+    arbitrary copying cannot safely guarantee isolation. The temporary legacy adapter coordinates these settings,
+    project name and part, design top levels, hooks, and public Design and Fileset operations with v1 edits. It copies
+    mutable inputs and rejects values it cannot safely isolate. This is not a permanent compatibility guarantee. Other
+    legacy-facing model attributes are not covered and must not be assumed safe for concurrent legacy mutation.
 
     Attributes:
         name: Project name.
@@ -1368,14 +1383,12 @@ class Project:
         Plugins must use this context for model mutations; the core rejects plugin mutations outside an edit block.
         Read-only queries do not require one. This is a model-safety rule, not a restriction on plugin roles.
 
-        In the default validation mode, the core prepares and validates the model when the edit block exits. The faster
-        mode defers full validation until after all generators. A generator may use at most one outermost edit block
-        per run; its exit validation counts as that generator's validation, without repeating it on return. A generator
-        with no edits may omit the block, and the core still validates at completion in the default mode. Validation
-        uses one stable model state, waiting for an active edit or using a consistent snapshot as needed.
-        Nested edit blocks in the same plugin execution share the lock, count as the same edit, and validate only when
-        the outermost block exits. After the outermost exit, the edit session exposes its ValidationResult; when full
-        validation is deferred, the result is None. Normal validation outcomes do not raise exceptions.
+        The core prepares the model when the outermost block exits. Full model validation runs after parsing and, by
+        default, after all generators. An optional debugging mode validates after each generator, including no-op
+        generators. A generator may use multiple outermost edit blocks. Validation uses one stable model state, waiting
+        for an active edit or using a consistent snapshot as needed. Nested edit blocks share the outer edit and prepare
+        only when it exits. Provisionally, the outer edit session's result describes preparation only, not full model
+        validation. Full validation diagnostics are reported through the run context at the lifecycle boundary.
 
         Other plugins' model reads do not observe a half-finished edit. The core can block reads or provide consistent
         snapshots; plugins do not manage read locks themselves. Separate reads may see different completed edits.
@@ -1385,7 +1398,7 @@ class Project:
         An exception escaping any edit block, including a nested block, fails the run even if a plugin catches it later.
         The core prevents further model edits, safely stops or awaits other workers, and retains the traceback. The
         failed run's model is discarded; rollback is not required, and files already written are not automatically
-        rolled back. If validation on edit exit reports an effective error or fatal diagnostic, the core similarly
+        rolled back. If preparation or full validation reports an effective error or fatal diagnostic, the core similarly
         stops accepting further edits and abandons the run, safely stopping or awaiting parallel workers. Diagnostics
         demoted to warnings follow the configured continuation rules.
 
@@ -1762,9 +1775,10 @@ class Generator:
     during a run; dependent generators need an earlier priority or a user-configured order. All generators at one
     priority finish before the next priority begins. The core serializes plugin mutations of the shared model;
     other plugins' model reads do not observe half-finished edits, but separate reads may see different completed edits.
-    A generator may use at most one outermost edit block per run; nested blocks in the same plugin execution count as
-    the same edit, and a generator with no edits may omit it. Generator-specific CLI options are not supported in API
-    v1.
+    A generator may use multiple outermost edit blocks; nested blocks in the same plugin execution count as the same
+    edit, and a generator with no edits may omit them. Generator-specific CLI options are not supported in API v1.
+    A generator must finish or join its own background work accessing the Project Model before its hook returns; the
+    core manages its own Generator workers.
 
     During provisional legacy-Flow inspection, a Generator may offer a side-effect-free static or class method
     ``inspection_applies(flow_info)``. False declares no possible inputs for that Flow; True declares that the static

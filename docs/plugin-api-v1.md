@@ -39,12 +39,15 @@ it to the selected parser. After parsing, the core prepares and validates the mo
 priority, and then runs the selected flow. Generators with the same priority may run in parallel; visibility between
 concurrent generators remains under review.
 
-By default, the core validates after parsing. For a generator with an edit block, validation at edit exit counts as its
-validation and is not repeated on return; a generator without an edit block is validated at completion. A faster mode
-validates after parsing and once after all generators, before the flow. In either mode, the core prepares the model for
-later priorities. Validation uses one stable model state, waiting for an active edit or using a consistent snapshot as
-needed. Structural errors stop progression; warnings do not, unless promoted by configuration. Separate model-change
-detection is not required for the initial API.
+The core validates after parsing and, by default, after all generators before the flow. The provisional
+`--validate-after-each-generator` debugging option instead validates after each generator, including a no-op generator.
+In both modes, the core prepares edits for later priorities. Validation uses one stable model state, waiting for an
+active edit or using a consistent snapshot as needed. Structural errors stop progression; warnings do not, unless
+promoted by configuration.
+
+Each plugin must finish or join its own background work that accesses the Project Model before its hook returns.
+Plugins may use threads or processes without managing model locks. The core manages its own Generator workers; it does
+not promise to discover arbitrary plugin-created work that starts after a hook returns.
 
 A file expected from a generator does not have to exist when the initial project is parsed. Its availability is checked
 when it is needed.
@@ -70,19 +73,28 @@ may see different completed edits. The editing plugin can query its own changes 
 valid dependency order may fail if the graph is temporarily invalid. The model-editing interface remains under review.
 
 An unhandled exception escaping a plugin hook is a fatal event: the run stops and the traceback is retained. The core
-provides a `project.edit()` context manager for grouped, exclusive model edits. In the default mode, the core prepares
-and validates the model when the block exits; the faster mode defers full validation until after all generators. An
+provides a `project.edit()` context manager for grouped, exclusive model edits. The core prepares the model when an
+outermost edit exits; full validation occurs at the lifecycle boundaries described above. An
 exception escaping the edit block fails the run even if a plugin catches it afterward. The core prevents further model
 edits, safely stops or awaits other workers, and retains the traceback. The failed run's model is discarded; rollback is
-not required, and files already written are not automatically rolled back. A generator may use at most one outermost
-edit block per run; a no-op generator may omit it, and the core still validates at completion in the default mode.
-Nested blocks in the same plugin execution share the lock and count as the same edit; validation runs when the outermost
-block exits. An exception escaping an inner block also fails the run, even if caught afterward. If validation on edit
-exit reports an effective error or fatal diagnostic, the core similarly stops accepting further edits and abandons the
+not required, and files already written are not automatically rolled back. A generator may use multiple outermost edit
+blocks. Nested blocks share the outer edit and prepare only when it exits. An exception escaping an inner block also
+fails the run, even if caught afterward. Effective errors and fatal diagnostics prevent further edits and abandon the
 run, safely stopping or awaiting parallel workers. Diagnostics demoted to warnings follow the configured continuation
-rules. The edit context yields an `EditSession`; after the outermost exit its `result` exposes the `ValidationResult`,
-or `None` when full validation is deferred. Normal validation outcomes do not raise exceptions. The run is marked failed
-regardless of whether the plugin inspects the result.
+rules. Provisionally, the outer `EditSession.result` reports preparation diagnostics only; it is not the full model
+validation result. Full validation diagnostics are available through the run context at lifecycle boundaries.
+
+During migration, the temporary legacy adapter coordinates defines, parameters, generics, plusargs, project name and
+part, design top levels, hooks, targets, the build directory, and public Design, Fileset, and File operations with v1
+edits. It copies mutable inputs, guards supported nested built-in containers, and reports values it cannot safely isolate.
+Individual legacy operations are coordinated, but a legacy hook is not an implicit grouped edit: concurrent v1 reads
+may see its completed operations before the hook returns. Joined plugin workers can use the shared model without a
+plugin-managed lock; a conflicting legacy write during an active v1 edit is reported as an error.
+File provenance and Target references belonging to a different Project Model cannot be shared when they cannot be
+coordinated. The legacy `File.set_path_relative_to()` setting is process-global: it is coordinated with the current
+legacy Project, not isolated between independently active Projects. Avoid changing it while another Project is active.
+The adapter does not promise permanent unversioned compatibility or protect private implementation state and unrelated
+legacy-facing attributes from concurrent mutation.
 
 ```python
 with project.edit() as edit:
@@ -656,8 +668,9 @@ before execution rather than silently ignoring the constraint or automatically a
 may omit predecessors without failing. How precompiled dependencies are represented is still under review.
 
 The core provides `project.validate_compile_plan(files)` for a flow's final selection. It returns a `ValidationResult`
-with diagnostics and a `can_continue` flag. Normal validation outcomes are not raised as exceptions; misuse and
-unexpected failures may raise exceptions. The flow remains responsible for tool-specific checks.
+with diagnostics and a `can_continue` flag. Its diagnostics describe this plan; `can_continue` is also false if the run
+has already failed. Normal validation outcomes are not raised as exceptions; misuse and unexpected failures may raise
+exceptions. The flow remains responsible for tool-specific checks.
 
 ```python
 result = project.validate_compile_plan(files)
