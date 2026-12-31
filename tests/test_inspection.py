@@ -53,7 +53,8 @@ def test_xsim_inspection_prints_declared_symlink_path_literally(tmp_path, named_
 
 
 @pytest.mark.parametrize("colliding_graph", ["files.png", "filesets.png"])
-def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, colliding_graph):
+@pytest.mark.parametrize("flow", [None, "questasim"])
+def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, colliding_graph, flow):
     build = tmp_path / "build/info"
     build.mkdir(parents=True)
     log = build / "simplhdl.log"
@@ -62,7 +63,16 @@ def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, collidi
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
 
     result = subprocess.run(
-        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--files"],
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "-o",
+            str(tmp_path / "build"),
+            "info",
+            *(["--flow", flow] if flow else []),
+            "--files",
+        ],
         cwd=tmp_path,
         env=os.environ.copy(),
         text=True,
@@ -79,7 +89,8 @@ def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, collidi
 
 
 @pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling-symlink", "reverse-dangling-symlink", "distinct"])
-def test_xsim_info_files_preserves_filesets_graph(tmp_path, alias):
+@pytest.mark.parametrize("flow", ["xsim", "questasim"])
+def test_flow_info_files_preserves_filesets_graph(tmp_path, alias, flow):
     build = tmp_path / "build/info"
     build.mkdir(parents=True)
     files_graph = build / "files.png"
@@ -96,7 +107,7 @@ def test_xsim_info_files_preserves_filesets_graph(tmp_path, alias):
     (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
 
     result = subprocess.run(
-        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", "xsim", "--files"],
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", flow, "--files"],
         cwd=tmp_path,
         env=os.environ.copy(),
         text=True,
