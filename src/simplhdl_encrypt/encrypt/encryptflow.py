@@ -33,6 +33,11 @@ def _hdl_sources(context, project):
         yield file, language
 
 
+def _tool_destination(src: Path, dst: Path) -> Path:
+    """Resolve the tool's existing directory-output convention once."""
+    return (dst / src.name if dst.is_dir() else dst).resolve()
+
+
 class EncryptFlow(Flow):
     @classmethod
     def parse_args(cls, subparsers):
@@ -74,6 +79,13 @@ class EncryptFlow(Flow):
             else:
                 dest = (outputdir / file.path.name).with_suffix(f"{file.path.suffix}p")
             copy = args.no_encrypt or not file.properties.get("encrypt", True)
+            if copy:
+                if dest.is_dir():
+                    raise FlowError(f"Copy output '{dest}' is a directory")
+            else:
+                dest = _tool_destination(file.path, dest)
+                if dest.is_dir():
+                    raise FlowError(f"Encryption output '{dest}' is a directory")
             plan.append((file.path, dest, language, copy))
 
         inputs = [file.path for view in ("source", "active") for file in project.files(view=view)]
@@ -95,12 +107,16 @@ class EncryptFlow(Flow):
                 if not same_path(source, dest):
                     shutil.copyfile(source, dest)
             else:
-                encrypt(source, dest, language, args.vendors or VENDORS)
+                _encrypt_to_path(source, dest, language, args.vendors or VENDORS)
 
 
 def encrypt(src: Path, dst: Path, language: str, vendors: List[str]) -> Path:
     """Invoke the existing external HDL encryption tool."""
-    destFile = dst.joinpath(src.name) if dst.is_dir() else dst
+    _encrypt_to_path(src, _tool_destination(src, dst), language, vendors)
+
+
+def _encrypt_to_path(src: Path, dest: Path, language: str, vendors: List[str]) -> None:
+    """Invoke the tool with an already-selected destination."""
     command = [
         "encrypt_1735",
         str(src.absolute()),
@@ -109,6 +125,6 @@ def encrypt(src: Path, dst: Path, language: str, vendors: List[str]) -> Path:
         "--quartus",
         f"--simulation={','.join(vendors)}",
         "-of",
-        f"{destFile.resolve()}",
+        str(dest),
     ]
     sh(command, output=True)

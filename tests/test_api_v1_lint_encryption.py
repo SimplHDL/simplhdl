@@ -16,7 +16,7 @@ from simplhdl.project.attributes import Library
 from simplhdl.project.files import SystemVerilogFile, VhdlFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
-from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
+from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow, encrypt
 from simplhdl_lint.flake8.flake8flow import Flake8Flow
 from simplhdl_lint.lint.lintflow import LintFlow
 from simplhdl_lint.verible.veribleflow import VeribleFlow
@@ -290,6 +290,246 @@ def test_encrypt_passes_declared_symlink_path_to_fake_tool(tmp_path, monkeypatch
     assert call.startswith(f"encrypt_1735 {declared} --language systemverilog")
     assert call.endswith(f"-of {tmp_path / 'build/encrypt/declared.svp'}")
     assert declared.is_symlink() and source.read_text() == "source"
+
+
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink", "dangling"])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("directory_symlink", [False, True])
+def test_encrypt_directory_destination_cannot_overwrite_declared_input(
+    tmp_path, monkeypatch, alias, inplace, directory_symlink
+):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    tool = tmp_path / "bin/encrypt_1735"
+    tool.write_text(
+        f'#!/bin/sh\nprintf "called\\n" >> "{log}"\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "-of" ]; then shift; printf "overwritten" > "$1"; break; fi\n'
+        "  shift\ndone\n"
+    )
+    source = tmp_path / "x.v"
+    source.write_text("source")
+    early = tmp_path / "early.sv"
+    early.write_text("early source")
+    out = tmp_path if inplace else tmp_path / "output"
+    out.mkdir(exist_ok=True)
+    directory = out / "x.vp"
+    if directory_symlink:
+        target_directory = tmp_path / "redirected-directory"
+        target_directory.mkdir()
+        directory.symlink_to(target_directory, target_is_directory=True)
+    else:
+        directory.mkdir()
+    redirected = out / "x.vp" / "x.v"
+    guard = redirected if alias == "direct" else tmp_path / "protected.txt"
+    if alias != "dangling":
+        guard.write_text("protected input")
+    if alias == "hardlink":
+        os.link(guard, redirected)
+    elif alias in ("symlink", "dangling"):
+        redirected.symlink_to(guard)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(early, file_type="systemverilogfile", usage=["simulation"])
+                fileset.add_file(source, file_type="verilogfile")
+                fileset.add_file(guard, file_type="file")
+
+    options = ["--inplace"] if inplace else ["--outputdir", str(out)]
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options) == 1
+    assert source.read_text() == "source" and early.read_text() == "early source"
+    assert (guard.read_text() == "protected input") if alias != "dangling" else not guard.exists()
+    assert not log.exists()
+    assert not (out / "early.svp").exists()
+
+
+def test_encrypt_directory_destination_keeps_legacy_output_location(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    tool = tmp_path / "bin/encrypt_1735"
+    tool.write_text(
+        f'#!/bin/sh\nprintf "called\\n" >> "{log}"\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "-of" ]; then shift; printf "tool output" > "$1"; break; fi\n'
+        "  shift\ndone\n"
+    )
+    source = tmp_path / "x.v"
+    source.write_text("source")
+    out = tmp_path / "output"
+    redirected = out / "x.vp" / "x.v"
+    redirected.parent.mkdir(parents=True)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="verilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)]) is None
+    assert redirected.read_text() == "tool output"
+    assert source.read_text() == "source" and log.read_text().splitlines() == ["called"]
+
+
+def test_encrypt_directory_destination_protects_replaced_original(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "x.v"
+    source.write_text("source")
+    out = tmp_path / "output"
+    original = out / "x.vp" / "x.v"
+    original.parent.mkdir(parents=True)
+    original.write_text("declared original")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="verilogfile")
+                fileset.add_file(original, file_type="file")
+
+    class ReplacingGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            ref = next(file for file in project.files() if file.path == original)
+            with project.edit():
+                project.add_generated_file(
+                    generator_dir / "replacement.txt", fileset=ref.fileset, file_type=None, replaces=ref
+                )
+
+    assert (
+        run_flow(
+            tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)], ReplacingGenerator
+        )
+        == 1
+    )
+    assert original.read_text() == "declared original" and source.read_text() == "source"
+    assert not log.exists()
+
+
+def test_encrypt_directory_destination_cannot_alias_flow_log(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "x.v"
+    source.write_text("source")
+    out = tmp_path / "output"
+    redirected = out / "x.vp" / "x.v"
+    redirected.parent.mkdir(parents=True)
+    flow_log = tmp_path / "build/encrypt/simplhdl.log"
+    redirected.symlink_to(flow_log)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="verilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)]) == 1
+    assert source.read_text() == "source" and redirected.is_symlink() and not log.exists()
+    assert "overwrite" in flow_log.read_text().lower()
+
+
+def test_encrypt_rejects_directory_at_final_tool_output(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "x.v"
+    source.write_text("source")
+    out = tmp_path / "output"
+    nested_directory = out / "x.vp" / "x.v"
+    nested_directory.mkdir(parents=True)
+    (nested_directory / "unrelated.txt").write_text("leave intact")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source, file_type="verilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)]) == 1
+    assert source.read_text() == "source"
+    assert (nested_directory / "unrelated.txt").read_text() == "leave intact"
+    assert not log.exists()
+
+
+def test_encrypt_helper_retains_directory_output_and_declared_source(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "actual.v"
+    source.write_text("source")
+    declared = tmp_path / "declared.v"
+    declared.symlink_to(source)
+    output = tmp_path / "output"
+    output.mkdir()
+
+    encrypt(declared, output, "verilog", ["mentor"])
+    assert log.read_text().splitlines() == [
+        f"encrypt_1735 {declared} --language verilog --quartus --simulation=mentor -of {output / 'declared.v'}"
+    ]
+    assert source.read_text() == "source" and declared.is_symlink()
+
+
+def test_encrypt_copy_directory_destination_fails_before_earlier_copy(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    first, second = tmp_path / "first.v", tmp_path / "second.v"
+    first.write_text("first")
+    second.write_text("second")
+    out = tmp_path / "output"
+    (out / "second.v").mkdir(parents=True)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(first, file_type="verilogfile")
+                fileset.add_file(second, file_type="verilogfile")
+
+    assert (
+        run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--no-encrypt", "--outputdir", str(out)])
+        == 1
+    )
+    assert first.read_text() == "first" and second.read_text() == "second"
+    assert not (out / "first.v").exists() and not log.exists()
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling"])
+def test_encrypt_redirected_directory_output_cannot_alias_another_output(tmp_path, monkeypatch, alias):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    first, second = tmp_path / "x.v", tmp_path / "y.v"
+    first.write_text("first")
+    second.write_text("second")
+    out = tmp_path / "output"
+    redirected = out / "x.vp" / "x.v"
+    redirected.parent.mkdir(parents=True)
+    if alias != "dangling":
+        redirected.write_text("previous output")
+    second_output = out / "y.vp"
+    if alias == "hardlink":
+        os.link(redirected, second_output)
+    else:
+        second_output.symlink_to(redirected)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(first, file_type="verilogfile")
+                fileset.add_file(second, file_type="verilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)]) == 1
+    assert (redirected.read_text() == "previous output") if alias != "dangling" else not redirected.exists()
+    assert first.read_text() == "first" and second.read_text() == "second" and not log.exists()
 
 
 def test_encrypt_inplace_uses_declared_alias_directory(tmp_path, monkeypatch):
