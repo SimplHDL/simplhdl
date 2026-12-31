@@ -447,6 +447,44 @@ def test_external_library_mappings_survive_legacy_parser_with_v1_flow(tmp_path, 
 
 
 @pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
+def test_v1_generator_library_metadata_reaches_simulator(tmp_path, monkeypatch, flow, flow_class):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    external = tmp_path / "external-library"
+    external.mkdir()
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("qrun", "vlib", "vmap", "vcom", "vlog", "vsim"):
+        tool = bindir / name
+        tool.write_text('#!/bin/sh\nif [ "$1" = "-version" ]; then echo "qrun 2024.1"; fi\n')
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    class RegisterLibrary(Generator):
+        def run(self, context, config, project, flow_info, generator_dir):
+            with project.edit():
+                project.set_library("vendor", path=external, external=True)
+
+    classes = {"simplhdl_parser": SimplHdlParser, "library": RegisterLibrary, flow: flow_class}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), flow, "--step", "generate"]
+    )
+
+    assert main() is None
+    build = tmp_path / "build" / flow
+    artifact = (build / ("project.qrun" if flow == "questasim" else "Makefile")).read_text()
+    assert "vendor" in artifact
+    assert str(external) in artifact
+
+
+@pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
 def test_missing_external_library_is_reported_before_simulator_runs(tmp_path, monkeypatch, capsys, flow, flow_class):
     spec = tmp_path / "project.legacy"
     spec.write_text("project")
