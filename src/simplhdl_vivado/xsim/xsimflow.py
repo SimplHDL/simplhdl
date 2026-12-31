@@ -1,209 +1,134 @@
 from __future__ import annotations
 
-import logging
-import os
+import shlex
 import shutil
-from argparse import Namespace
 from pathlib import Path
-from typing import Any
 
-from jinja2 import Template
+from jinja2 import Environment, FileSystemLoader
 
-from simplhdl import Fileset, Project
+from simplhdl._compat import resources_files
 from simplhdl.plugin import FlowTools, SimulationFlow
-from simplhdl.utils import escape, sh
+from simplhdl.plugin.flow import FlowError
+from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
+from simplhdl.utils import generate_from_template, sh
 
 from ..resources.templates import xsim as xsimtemplates
 
-logger = logging.getLogger(__name__)
 
+class _LegacyInspection(SimulationFlow):
+    """Temporary adapter for inspection clients that still construct legacy flows."""
 
-class XsimFlow(SimulationFlow):
-    @classmethod
-    def parse_args(self, subparsers) -> None:
-        parser = subparsers.add_parser("xsim", help="Xilinx Xsim HDL Simulation Flow")
-        parser.add_argument(
-            "-s",
-            "--step",
-            action="store",
-            choices=["compile", "elaborate", "simulate"],
-            default="simulate",
-            help="flow step to run",
-        )
-        parser.add_argument("-w", "--wave", action="store_true", help="Dump waveforms")
-        parser.add_argument("--gui", action="store_true", help="Open project in GUI")
-        parser.add_argument(
-            "--xsim-args",
-            default="",
-            action="store",
-            help="Extra args for Xsim xsim command",
-        )
-        parser.add_argument(
-            "--xelab-args",
-            default="",
-            action="store",
-            help="Extra args for Xsim xelab command",
-        )
-        parser.add_argument(
-            "--xvhdl-args",
-            default="",
-            action="store",
-            help="Extra args for Xsim xvhdl command",
-        )
-        parser.add_argument(
-            "--xvlog-args",
-            default="",
-            action="store",
-            help="Extra args for Xsim xvlog command",
-        )
-        parser.add_argument(
-            "--seed",
-            default="1",
-            action="store",
-            help="Seed to initialize random generator",
-        )
-        parser.add_argument(
-            "--random-seed",
-            action="store_true",
-            help="Generate a random seed to initialize random generator",
-        )
-        parser.add_argument(
-            "--timescale",
-            default="1ns/1ps",
-            action="store",
-            help="Set the simulator timescale for Xsim",
-        )
-
-    def __init__(self, name, args: Namespace, project: Project, builddir: Path):
+    def __init__(self, name, args, project, builddir):
         super().__init__(name, args, project, builddir)
-        self.templates = xsimtemplates
         self.tools.add(FlowTools.XSIM)
 
-    def configure(self):
-        super().configure()
-        if self.cocotb.enabled:
-            os.environ["MODULE"] = self.cocotb.module()
-            raise NotImplementedError("Xsim currently doesn't support cocotb")
+    @classmethod
+    def parse_args(cls, subparsers):
+        XsimFlow.parse_args(subparsers)
 
-    def get_globals(self) -> dict[str, Any]:
-        globals = super().get_globals()
-        globals["xvlog_args"] = self.xvlog_args()
-        globals["xvhdl_args"] = self.xvhdl_args()
-        globals["xelab_args"] = self.xelab_args()
-        globals["xsim_args"] = self.xsim_args()
-        return globals
 
-    def get_project_templates(self, environment) -> list[Template]:
-        return [
-            environment.get_template("Makefile.j2"),
-            environment.get_template("project.mk.j2"),
-        ]
+class XsimFlow(SimulationFlowV1):
+    """Xilinx Xsim simulation flow."""
 
-    def get_cocotb_templates(self, environment):
-        if self.cocotb.enabled:
-            return [environment.get_template("cocotb.mk.j2")]
-        else:
-            return list()
+    tools = frozenset({"xsim"})
 
-    def fileset_verilog_args(self, fileset: Fileset) -> str:
-        library = fileset.library
-        return f"-work {library.name}"
+    def __new__(cls, *args):
+        if args:
+            return _LegacyInspection(*args)
+        return super().__new__(cls)
 
-    def fileset_systemverilog_args(self, fileset: Fileset) -> str:
-        library = fileset.library
-        return f"-sv -work {library.name}"
+    @classmethod
+    def parse_args(cls, subparsers):
+        cls.add_arguments(subparsers.add_parser("xsim", help="Xilinx Xsim HDL Simulation Flow"))
 
-    def fileset_vhdl_args(self, fileset: Fileset) -> str:
-        library = fileset.library
-        return f"--2008 -work {library.name}"
+    @classmethod
+    def add_arguments(cls, parser):
+        parser.add_argument("-s", "--step", choices=["compile", "elaborate", "simulate"], default="simulate")
+        parser.add_argument("-w", "--wave", action="store_true", help="Dump waveforms")
+        parser.add_argument("--gui", action="store_true", help="Open project in GUI")
+        for tool in ("xsim", "xelab", "xvhdl", "xvlog"):
+            parser.add_argument(f"--{tool}-args", default="", help=f"Extra args for Xsim {tool} command")
+        parser.add_argument("--seed", default="1", help="Seed to initialize random generator")
+        parser.add_argument("--random-seed", action="store_true", help="Generate a random seed")
+        parser.add_argument("--timescale", default="1ns/1ps", help="Set the simulator timescale for Xsim")
 
-    def xvlog_args(self) -> str:
-        args = set()
-        args.add(f"-v {self.args.verbose if self.args.verbose < 2 else 2}")
-        for name, value in self.project.defines.items():
-            args.add(f"-d {name}={escape(value)}")
-        if self.is_uvm():
-            args.add("-L uvm")
-        return " ".join(list(args) + [self.args.xvlog_args]).strip()
-
-    def xvhdl_args(self) -> str:
-        args = set()
-        args.add(f"-v {self.args.verbose if self.args.verbose < 2 else 2}")
-        return " ".join(list(args) + [self.args.xvhdl_args])
-
-    def xelab_args(self) -> str:
-        args = set()
-        verbosity = f"-v {self.args.verbose if self.args.verbose < 2 else 2}"
-        args.add(verbosity)
+    def run(self, context, config, project, info):
+        self.prepare(context, project, info)
+        if self.cocotb_top is not None:
+            raise FlowError("Xsim currently doesn't support cocotb")
+        files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
+        if any(shutil.which(tool) is None for tool in ("xvlog", "xvhdl", "xsim")):
+            raise FlowError("Xsim is not setup correctly")
+        self.check_output_destinations([self.builddir / "Makefile"])
+        self.copy_memory_files()
+        verbosity = str(min(self.args.verbose, 2))
+        vlog_options = ["-v", verbosity]
+        for name, value in project.defines.items():
+            vlog_options.extend(["-d", f"{name}={value}"])
+        if any(name.startswith("UVM_") for name in project.plusargs):
+            vlog_options.extend(["-L", "uvm"])
+        include_options = [arg for path in self.include_dirs() for arg in ("-i", str(path))]
+        external_libraries = {library.name for library in project.libraries if library.external}
+        libraries = dict.fromkeys(
+            file.library or "work" for file in files if (file.library or "work") not in external_libraries
+        )
+        commands = [self.command(["mkdir", "-p", "--", library], "") for library in libraries]
+        for file in files:
+            library = file.library or "work"
+            if self.is_type(file, "vhdlfile"):
+                args = ["xvhdl", "-v", verbosity, "--2008", "-work", library]
+                extra = self.args.xvhdl_args
+            else:
+                args = ["xvlog", *vlog_options]
+                if self.is_type(file, "systemverilogfile"):
+                    args.append("-sv")
+                args.extend(["-work", library, *include_options])
+                extra = self.args.xvlog_args
+            commands.append(self.command(args, extra, [str(file.path)]))
+        elaboration = ["xelab", "-v", verbosity]
         if self.args.timescale:
-            args.add(f"--timescale={self.args.timescale}")
-        for name, value in self.project.generics.items():
-            args.add(f"--generic_top {name}={escape(value)}")
-        for name, value in self.project.parameters.items():
-            args.add(f"--generic_top {name}={escape(value)}")
+            elaboration.append(f"--timescale={self.args.timescale}")
+        for values in (project.generics, project.parameters):
+            for name, value in values.items():
+                elaboration.extend(["--generic_top", f"{name}={value}"])
         if self.args.wave or self.args.gui:
-            args.add("-debug all")
-        return " ".join(list(args) + [self.args.xelab_args])
+            elaboration.extend(["-debug", "all"])
+        simulation = ["xsim", "-sv_seed", str(self.seed)]
+        for name, value in project.plusargs.items():
+            simulation.extend(["--testplusarg", f"{name}={value}"])
+        env = Environment(loader=FileSystemLoader(resources_files(xsimtemplates)), trim_blocks=True)
+        generate_from_template(
+            env.get_template("Makefile.j2"),
+            self.builddir,
+            compile_commands=commands,
+            elaborate_command=self.command(elaboration, self.args.xelab_args, self.toplevels),
+            simulate_command=self.command([*simulation, "--runall"], self.args.xsim_args, self.toplevels),
+            gui_command=self.command(simulation, self.args.xsim_args, [*self.toplevels, "-gui"]),
+        )
+        execution_env = self.environment()
+        self.run_hooks("pre", execution_env)
+        step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
+        sh(["make", step], cwd=self.builddir, output=True, env=execution_env)
+        if self.args.step == "simulate":
+            self.run_hooks("post", execution_env)
 
-    def xsim_args(self) -> str:
-        args = set()
-        args.add(f"-sv_seed {self.args.seed}")
-        if self.cocotb.enabled:
-            # xsim currently doesn't work with cocotb
-            pass
-        for name, value in self.project.plusargs.items():
-            args.add(f"--testplusarg {name}={escape(value)}")
-        return " ".join(list(args) + [self.args.xsim_args])
+    @staticmethod
+    def command(args, extra, tail=()):
+        # Dollar signs must survive make's expansion before the shell handles them.
+        parts = [" ".join(shlex.quote(str(arg)) for arg in args), extra]
+        parts.extend(shlex.quote(str(arg)) for arg in tail)
+        return " ".join(part for part in parts if part).replace("$", "$$")
 
-    def execute(self, step: str) -> None:
-        self.run_hooks("pre")
-        sh(["make", "compile"], cwd=self.builddir, output=True)
-        if step == "compile":
-            return
-
-        if self.cocotb.enabled:
-            for toplevel in [t for t in self.project.defaultDesign.toplevels if t != self.cocotb.module()]:
-                # TODO: what should happen in Vcs?
-                # self.hdl_language = get_hdl_language(toplevel, directory=self.builddir)
-                # os.environ['SIMPLHDL_LANGUAGE'] = self.hdl_language
-                pass
-
-        if self.args.gui:
-            command = ["make", "gui"]
-        else:
-            command = ["make", step]
-        sh(command, cwd=self.builddir, output=True)
-        if step == "simulate":
-            self.run_hooks("post")
-
-    def run_hooks(self, name):
-        try:
-            for command in self.project.hooks[name]:
-                logger.info(f"Running {name} hook: {command}")
-                sh(command.split(), cwd=self.builddir, output=True)
-        except KeyError:
-            # NOTE: Continue if no hook is registret
-            pass
-
-    def is_tool_setup(self) -> None:
-        if shutil.which("xvlog") is None or shutil.which("xvhdl") is None or shutil.which("xsim") is None:
-            raise Exception("Xsim is not setup correctly")
+    def run_hooks(self, name, env):
+        for command in self.project.hooks.get(name, ()):
+            sh(command.split(), cwd=self.builddir, output=True, env=env)
 
 
 def get_hdl_language(name: str, directory: Path = Path.cwd()) -> str:
-    """Get language of HDL module by inspecting the compiled libraries
-
-    Args:
-        name (str): Module/Entity name
-        directory (Path): Directory of library locations
-
-    Returns:
-        str: Verilog or VHDL
-    """
+    """Get the language of a compiled HDL module."""
     info = sh(["vdir", "-prop", "top", name], cwd=directory)
     if info.startswith("ENTITY"):
         return "vhdl"
-    elif info.startswith("MODULE"):
+    if info.startswith("MODULE"):
         return "verilog"
-    else:
-        raise Exception(f"Unknown info: {info}")
+    raise Exception(f"Unknown info: {info}")

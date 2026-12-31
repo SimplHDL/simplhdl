@@ -1346,6 +1346,20 @@ class Project:
         """Managed simulation runtime plusargs; changes require project.edit()."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
+    def set_library(
+        self, name: str, *, path: str | Path | None | object = UNSET, external: bool | object = UNSET
+    ) -> None:
+        """Add or update library metadata inside an edit, regardless of plugin role.
+
+        Omitted fields keep their current values; new libraries default to an implicit name-based path and non-external
+        status. An explicit None path restores the name-based path. The path is interpreted as in the shared model,
+        which resolves a declared path when read. Equivalent current default-design library uses are updated together;
+        conflicting current same-name metadata is rejected before modification. Library identity and metadata on
+        historical references remain provisional. This operation does not declare precompiled dependencies or affect
+        compile-plan validation.
+        """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
     def add_target(self, name: str, *, flow: str, args: Sequence[str] = (), cwd: str | Path) -> None:
         """Declare a named Flow invocation inside an edit.
 
