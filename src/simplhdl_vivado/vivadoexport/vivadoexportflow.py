@@ -63,13 +63,16 @@ class VivadoExportFlow(Flow):
     def describe(self, context, config, project, build_dir):
         args = context.cli.args
         archivefile = getattr(args, "archivefile", None)
-        output = (
-            Path(archivefile).absolute() if archivefile is not None else build_dir.resolve() / f"{project.name}.zip"
-        )
-        sibling_outputs = _known_sibling_vivado_outputs(build_dir)
-        _check_export_collisions(output, sibling_outputs)
-        if archivefile is None:
-            _check_export_collisions(build_dir.resolve() / ".simplhdl-vivado-export.json", sibling_outputs)
+        builddir = build_dir.resolve()
+        default_output = builddir / f"{project.name}.zip"
+        marker = builddir / ".simplhdl-vivado-export.json"
+        output = Path(archivefile).absolute() if archivefile is not None else default_output
+        protected = _known_project_inputs(context, project)
+        protected.update(ref.path.resolve() for ref in project.files())
+        protected.update(_known_sibling_vivado_outputs(build_dir))
+        _check_export_collisions(output, protected)
+        if archivefile is None or _selected_owned_default(output, default_output, marker):
+            _check_export_collisions(marker, protected)
         return FlowInfo(categories={"implementation"}, tools={"vivado"}, build_dir=build_dir)
 
     inspection_files = staticmethod(VivadoFlow.inspection_files)
@@ -98,10 +101,8 @@ class VivadoExportFlow(Flow):
                 for kind in ("vivadoxcifile", "vivadoxcixfile", "vivadobdfile")
             )
         ]
-        protected = {ref.path.resolve() for ref in project.files(view="source")}
+        protected = _known_project_inputs(context, project)
         protected.update(ref.path.resolve() for ref in project.files() if ref not in ip_refs)
-        if context.specification_path is not None:
-            protected.add(context.specification_path)
 
         def staging_path(ref):
             try:
@@ -140,7 +141,7 @@ class VivadoExportFlow(Flow):
                 if _known_default_archive(default_output, marker):
                     protected.update((marker, default_output))
             else:
-                if not output.is_symlink() and output.parent.resolve() / output.name == default_output:
+                if _same_archive_entry(output, default_output):
                     default = True
                     _check_export_destination(marker, protected | {output})
                     protected.add(marker)
@@ -219,6 +220,14 @@ class VivadoExportFlow(Flow):
 def _identity(path: Path):
     info = path.stat()
     return [info.st_dev, info.st_ino]
+
+
+def _known_project_inputs(context, project) -> set[Path]:
+    """Return declared sources and the selected root specification, when known."""
+    paths = {ref.path.resolve() for ref in project.files(view="source")}
+    if context.specification_path is not None:
+        paths.add(context.specification_path.resolve())
+    return paths
 
 
 def _known_sibling_vivado_outputs(flow_builddir: Path) -> set[Path]:
@@ -313,6 +322,20 @@ def _check_export_collisions(output: Path, protected) -> None:
 def _archive_state(path: Path):
     info = path.stat()
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _same_archive_entry(output: Path, default_output: Path) -> bool:
+    return not output.is_symlink() and output.parent.resolve() / output.name == default_output
+
+
+def _selected_owned_default(output: Path, default_output: Path, marker: Path) -> bool:
+    if not _same_archive_entry(output, default_output) or not (marker.exists() or marker.is_symlink()):
+        return False
+    try:
+        _check_default_archive(default_output, marker)
+    except ValueError:
+        return False
+    return True
 
 
 def _check_default_archive(output: Path, marker: Path) -> None:

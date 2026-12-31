@@ -99,6 +99,216 @@ def export_project(tmp_path):
     return dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
 
 
+@pytest.mark.parametrize("source_kind", ["template", "simulation", "explicit-spec", "discovered-spec"])
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_export_rejects_known_input_alias_before_generators(tmp_path, export_project, source_kind, alias_kind):
+    template = tmp_path / "top.sv.j2"
+    template_text = "module {{ 'top' }}; endmodule\n"
+    template.write_text(template_text)
+    simulation = tmp_path / "test_top.py"
+    simulation_text = "# simulation input\n"
+    simulation.write_text(simulation_text)
+    spec = tmp_path / "project.yml"
+    spec_text = "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2, core.xci, test_top.py]\n"
+    spec.write_text(spec_text)
+    source = template if source_kind == "template" else simulation if source_kind == "simulation" else spec
+    output = source
+    if alias_kind != "direct":
+        output = tmp_path / "selected-output.zip"
+        if alias_kind == "symlink":
+            output.symlink_to(source)
+        else:
+            os.link(source, output)
+    called = tmp_path / "vendor-called"
+    command = [sys.executable, "-m", "simplhdl"]
+    if source_kind != "discovered-spec":
+        command.extend(["--projectspec", str(spec)])
+    command.extend(["-o", "build", "vivado-export", "-o", str(output)])
+    result = subprocess.run(
+        command, cwd=tmp_path, env={**export_project, "TOOL_CALLED": str(called)}, text=True, capture_output=True
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not (tmp_path / "build/vivado-export/jinja2").exists()
+    assert not (tmp_path / "build/vivado-export/vivado_generator").exists()
+    assert not called.exists()
+    assert template.read_text() == template_text
+    assert simulation.read_text() == simulation_text
+    assert spec.read_text() == spec_text
+    assert output.read_text() == (
+        template_text if source_kind == "template" else simulation_text if source_kind == "simulation" else spec_text
+    )
+
+
+@pytest.mark.parametrize("destination", ["demo.zip", ".simplhdl-vivado-export.json"])
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_export_rejects_default_destination_source_before_generators(tmp_path, export_project, destination, alias_kind):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    output = tmp_path / "build/vivado-export" / destination
+    output.parent.mkdir(parents=True)
+    source = output if alias_kind == "direct" else tmp_path / "important.dat"
+    source.write_text("declared data")
+    if alias_kind == "symlink":
+        output.symlink_to(source)
+    elif alias_kind == "hardlink":
+        os.link(source, output)
+    spec = tmp_path / "project.yml"
+    spec.write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        f"files: [top.sv.j2, core.xci, {source.relative_to(tmp_path)}]\n"
+    )
+    called = tmp_path / "vendor-called"
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", "build", "vivado-export"],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not (tmp_path / "build/vivado-export/jinja2").exists()
+    assert not (tmp_path / "build/vivado-export/vivado_generator").exists()
+    assert not called.exists()
+    assert source.read_text() == output.read_text() == "declared data"
+
+
+@pytest.mark.parametrize("alias_kind", ["direct", "symlink", "hardlink"])
+def test_export_target_rejects_selected_spec_alias_before_generators(tmp_path, export_project, alias_kind):
+    design = tmp_path / "design"
+    design.mkdir()
+    template = design / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = design / "project.yml"
+    output = spec if alias_kind == "direct" else design / "selected-output.zip"
+    spec_text = (
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        f'targets: {{release: "vivado-export -o {output.name}"}}\nfiles: [top.sv.j2]\n'
+    )
+    spec.write_text(spec_text)
+    if alias_kind == "symlink":
+        output.symlink_to(spec)
+    elif alias_kind == "hardlink":
+        os.link(spec, output)
+    called = tmp_path / "vendor-called"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simplhdl",
+            "--projectspec",
+            "design/project.yml",
+            "-o",
+            "build",
+            "run",
+            "-t",
+            "release",
+        ],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not (design / "build/vivado-export/jinja2").exists()
+    assert not called.exists()
+    assert spec.read_text() == output.read_text() == spec_text
+
+
+@pytest.mark.parametrize("options", [[], ["--parallel-generators"], ["--validate-after-each-generator"]])
+def test_export_preflight_does_not_construct_generators(tmp_path, monkeypatch, options):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2]\n")
+    events = []
+
+    class Probe(Generator):
+        def __init__(self):
+            events.append("constructed")
+
+        def run(self, context, config, project, flow, generator_dir):
+            events.append("run")
+
+    classes = {"parser": SimplHdlParser, "jinja2": Jinja2Generator, "probe": Probe, "vivado-export": VivadoExportFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "simpl",
+            "--projectspec",
+            str(spec),
+            "-o",
+            str(tmp_path / "build"),
+            *options,
+            "vivado-export",
+            "-o",
+            str(template),
+        ],
+    )
+    assert main() == 1
+    assert "probe" in GeneratorFactory.registry
+    assert events == []
+    assert not (tmp_path / "build/vivado-export/jinja2").exists()
+
+
+def test_export_preflight_allows_nonconflicting_generator_directory_destination(tmp_path, export_project):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\nfiles: [top.sv.j2, core.xci]\n"
+    )
+    output = tmp_path / "_build/vivado-export/jinja2/unrelated.zip"
+    output.parent.mkdir(parents=True)
+    output.write_text("explicitly selected")
+    command = [sys.executable, "-m", "simplhdl", "vivado-export", "-o", str(output)]
+    for _ in range(2):
+        result = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        with ZipFile(output) as archive:
+            assert archive.testzip() is None
+        assert (output.parent / "top.sv").read_text() == "module top; endmodule"
+    assert template.read_text() == "module {{ 'top' }}; endmodule\n"
+
+
+def test_export_preflights_owned_default_marker_when_archive_is_explicit(tmp_path, export_project):
+    command = [sys.executable, "-m", "simplhdl", "vivado-export"]
+    first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)
+    assert first.returncode == 0, first.stderr
+    build = tmp_path / "_build/vivado-export"
+    marker = build / ".simplhdl-vivado-export.json"
+    marker_text = marker.read_text()
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    (tmp_path / "project.yml").write_text(
+        "#%SimplAPI=1.0\nproject: demo\npart: device\ntop: top\n"
+        "files: [top.sv.j2, core.xci, _build/vivado-export/.simplhdl-vivado-export.json]\n"
+    )
+    generated = build / "jinja2/top.sv"
+    assert not generated.exists()
+    called = tmp_path / "vendor-called"
+    result = subprocess.run(
+        [*command, "-o", str(build / "demo.zip")],
+        cwd=tmp_path,
+        env={**export_project, "TOOL_CALLED": str(called)},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "collid" in result.stderr.lower()
+    assert not generated.exists()
+    assert not called.exists()
+    assert marker.read_text() == marker_text
+
+
 def test_export_reruns_and_failure_preserves_previous_archive(tmp_path, export_project):
     command = [sys.executable, "-m", "simplhdl", "vivado-export"]
     first = subprocess.run(command, cwd=tmp_path, env=export_project, text=True, capture_output=True)

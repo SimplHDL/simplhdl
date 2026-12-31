@@ -75,11 +75,14 @@ staged references unchanged by export. HDL encryption via `--encrypt` is not imp
 The default archive is `<build>/vivado-export/<project>.zip`. A later run replaces it only when its plugin ownership can
 still be verified. `-o FILE` selects an explicit destination; an existing non-conflicting file can be replaced, but a
 destination that aliases a known input, staged input, log, or other known output is rejected. Each invocation uses a
-fresh export workspace, which is retained, including after a tool failure. These checks are plugin-specific and do not
-sandbox Vivado or arbitrary Tcl scripts. Archive contents and destination policies remain provisional.
+fresh export workspace, which is retained, including after a tool failure. These checks are plugin-specific; they do not
+sandbox Vivado or arbitrary Tcl scripts or guarantee safety against concurrent filesystem changes. Archive contents and
+destination policies remain provisional.
 
-Before generation and again before publication, export also checks verified outputs of a sibling `vivado` Flow under
-the selected build root, including its workspace, published project, scripts, logs, and staged IP. An unrelated,
+Before generation, export checks known declared File References and the selected root specification; later checks also
+cover generated and recognized related inputs. The root specification is not an exhaustive list of files read by a
+Parser. Before generation and again before publication, export also checks verified outputs of a sibling `vivado` Flow
+under the selected build root, including its workspace, published project, scripts, logs, and staged IP. An unrelated,
 explicitly selected destination is not excluded merely because it is inside that Flow's directory.
 
 MCP log reads for `vivado-export` require the specific `log_file` returned by `run_flow`, and verification is limited to
