@@ -15,11 +15,15 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, Template
 
-from simplhdl import Project, FilesetOrder
+from simplhdl import FilesetOrder, Project
 from simplhdl.api.v1.inspection import Inspector
-from simplhdl.plugin import FlowError, FlowTools, SimulationFlow
+from simplhdl.plugin import FlowTools, SimulationFlow
+from simplhdl.plugin.flow import FlowError
+from simplhdl.plugin.siemens_cocotb import SiemensCocotb
+from simplhdl.plugin.siemens_simulation import preflight_outputs
+from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import ModelsimIniFile
-from simplhdl.utils import escape, generate_from_template, sh
+from simplhdl.utils import escape, generate_from_template, same_path, sh
 
 from ..resources.templates import questasim as questasimtemplates
 
@@ -28,13 +32,20 @@ logger = logging.getLogger(__name__)
 qrunfile = "project.qrun"
 
 
+def _include_arg(path):
+    text = str(path)
+    if any(char.isspace() or char in '\\"' for char in text):
+        text = '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"+incdir+{text}"
+
+
 class Flag(list):
     def add(self, item):
         if item not in self:
             self.append(item)
 
 
-class QuestaSimFlow(SimulationFlow):
+class _LegacyInspection(SimulationFlow):
     supported_file_types = (*SimulationFlow.supported_file_types, ModelsimIniFile)
 
     @classmethod
@@ -376,3 +387,98 @@ class QuestaSimFlow(SimulationFlow):
         output = sh(["qrun", "-version"], self.builddir)
         m = re.search(r"qrun\s+([\d.]+)", output)
         return float(m.group(1))
+
+
+class QuestaSimFlow(SimulationFlowV1, _LegacyInspection):
+    """QuestaSim simulation using the shared v1 model."""
+
+    tools = frozenset({"questasim"})
+
+    def __new__(cls, *args):
+        if args:
+            return _LegacyInspection(*args)
+        return super().__new__(cls)
+
+    def __init__(self):
+        pass
+
+    @classmethod
+    def add_arguments(cls, parser):
+        class Subparsers:
+            def add_parser(self, *args, **kwargs):
+                return parser
+
+        _LegacyInspection.parse_args(Subparsers())
+
+    def run(self, context, config, project, info):
+        self.prepare(context, project, info)
+        self.args.seed = self.seed
+        if shutil.which("qrun") is None:
+            raise FlowError("QuestaSim is not setup correctly")
+        self.version = self.get_qrun_version()
+        files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile", "cfile", "cppfile")
+        self.cocotb = SiemensCocotb(self, files)
+        if self.args.info and not self.args.clean:
+            Inspector(project, protected_outputs=[self.builddir / "simplhdl.log"]).print_info(self.builddir)
+            return
+        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
+        outputs = [self.builddir / name for name in (qrunfile, "vsim-run.do", "modelsim.tcl", "visualizer.tcl")]
+        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            outputs.append(self.builddir / ini[-1].path.name)
+        preflight_outputs(self, outputs)
+        self.copy_memory_files()
+        external_libraries = [library for library in project.libraries if library.external]
+        libraries = list(
+            dict.fromkeys(
+                [library.name for library in project.libraries if not library.external]
+                + [file.library or "work" for file in files]
+            )
+        )
+        groups = []
+        for file in files:
+            library = file.library or "work"
+            if not groups or groups[-1][0] != library:
+                groups.append((library, []))
+            groups[-1][1].append(file)
+        globals_ = {
+            "qrunfile": qrunfile,
+            "wavedump": self.args.wavedump,
+            "vlog_args": self.vlog_args(),
+            "vcom_args": self.vcom_args(),
+            "vopt_args": self.vopt_args(),
+            "vsim_args": self.vsim_args(),
+            "qrun_args": self.qrun_args(),
+            "incdirs": self.include_dirs(),
+            "include_arg": _include_arg,
+            "libraries": libraries,
+            "external_libraries": external_libraries,
+            "groups": groups,
+            "cocotbtop": self.cocotb_top,
+        }
+        env = Environment(loader=FileSystemLoader(resources_files(questasimtemplates)), trim_blocks=True)
+        generate_from_template(env.get_template("project.v1.qrun.j2"), self.builddir / qrunfile, globals_)
+        for name in ("vsim-run.do.j2", "modelsim.tcl.j2", "visualizer.tcl.j2"):
+            generate_from_template(env.get_template(name), self.builddir, globals_)
+        if ini:
+            if len(ini) > 1:
+                logger.warning("Multiple modelsim.ini files found in project. Only the first file will be used.")
+            if not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+                shutil.copy(ini[-1].path, self.builddir)
+        if self.args.clean:
+            sh(["qrun", "-clean"], cwd=self.builddir, output=True)
+            return
+        execution_env = self.environment()
+        self.run_hooks("pre", execution_env)
+        if self.args.step == "generate":
+            return
+        command = self.get_command(self.args.step)
+        if self.cocotb.enabled:
+            execution_env = self.cocotb.environment(execution_env)
+        execution_env["SIMPLHDL_QUESTASIM_VSIM_COMMAND"] = " ".join(command)
+        sh(command, cwd=self.builddir, output=True, env=execution_env)
+        if self.args.step in ("", "simulate"):
+            self.run_hooks("post", execution_env)
+
+    def run_hooks(self, name, env):
+        for command in self.project.hooks.get(name, ()):
+            sh(command.split(), cwd=self.builddir, output=True, env=env)

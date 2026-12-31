@@ -9,6 +9,7 @@ import pytest
 
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import Parser
+from simplhdl.plugin import SimulationFlow
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
@@ -17,6 +18,7 @@ from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
 from simplhdl_icarus.icarusflow import IcarusFlow
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_modelsim.modelsim.modelsimflow import ModelSimFlow
+from simplhdl_modelsim.resources.templates import modelsim as modelsimtemplates
 from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_quartus.quartusdse.quartusdseflow import QuartusDseFlow
 from simplhdl_quartus.quartusexport.quartusexportflow import QuartusExportFlow
@@ -24,7 +26,49 @@ from simplhdl_questasim.questasim.questasimflow import QuestaSimFlow
 from simplhdl_vivado.xsim.xsimflow import XsimFlow
 
 
-def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
+class LegacySimulation(SimulationFlow):
+    """Exercise the legacy simulation workflow through the normal CLI."""
+
+    @classmethod
+    def parse_args(cls, subparsers):
+        parser = subparsers.add_parser("modelsim")
+        parser.add_argument("--step", default="compile")
+        parser.add_argument("--seed", type=int, default=1)
+
+    def __init__(self, name, args, project, builddir):
+        super().__init__(name, args, project, builddir)
+        self.templates = modelsimtemplates
+
+    def get_globals(self):
+        values = super().get_globals()
+        values.update(vmap_args="", vcom_args="", vlog_args="", vopt_args="", vsim_args="", wavedump=None)
+        return values
+
+    def get_project_templates(self, environment):
+        return [
+            environment.get_template(name) for name in ("Makefile.j2", "project.mk.j2", "modelsim.tcl.j2", "run.do.j2")
+        ]
+
+    def get_cocotb_templates(self, environment):
+        return []
+
+    def fileset_verilog_args(self, fileset):
+        return f"-work {fileset.library.name}"
+
+    def fileset_systemverilog_args(self, fileset):
+        return f"-sv -work {fileset.library.name}"
+
+    def fileset_vhdl_args(self, fileset):
+        return f"-2008 -work {fileset.library.name}"
+
+    def is_tool_setup(self):
+        pass
+
+    def execute(self, step):
+        pass
+
+
+def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser, flow_class=None):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name in (
@@ -54,7 +98,8 @@ def configure_cli(tmp_path, monkeypatch, flow, *, parser=SimplHdlParser):
     classes = {
         "simplhdl_parser": parser,
         "jinja2": Jinja2Generator,
-        flow: {
+        flow: flow_class
+        or {
             "icarus": IcarusFlow,
             "xsim": XsimFlow,
             "modelsim": ModelSimFlow,
@@ -163,7 +208,7 @@ def test_legacy_flow_log_cannot_overwrite_declared_source(tmp_path, monkeypatch,
     (tmp_path / "project.yml").write_text(
         f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv, {source.relative_to(tmp_path)}]\n"
     )
-    configure_cli(tmp_path, monkeypatch, "modelsim")
+    configure_cli(tmp_path, monkeypatch, "modelsim", flow_class=LegacySimulation)
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "modelsim", "--step", "compile"])
 
     assert main() == 1
@@ -186,7 +231,7 @@ def test_legacy_simulation_outputs_cannot_overwrite_declared_source(tmp_path, mo
     (tmp_path / "project.yml").write_text(
         f"#%SimplAPI=1.0\ntop: top\nfiles: [top.sv.j2, {source.relative_to(tmp_path)}]\n"
     )
-    configure_cli(tmp_path, monkeypatch, "modelsim")
+    configure_cli(tmp_path, monkeypatch, "modelsim", flow_class=LegacySimulation)
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "modelsim", "--step", "compile"])
 
     assert main() == 1
@@ -198,7 +243,7 @@ def test_legacy_simulation_outputs_cannot_overwrite_declared_source(tmp_path, mo
 
 @pytest.mark.parametrize("alias", ["direct", "hardlink"])
 @pytest.mark.parametrize("name", ["project.qrun", "vsim-run.do", "modelsim.tcl", "visualizer.tcl"])
-def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias, name):
+def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypatch, capsys, alias, name):
     destination = tmp_path / "_build/questasim" / name
     destination.parent.mkdir(parents=True)
     destination.write_text("protected source\n")
@@ -213,7 +258,7 @@ def test_questasim_templates_cannot_overwrite_declared_source(tmp_path, monkeypa
     monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", "project.yml", "questasim", "--step", "generate"])
 
     assert main() == 1
-    assert "overwrite" in caplog.text.lower()
+    assert "overwrite" in capsys.readouterr().err.lower()
     assert source.read_text() == destination.read_text() == "protected source\n"
     if name != "project.qrun":
         assert not (destination.parent / "project.qrun").exists()
@@ -224,7 +269,7 @@ def test_legacy_simulator_preflights_only_generated_fileset_outputs(tmp_path, mo
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
     spec = tmp_path / "project.yml"
     spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
-    configure_cli(tmp_path, monkeypatch, "modelsim")
+    configure_cli(tmp_path, monkeypatch, "modelsim", flow_class=LegacySimulation)
     make = tmp_path / "bin/make"
     make.write_text("#!/bin/sh\nexit 0\n")
     make.chmod(0o755)
@@ -261,7 +306,7 @@ def test_legacy_simulation_memory_copy_respects_declared_sources(tmp_path, monke
         (tmp_path / "inputs/image.hex").write_text("input\n")
     names = "top.sv, _build/modelsim/image.hex" + ("" if self_copy else ", inputs/image.hex")
     (tmp_path / "project.yml").write_text(f"#%SimplAPI=1.0\ntop: top\nfiles: [{names}]\n")
-    configure_cli(tmp_path, monkeypatch, "modelsim")
+    configure_cli(tmp_path, monkeypatch, "modelsim", flow_class=LegacySimulation)
     make = tmp_path / "bin/make"
     make.write_text("#!/bin/sh\nexit 0\n")
     make.chmod(0o755)
