@@ -78,6 +78,44 @@ def test_info_files_preflights_only_its_graph_against_flow_log(tmp_path, collidi
         assert (build / "files.png").read_bytes().startswith(b"\x89PNG")
 
 
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling-symlink", "reverse-dangling-symlink", "distinct"])
+def test_xsim_info_files_preserves_filesets_graph(tmp_path, alias):
+    build = tmp_path / "build/info"
+    build.mkdir(parents=True)
+    files_graph = build / "files.png"
+    filesets_graph = build / "filesets.png"
+    if alias in ("symlink", "hardlink", "distinct"):
+        filesets_graph.write_bytes(b"existing filesets graph\n")
+    if alias == "hardlink":
+        os.link(filesets_graph, files_graph)
+    elif alias == "reverse-dangling-symlink":
+        filesets_graph.symlink_to(files_graph.name)
+    elif alias != "distinct":
+        files_graph.symlink_to(filesets_graph.name)
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    (tmp_path / "project.yml").write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+
+    result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "-o", str(tmp_path / "build"), "info", "--flow", "xsim", "--files"],
+        cwd=tmp_path,
+        env=os.environ.copy(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == (0 if alias == "distinct" else 1), result.stderr
+    if alias == "distinct":
+        assert filesets_graph.read_bytes() == b"existing filesets graph\n"
+        assert files_graph.read_bytes().startswith(b"\x89PNG")
+    elif alias in ("symlink", "hardlink"):
+        assert "files.png" in result.stderr and "filesets.png" in result.stderr
+        assert files_graph.read_bytes() == filesets_graph.read_bytes() == b"existing filesets graph\n"
+    else:
+        assert "files.png" in result.stderr and "filesets.png" in result.stderr
+        assert not files_graph.exists() and not filesets_graph.exists()
+
+
 def test_replace_file_preserves_graph_and_attributes(fileset, design, tmp_path):
     first = File(tmp_path / "first.v")
     source = Jinja2File(tmp_path / "second.sv.j2", usedin=[UsedIn.SIMULATION], order=25, encrypt=True)

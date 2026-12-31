@@ -11,6 +11,7 @@ from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserFactory
 from simplhdl.project.project import Project as CoreProject
+from tests.validation_observation import ValidationObservation
 
 
 def install_plugins(monkeypatch, tmp_path, classes):
@@ -104,7 +105,7 @@ def test_contextual_source_ids_reuse_and_incompatible_reuse_is_diagnosed(tmp_pat
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 original, created = project.get_or_create_fileset(
                     source_id=(spec_path, "lib-a"),
                     name="common",
@@ -128,7 +129,7 @@ def test_contextual_source_ids_reuse_and_incompatible_reuse_is_diagnosed(tmp_pat
                     library="lib-b",
                     source_location=SourceLocation(spec_path, line=8),
                 )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -180,11 +181,11 @@ def test_explicit_file_order_override_warns_and_changes_compile_order(tmp_path, 
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 fileset = project.add_fileset("inputs")
                 fileset.add_file(tmp_path / "first.txt", order=90, source_location=SourceLocation(spec_path, line=1))
                 fileset.add_file(tmp_path / "second.txt", order=10, source_location=SourceLocation(spec_path, line=2))
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -212,13 +213,13 @@ def test_contradictory_declared_file_order_reports_both_locations(tmp_path, monk
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 fileset = project.add_fileset("inputs")
                 first = fileset.add_file(tmp_path / "first.txt", source_location=SourceLocation(spec_path, line=5))
                 fileset.add_file(
                     tmp_path / "second.txt", before=[first], source_location=SourceLocation(spec_path, line=6)
                 )
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -274,7 +275,7 @@ def test_mixed_file_and_fileset_cycle_reports_all_declaration_locations(tmp_path
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 dependency = project.add_fileset("dependency", source_location=SourceLocation(spec_path, line=1))
                 source = dependency.add_file(tmp_path / "dep.txt", source_location=SourceLocation(spec_path, line=2))
                 empty = project.add_fileset("empty", source_location=SourceLocation(spec_path, line=3))
@@ -284,7 +285,7 @@ def test_mixed_file_and_fileset_cycle_reports_all_declaration_locations(tmp_path
                 )
                 parent.depends_on(empty, source_location=SourceLocation(spec_path, line=6))
                 empty.depends_on(dependency, source_location=SourceLocation(spec_path, line=7))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -307,13 +308,13 @@ def test_order_override_warning_includes_fileset_dependency_locations(tmp_path, 
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 dependency = project.add_fileset("dependency", source_location=SourceLocation(spec_path, line=1))
                 dependency.add_file(tmp_path / "dep.txt", order=90, source_location=SourceLocation(spec_path, line=2))
                 parent = project.add_fileset("parent", source_location=SourceLocation(spec_path, line=3))
                 parent.add_file(tmp_path / "parent.txt", order=10, source_location=SourceLocation(spec_path, line=4))
                 parent.depends_on(dependency, source_location=SourceLocation(spec_path, line=5))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -341,7 +342,7 @@ def test_mixed_cycle_reports_each_shared_dependency_path_but_not_unrelated_decla
             def location(line):
                 return SourceLocation(spec_path, line=line)
 
-            with project.edit() as edit:
+            with project.edit():
                 dependency = project.add_fileset("dependency", source_location=location(1))
                 source = dependency.add_file(tmp_path / "dep.txt", source_location=location(2))
                 left = project.add_fileset("left", source_location=location(3))
@@ -353,7 +354,7 @@ def test_mixed_cycle_reports_each_shared_dependency_path_but_not_unrelated_decla
                 parent.depends_on(left, source_location=location(9))
                 parent.depends_on(right, source_location=location(10))
                 project.add_fileset("unrelated", source_location=location(11))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -383,12 +384,12 @@ def test_mixed_cycle_reports_new_dependency_paths_added_in_later_edit(tmp_path, 
                 parent = project.add_fileset("parent", source_location=location(3))
                 parent.add_file(tmp_path / "parent.txt", source_location=location(4))
                 parent.depends_on(dependency, source_location=location(5))
-            with project.edit() as edit:
+            with project.edit():
                 middle = project.add_fileset("middle", source_location=location(6))
                 middle.depends_on(dependency, source_location=location(7))
                 parent.depends_on(middle, source_location=location(8))
                 parent.add_file(tmp_path / "conflict.txt", before=[source], source_location=location(9))
-            results.append(edit.result)
+            results.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
@@ -484,11 +485,11 @@ def test_duplicate_symlink_alias_warns_and_preserves_declaration_paths(tmp_path,
             return requested.resolve()
 
         def parse(self, context, config, project, spec_path):
-            with project.edit() as edit:
+            with project.edit():
                 fileset = project.add_fileset("inputs")
                 fileset.add_file(first, source_location=SourceLocation(spec_path, line=1))
                 fileset.add_file(second, source_location=SourceLocation(spec_path, line=2))
-            observed.append(edit.result)
+            observed.append(ValidationObservation(context))
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):

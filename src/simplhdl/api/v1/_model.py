@@ -7,7 +7,9 @@ from __future__ import annotations
 
 from collections.abc import MutableMapping
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
+from threading import get_ident
 from types import MappingProxyType
 
 import networkx as nx
@@ -27,6 +29,16 @@ def _usage(values):
     if not result:
         raise ProjectError("File usage must not be empty")
     return result
+
+
+def _stable_read(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        project = getattr(self, "_project", self)
+        with project._lock:
+            return method(self, *args, **kwargs)
+
+    return read
 
 
 def _part_text(value):
@@ -63,10 +75,9 @@ class _Settings(MutableMapping[str, object]):
         self._settings = settings
 
     def _entries(self):
-        # Legacy plugins can still insert a str subclass directly. Compare its
-        # underlying text without invoking mutable hash or equality overrides.
+        # Compare underlying text without exposing mutable key aliases.
         entries = {}
-        for key, value in self._settings.items():
+        for key, value in self._settings._snapshot().items():
             name = str.__str__(key)
             if name in entries:
                 raise ProjectError(f"Cannot faithfully represent duplicate project setting name {name!r}")
@@ -78,6 +89,7 @@ class _Settings(MutableMapping[str, object]):
             self._settings.clear()
             self._settings.update(entries)
 
+    @_stable_read
     def __getitem__(self, key):
         return self._detached(self._entries()[str.__str__(key)])
 
@@ -98,9 +110,11 @@ class _Settings(MutableMapping[str, object]):
         self._canonicalize_names(entries)
         del self._settings[name]
 
+    @_stable_read
     def __iter__(self):
         return iter(self._entries())
 
+    @_stable_read
     def __len__(self):
         return len(self._entries())
 
@@ -117,16 +131,22 @@ class _Reference(FileReference):
         return hash((id(self._project), id(self._file)))
 
     @property
+    @_stable_read
     def path(self):
         # Core File.path resolves symlinks for legacy consumers. The stored path
         # is shared by both interfaces and preserves the original declaration.
         return self._file._path.absolute()
 
     @property
+    @_stable_read
     def generated(self):
-        return self._file.generated
+        generated = self._file.generated
+        if not isinstance(generated, bool):
+            raise ProjectError("File generated status must be boolean")
+        return generated
 
     @property
+    @_stable_read
     def inputs(self):
         inputs = getattr(self._file, "_v1_inputs", None)
         return (
@@ -138,24 +158,29 @@ class _Reference(FileReference):
         )
 
     @property
+    @_stable_read
     def inputs_complete(self):
         return getattr(self._file, "_v1_inputs_complete", False)
 
     @property
+    @_stable_read
     def dependencies(self):
         file = self._project._active_reference(self)
         graph = self._project._core.defaultDesign._files
         return tuple(_Reference(self._project, item) for item in graph.successors(file))
 
     @property
+    @_stable_read
     def is_active(self):
         return self._file in self._project._core.defaultDesign._files
 
     @property
+    @_stable_read
     def fileset(self):
         return _Fileset(self._project, self._file.parent)
 
     @property
+    @_stable_read
     def file_type(self):
         if hasattr(self._file, "_v1_file_type"):
             return self._file._v1_file_type
@@ -165,20 +190,27 @@ class _Reference(FileReference):
         return None
 
     @property
+    @_stable_read
     def declared_file_type(self):
         return getattr(self._file, "_v1_declared_file_type", None)
 
     @property
+    @_stable_read
     def usage(self):
-        return frozenset(str.__str__(value) for value in self._file.usedin)
+        values = tuple(self._file.usedin)
+        if not values or any(not isinstance(value, str) for value in values):
+            raise ProjectError("File usage must contain one or more text values")
+        return frozenset(str.__str__(value) for value in values)
 
     @property
+    @_stable_read
     def library(self):
         override = getattr(self._file, "_v1_library", None)
         library = override if override is not None else getattr(self._file, "library", self._file.parent.library)
         return library.name if isinstance(library, Library) else library
 
     @property
+    @_stable_read
     def properties(self):
         registry = self._project._context.file_types
         effective_type = self.file_type
@@ -254,11 +286,13 @@ class _Fileset(Fileset):
         return hash((id(self._project), id(self._fileset)))
 
     @property
+    @_stable_read
     def library(self):
         library = self._fileset._library
         return library.name if library is not None else None
 
     @property
+    @_stable_read
     def dependencies(self):
         return tuple(_Fileset(self._project, item) for item in self._fileset.children)
 
@@ -339,22 +373,49 @@ class ProjectView(Project):
         self._core = core
         self._context = context
         self._editing = False
+        self._edit_owner = None
+        self._lock = core._settings_coordinator.lock
+        self._generation = None
         self._failed = False
         self._pending_diagnostics = []
         self._warned_order_overrides = set()
         self._warned_duplicates = set()
-        self.validated_edits = 0
+        core._settings_coordinator.bind(
+            self._check_legacy_write, self._check_legacy_conflict, self._report_legacy_error
+        )
+
+    def _check_legacy_write(self):
+        if self._failed or self._context.diagnostics.failed:
+            raise ProjectError("A failed project cannot be modified through the legacy model")
+
+    def _check_legacy_conflict(self):
+        if self._editing and self._edit_owner != get_ident():
+            error = ProjectError("Legacy model write conflicts with an active project edit")
+            self._report_legacy_error(error)
+            raise error
+
+    def _report_legacy_error(self, error):
+        self._failed = True
+        if not any(item.cause is error for item in self._context.diagnostics.diagnostics):
+            self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
 
     @property
+    @_stable_read
     def name(self):
-        return self._core.name
+        name = self._core.name
+        if not isinstance(name, str):
+            raise ProjectError("Project name must be text")
+        return str.__str__(name)
 
     @name.setter
     def name(self, value):
         self._require_edit()
-        self._core.name = value
+        if not isinstance(value, str):
+            raise ProjectError("Project name must be text")
+        self._core.name = str.__str__(value)
 
     @property
+    @_stable_read
     def part(self):
         return _part_text(self._core.part)
 
@@ -364,8 +425,9 @@ class ProjectView(Project):
         self._core.part = _part_text(value)
 
     @property
+    @_stable_read
     def top_levels(self):
-        return _top_levels(self._core.defaultDesign.toplevels)
+        return _top_levels(self._core.defaultDesign._toplevels._snapshot())
 
     @top_levels.setter
     def top_levels(self, value):
@@ -377,6 +439,7 @@ class ProjectView(Project):
         return _Settings(self, self._core.defines)
 
     @property
+    @_stable_read
     def libraries(self):
         return tuple(
             LibraryInfo(str.__str__(library.name), Path(library.path), library.external)
@@ -384,13 +447,15 @@ class ProjectView(Project):
         )
 
     @property
+    @_stable_read
     def default_library(self):
         library = self._core.defaultDesign.defaultLibrary
         return str.__str__(library.name) if library is not None else None
 
     @property
+    @_stable_read
     def hooks(self):
-        return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks.items()})
+        return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks._snapshot().items()})
 
     @property
     def parameters(self):
@@ -415,11 +480,12 @@ class ProjectView(Project):
             raise ProjectError(f"Target '{name}' already exists")
         self._core.add_target(Target(name, flow, tuple(args), cwd))
 
+    @_stable_read
     def target_names(self):
         return tuple(self._core.targets)
 
     def _require_edit(self):
-        if self._failed or not self._editing:
+        if self._failed or self._context.diagnostics.failed or not self._editing or self._edit_owner != get_ident():
             raise ProjectError("v1 model mutations require a healthy project edit")
 
     def _resolve_library(self, name):
@@ -460,21 +526,27 @@ class ProjectView(Project):
         )
 
     def _warn_duplicate_references(self):
+        diagnostics = []
         buckets = {}
         for file in self._core.defaultDesign._files:
             buckets.setdefault(self._compilation_identity(file), []).append(file)
         for files in buckets.values():
             for index, first in enumerate(files):
                 for second in files[index + 1 :]:
-                    self._warn_duplicate_pair(first, second)
+                    diagnostic = self._warn_duplicate_pair(first, second)
+                    if diagnostic is not None:
+                        diagnostics.append(diagnostic)
+        return diagnostics
 
     def _warn_duplicate_pair(self, first, second):
         key = frozenset((first, second))
-        if key in self._warned_duplicates or not set(first.usedin).intersection(second.usedin):
+        if key in self._warned_duplicates or not _Reference(self, first).usage.intersection(
+            _Reference(self, second).usage
+        ):
             return
         if self._equivalent(first, second):
             self._warned_duplicates.add(key)
-            self._context.diagnostics.emit(
+            return self._context.diagnostics.emit(
                 "simplhdl.duplicate_reference",
                 message=f"Equivalent overlapping file declarations: '{first}' and '{second}'",
                 locations=[
@@ -500,7 +572,7 @@ class ProjectView(Project):
         buckets = {}
         for file in source:
             identity = self._compilation_identity(file)
-            for item in sorted(set(file.usedin)):
+            for item in sorted(_Reference(self, file).usage):
                 buckets.setdefault((identity, item), []).append(file)
             if not file.usedin:
                 representatives[file].add(file)
@@ -549,7 +621,8 @@ class ProjectView(Project):
     def _validate_compilation_orders(self):
         graph, groups = self._compilation_graph()
         if not nx.is_directed_acyclic_graph(graph):
-            self._report_compilation_cycle(graph, groups, "the ordered union")
+            return [self._report_compilation_cycle(graph, groups, "the ordered union")]
+        return []
 
     def _report_compilation_cycle(self, graph, groups, selection):
         edges = nx.find_cycle(graph)
@@ -562,7 +635,7 @@ class ProjectView(Project):
         ]
         declarations = [edge for first, second in edges for edge in graph[first][second]["declarations"]]
         locations.extend(self._fileset_dependency_locations(declarations))
-        self._context.diagnostics.emit(
+        return self._context.diagnostics.emit(
             "simplhdl.model_validation",
             message=f"Contradictory compilation order for {selection}",
             locations=locations,
@@ -570,6 +643,7 @@ class ProjectView(Project):
 
     def _warn_compilation_overrides(self):
         graph, groups = self._compilation_graph()
+        diagnostics = []
         for dependent, predecessor in graph.edges:
             key = (dependent, predecessor, dependent.order, predecessor.order)
             if dependent.order >= predecessor.order or key in self._warned_order_overrides:
@@ -583,11 +657,14 @@ class ProjectView(Project):
                 for file in groups[node]
             ]
             locations.extend(self._fileset_dependency_locations(graph[dependent][predecessor]["declarations"]))
-            self._context.diagnostics.emit(
-                "simplhdl.order_override",
-                message=f"File order override places '{dependent}' before dependency '{predecessor}'",
-                locations=locations,
+            diagnostics.append(
+                self._context.diagnostics.emit(
+                    "simplhdl.order_override",
+                    message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                    locations=locations,
+                )
             )
+        return diagnostics
 
     def _remember_source(self, reference):
         if not hasattr(self._core, "_v1_source_references"):
@@ -604,7 +681,9 @@ class ProjectView(Project):
             raise ProjectError("File reference does not belong to this project")
         if not reference.is_active:
             self._failed = True
-            raise ProjectError("File reference is inactive")
+            error = ProjectError("File reference is inactive")
+            self._context.diagnostics.emit("simplhdl.plugin_error", message=str(error), cause=error)
+            raise error
         return reference._file
 
     def _sources_for_generated(self, file):
@@ -645,22 +724,75 @@ class ProjectView(Project):
             fileset._leafs = [file for file in members if local.out_degree(file) == 0]
 
     @contextmanager
-    def edit(self):
-        if self._failed or self._editing:
-            raise ProjectError("Nested or failed v1 project edits are not supported yet")
-        self._editing = True
+    def legacy_execution(self):
+        """Check a temporary legacy hook without holding the model lock across plugin code."""
+        with self._lock:
+            self.check_healthy()
         try:
-            session = _EditSession()
-            yield session
-            session._result = self.validate()
-            self.validated_edits += 1
-            if not session.result.can_continue:
-                self._failed = True
+            yield
         except BaseException:
-            self._failed = True
+            with self._lock:
+                self._failed = True
             raise
+
+    @contextmanager
+    def generation(self, *, debug=False):
+        """Validate at stable Generator boundaries and before leaving generation."""
+        state = {"debug": debug, "revision": 0, "validated_revision": None}
+        with self._lock:
+            previous = self._generation
+            self._generation = state
+        completed = False
+        try:
+            yield
+            completed = True
         finally:
-            self._editing = False
+            with self._lock:
+                try:
+                    if completed:
+                        self.check_healthy()
+                        if not debug or state["validated_revision"] != state["revision"]:
+                            self.validate()
+                            self.check_healthy()
+                finally:
+                    self._generation = previous
+
+    def generator_completed(self):
+        with self._lock:
+            self.check_healthy()
+            state = self._generation
+            if state is not None and state["debug"]:
+                self.validate()
+                self.check_healthy()
+                state["validated_revision"] = state["revision"]
+
+    @contextmanager
+    def edit(self):
+        with self._lock:
+            if self._failed or self._context.diagnostics.failed:
+                raise ProjectError("A failed project cannot be edited")
+            outermost = not self._editing
+            if outermost:
+                self._editing = True
+                self._edit_owner = get_ident()
+            try:
+                session = _EditSession()
+                yield session
+                if outermost and not self._failed and not self._context.diagnostics.failed:
+                    session._result = self.prepare()
+                    if self._generation is not None:
+                        self._generation["revision"] += 1
+            except BaseException as exc:
+                self._failed = True
+                if not any(item.cause is exc for item in self._context.diagnostics.diagnostics):
+                    self._context.diagnostics.emit(
+                        "simplhdl.plugin_error", message=f"Exception escaping project edit: {exc}", cause=exc
+                    )
+                raise
+            finally:
+                if outermost:
+                    self._editing = False
+                    self._edit_owner = None
 
     def _fileset_dependency_locations(self, edges):
         design = self._core.defaultDesign
@@ -686,12 +818,63 @@ class ProjectView(Project):
                         locations.append(DiagnosticLocation(source_location=location))
         return locations
 
+    @_stable_read
+    def prepare(self):
+        diagnostics = []
+        try:
+            for design in self._core._designs:
+                design.validate_filesets()
+            self._core.elaborate()
+        except ProjectError as exc:
+            self._failed = True
+            diagnostics.append(
+                self._context.diagnostics.emit(
+                    "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc), cause=exc
+                )
+            )
+        return self._validation_result(diagnostics)
+
+    def _validation_result(self, diagnostics):
+        return ValidationResult(diagnostics, can_continue=not (self._failed or self._context.diagnostics.failed))
+
+    def _validation_locations(self, exc):
+        locations = []
+        if isinstance(exc, ProjectCycleError):
+            for obj in exc.objects:
+                if isinstance(obj, CoreFileset):
+                    locations.append(
+                        DiagnosticLocation(
+                            model_object=_Fileset(self, obj), source_location=getattr(obj, "_source_location", None)
+                        )
+                    )
+                elif isinstance(obj, File):
+                    locations.append(
+                        DiagnosticLocation(
+                            model_object=_Reference(self, obj), source_location=getattr(obj, "_source_location", None)
+                        )
+                    )
+            if exc.objects and isinstance(exc.objects[0], CoreFileset):
+                cycle = (*exc.objects, exc.objects[0])
+                graph = self._core.defaultDesign._filesets
+                for first, second in zip(cycle, cycle[1:]):
+                    for location in graph[first][second].get("source_locations", ()):
+                        locations.append(DiagnosticLocation(source_location=location))
+            elif exc.objects and isinstance(exc.objects[0], File):
+                cycle = (*exc.objects, exc.objects[0])
+                locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
+        return locations
+
+    @_stable_read
     def validate(self):
         self._context.file_types._check_mapping_conflicts()
-        start = len(self._context.diagnostics.diagnostics)
+        diagnostics = []
         for message, locations in self._pending_diagnostics:
-            self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
+            diagnostics.append(
+                self._context.diagnostics.emit("simplhdl.model_validation", message=message, locations=locations)
+            )
         self._pending_diagnostics.clear()
+        if self._failed or self._context.diagnostics.failed:
+            return self._validation_result(diagnostics)
         try:
             # Hierarchies must be acyclic before preparation can traverse them.
             # File cycles can be diagnosed after preparation has recorded all
@@ -700,63 +883,45 @@ class ProjectView(Project):
                 design.validate_filesets()
             self._core.elaborate()
             self._core.validate()
-            self._warn_duplicate_references()
-            self._validate_compilation_orders()
+            diagnostics.extend(self._warn_duplicate_references())
+            diagnostics.extend(self._validate_compilation_orders())
             for dependent, predecessor in self._core.defaultDesign._files.edges:
                 key = (dependent, predecessor, dependent.order, predecessor.order)
                 if dependent.order < predecessor.order and key not in self._warned_order_overrides:
                     self._warned_order_overrides.add(key)
-                    self._context.diagnostics.emit(
-                        "simplhdl.order_override",
-                        message=f"File order override places '{dependent}' before dependency '{predecessor}'",
-                        locations=[
-                            DiagnosticLocation(
-                                model_object=_Reference(self, file),
-                                source_location=getattr(file, "_source_location", None),
-                            )
-                            for file in (dependent, predecessor)
-                        ]
-                        + self._fileset_dependency_locations(((dependent, predecessor),)),
+                    diagnostics.append(
+                        self._context.diagnostics.emit(
+                            "simplhdl.order_override",
+                            message=f"File order override places '{dependent}' before dependency '{predecessor}'",
+                            locations=[
+                                DiagnosticLocation(
+                                    model_object=_Reference(self, file),
+                                    source_location=getattr(file, "_source_location", None),
+                                )
+                                for file in (dependent, predecessor)
+                            ]
+                            + self._fileset_dependency_locations(((dependent, predecessor),)),
+                        )
                     )
-            self._warn_compilation_overrides()
+            diagnostics.extend(self._warn_compilation_overrides())
         except ProjectError as exc:
-            locations = []
-            if isinstance(exc, ProjectCycleError):
-                for obj in exc.objects:
-                    if isinstance(obj, CoreFileset):
-                        locations.append(
-                            DiagnosticLocation(
-                                model_object=_Fileset(self, obj),
-                                source_location=getattr(obj, "_source_location", None),
-                            )
-                        )
-                    elif isinstance(obj, File):
-                        locations.append(
-                            DiagnosticLocation(
-                                model_object=_Reference(self, obj),
-                                source_location=getattr(obj, "_source_location", None),
-                            )
-                        )
-                if exc.objects and isinstance(exc.objects[0], CoreFileset):
-                    cycle = (*exc.objects, exc.objects[0])
-                    graph = self._core.defaultDesign._filesets
-                    for first, second in zip(cycle, cycle[1:]):
-                        for location in graph[first][second].get("source_locations", ()):
-                            locations.append(DiagnosticLocation(source_location=location))
-                elif exc.objects and isinstance(exc.objects[0], File):
-                    cycle = (*exc.objects, exc.objects[0])
-                    locations.extend(self._fileset_dependency_locations(zip(cycle, cycle[1:])))
-            self._context.diagnostics.emit("simplhdl.model_validation", message=str(exc), locations=locations)
-        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+            diagnostics.append(
+                self._context.diagnostics.emit(
+                    "simplhdl.model_validation", message=str(exc), locations=self._validation_locations(exc)
+                )
+            )
+        return self._validation_result(diagnostics)
 
     def check_healthy(self):
+        self._context.check_diagnostics()
         if self._failed:
-            self._context.check_diagnostics()
             raise ProjectError("A v1 project edit failed; the run cannot continue")
 
+    @_stable_read
     def filesets(self):
         return tuple(_Fileset(self, item) for item in self._core.defaultDesign.filesets(order=FilesetOrder.HIERARCHY))
 
+    @_stable_read
     def ordering(self, files):
         files = tuple(files)
         selected = {self._active_reference(reference): reference for reference in files}
@@ -775,6 +940,7 @@ class ProjectView(Project):
                         result.append((first, second))
         return tuple(result)
 
+    @_stable_read
     def _references_for_core_selection(self, files):
         """Adapt a temporary legacy selector to public active model references."""
         selected = set(files)
@@ -784,6 +950,7 @@ class ProjectView(Project):
         """Adapt a core File for temporary inspection serialization."""
         return _Reference(self, file)
 
+    @_stable_read
     def _core_files_for_inspection(self, references):
         """Adapt active public references for temporary core inspection selection."""
         files = []
@@ -823,6 +990,7 @@ class ProjectView(Project):
             )
         return result, False
 
+    @_stable_read
     def files(self, *, view="active", usage=None, file_type=None, library=None, generated=None, order="compile"):
         if view not in {"active", "source"} or order not in {"compile", "hierarchy"}:
             raise NotImplementedError("This v1 file query is not implemented")
@@ -910,11 +1078,12 @@ class ProjectView(Project):
         file._path = path
         File._cache[path.resolve()] = file
 
+    @_stable_read
     def validate_compile_plan(self, files):
         files = tuple(files)
         positions = {self._active_reference(reference): index for index, reference in enumerate(files)}
         _, groups = self._compilation_graph()
-        start = len(self._context.diagnostics.diagnostics)
+        diagnostics = []
         for file in positions:
             for declaration in groups.get(file, (file,)):
                 for predecessor in getattr(declaration, "_v1_required_after", ()):
@@ -929,15 +1098,17 @@ class ProjectView(Project):
                         message = f"Compile plan places '{file}' before required predecessor '{predecessor}'"
                     else:
                         continue
-                    self._context.diagnostics.emit(
-                        "simplhdl.model_validation",
-                        message=message,
-                        locations=[
-                            DiagnosticLocation(model_object=_Reference(self, declaration)),
-                            DiagnosticLocation(model_object=_Reference(self, predecessor)),
-                        ],
+                    diagnostics.append(
+                        self._context.diagnostics.emit(
+                            "simplhdl.model_validation",
+                            message=message,
+                            locations=[
+                                DiagnosticLocation(model_object=_Reference(self, declaration)),
+                                DiagnosticLocation(model_object=_Reference(self, predecessor)),
+                            ],
+                        )
                     )
-        return ValidationResult(self._context.diagnostics.diagnostics[start:])
+        return self._validation_result(diagnostics)
 
     def add_generated_file(
         self,
@@ -1017,7 +1188,7 @@ class ProjectView(Project):
             graph = fileset._fileset._files
             incoming = list(graph.in_edges(anchor, data=True))
             graph.add_node(file)
-            file._parent = fileset._fileset
+            file.parent = fileset._fileset
             if order is None:
                 file.order = anchor.order
             for predecessor, _, data in incoming:

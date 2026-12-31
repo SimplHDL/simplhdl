@@ -93,15 +93,12 @@ class Simplhdl:
             self.context.check_diagnostics()
             self.project_view.check_healthy()
         else:
-            fileset = parser.parse(spec_path, project, self.args)
-            project.defaultDesign.add_fileset(fileset)
-        if isinstance(parser, V1Parser):
-            if not self.project_view.validated_edits:
-                self.project_view.validate()
-                self.context.check_diagnostics()
-        else:
-            project.elaborate()
-            project.validate()
+            with self.project_view.legacy_execution():
+                fileset = parser.parse(spec_path, project, self.args)
+                self.project_view.check_healthy()
+                project.defaultDesign.add_fileset(fileset)
+        self.project_view.validate()
+        self.context.check_diagnostics()
         return project
 
     def run(self):
@@ -149,7 +146,9 @@ class Simplhdl:
             if attach_model is not None:
                 attach_model(self.project_view)
             self.run_generators(flow)
-            flow.run()
+            with self.project_view.legacy_execution():
+                flow.run()
+            self.project_view.check_healthy()
 
         except nx.NetworkXUnfeasible:
             project.defaultDesign.validate()
@@ -173,7 +172,13 @@ class Simplhdl:
                 target_args = parse_arguments([target], context=self.context)
             except SystemExit as exc:
                 raise FlowError(f"Cannot inspect flow '{target}' without required options") from exc
-            names = ("projectspec", "outputdir", "verbose", "diagnostic_severity")
+            names = (
+                "projectspec",
+                "outputdir",
+                "verbose",
+                "diagnostic_severity",
+                "validate_after_each_generator",
+            )
             for name in names:
                 setattr(target_args, name, getattr(self.args, name))
             target_args._simplhdl_explicit.update(self.args._simplhdl_explicit.intersection(names))
@@ -240,7 +245,13 @@ class Simplhdl:
             flow_args = self.args.flow_args
             if flow_args and flow_args[0] == "--":
                 flow_args = flow_args[1:]
-            global_names = ("projectspec", "outputdir", "verbose", "diagnostic_severity")
+            global_names = (
+                "projectspec",
+                "outputdir",
+                "verbose",
+                "diagnostic_severity",
+                "validate_after_each_generator",
+            )
             namespace = Namespace(**{name: getattr(self.args, name) for name in global_names})
             args = parse_arguments([target.flow, *target.args, *flow_args], namespace=namespace, context=self.context)
             for name in global_names:
@@ -254,6 +265,10 @@ class Simplhdl:
             self.run_prepared_flow(project, builddir)
 
     def run_generators(self, flow, generators=None):
+        with self.project_view.generation(debug=getattr(self.args, "validate_after_each_generator", False)):
+            self._run_generators(flow, generators)
+
+    def _run_generators(self, flow, generators=None):
         if generators is None:
             generators = GeneratorFactory.get_generators(flow.args, flow.project, flow.builddir, context=self.context)
         for generator in generators:
@@ -265,28 +280,27 @@ class Simplhdl:
                 )
                 self.run_v1_generator(generator, info)
                 continue
-            if generator.supported_file_types is not None and not generator.get_files(flow):
-                continue
-            generator.run(flow)
-            try:
-                flow.project.elaborate()
-                flow.project.validate()
-            except ProjectError as exc:
-                raise GeneratorError(exc) from exc
-        flow.project.elaborate()
+            with self.project_view.legacy_execution():
+                if generator.supported_file_types is not None and not generator.get_files(flow):
+                    continue
+                generator.run(flow)
+                try:
+                    self.project_view.check_healthy()
+                    self.project_view.prepare()
+                    self.project_view.check_healthy()
+                    self.project_view.generator_completed()
+                except ProjectError as exc:
+                    raise GeneratorError(exc) from exc
 
     def run_v1_generator(self, generator, info):
         generator_dir = info.build_dir / generator.name
         generator_dir.mkdir(parents=True, exist_ok=True)
-        previous_edits = self.project_view.validated_edits
         config = plugin_config(self.context, "generator", generator.name)
         with plugin_errors(self.context):
             generator.run(self.context, config, self.project_view, info, generator_dir)
         self.context.check_diagnostics()
         self.project_view.check_healthy()
-        if previous_edits == self.project_view.validated_edits:
-            self.project_view.validate()
-            self.context.check_diagnostics()
+        self.project_view.generator_completed()
 
     def describe_v1_flow(self, flow_class, builddir):
         with plugin_errors(self.context):
@@ -365,6 +379,10 @@ class Simplhdl:
         self.project_view.check_healthy()
 
     def run_v1_generators(self, project, builddir, info):
+        with self.project_view.generation(debug=getattr(self.args, "validate_after_each_generator", False)):
+            self._run_v1_generators(project, builddir, info)
+
+    def _run_v1_generators(self, project, builddir, info):
         for generator in GeneratorFactory.get_generators(self.args, project, builddir, context=self.context):
             if isinstance(generator, V1Generator):
                 self.run_v1_generator(generator, info)
@@ -401,7 +419,10 @@ class Simplhdl:
                     tools=tools,
                     usedin=None,
                 )
-                if generator.supported_file_types is None or generator.get_files(legacy_flow):
-                    generator.run(legacy_flow)
-                project.elaborate()
-                project.validate()
+                with self.project_view.legacy_execution():
+                    if generator.supported_file_types is None or generator.get_files(legacy_flow):
+                        generator.run(legacy_flow)
+                    self.project_view.check_healthy()
+                    self.project_view.prepare()
+                    self.project_view.check_healthy()
+                    self.project_view.generator_completed()
