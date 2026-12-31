@@ -176,6 +176,64 @@ def test_toml_sections_reach_each_registered_plugin_hook(tmp_path, monkeypatch):
     ]
 
 
+def test_flow_can_report_unknown_config_keys_through_run_context(tmp_path, monkeypatch, capsys):
+    observed = []
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            pass
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            result = context.options.check_unknown_keys(
+                config, known_keys={"known"}, section_path=("plugins", "flow", "test.with.dot")
+            )
+            observed.append(result)
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append("ran")
+
+    classes = {"parser": TestParser, "test.with.dot": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    spec = tmp_path / "test.spec"
+    spec.write_text("")
+    config = tmp_path / "config.toml"
+    config.write_text('[plugins.flow."test.with.dot"]\nknown = 1\ntypo = 2\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path), "test.with.dot"])
+
+    assert main() is None
+    result, ran = observed
+    assert ran == "ran" and result.can_continue
+    assert len(result.diagnostics) == 1
+    assert result.diagnostics[0].severity == "warning"
+    assert "'test.with.dot'" in result.diagnostics[0].message and "typo" in result.diagnostics[0].message
+    assert capsys.readouterr().err.count("simplhdl.unknown_config_key") == 1
+
+
+def test_unknown_config_key_severity_and_result_reflect_run_state():
+    context = RunContext(severity_overrides={"simplhdl.unknown_config_key": "error"})
+    result = context.options.check_unknown_keys(
+        {"known": {"nested_typo": True}, "typo": False}, known_keys={"known"}, section_path=("section",)
+    )
+    assert not result.can_continue
+    assert len(result.diagnostics) == 1
+    assert result.diagnostics[0].severity == "error"
+    assert "'section'.'typo'" in result.diagnostics[0].message
+    assert tuple(context.diagnostics.diagnostics) == tuple(result.diagnostics)
+
+    later = context.options.check_unknown_keys({"known": 1}, known_keys={"known"})
+    assert not later.can_continue and not later.diagnostics
+
+
 def test_argparse_actions_report_explicit_final_values(tmp_path, monkeypatch):
     observed = []
 

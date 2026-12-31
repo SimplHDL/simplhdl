@@ -1,7 +1,7 @@
 # Plugin API v1
 
-> **Draft: incomplete and unreleased.** Only a small lifecycle slice is implemented; most examples below cannot run.
-> Names and signatures may change before release. For the existing interface, see
+> **Draft and unreleased.** The lifecycle and shared Project Model are implemented, but the examples are illustrative
+> and provisional details may change before release. For the legacy interface, see
 > [Plugins](plugins.md). Open design questions are recorded in the [API v1 design notes](design/plugin-api-v1.md).
 
 This page is a design guide for review. The [draft API reference](reference/plugin-api-v1.md) is generated from the
@@ -23,7 +23,7 @@ maintains its structural consistency; plugins do not need to access its graph im
 including project attribute changes, must occur inside `project.edit()`; the core rejects mutations outside it.
 Read-only queries do not require an edit block.
 
-The examples use the proposed versioned import path:
+The examples use the versioned import path:
 
 ```python
 from simplhdl.api.v1 import FileReference, Project
@@ -119,14 +119,14 @@ does not establish a dependency. Core configuration maps generator names to nume
 generators retain their declared defaults. For example:
 
 ```toml
-[core.generators.priority]
+[generator.priority]
 jinja2 = 100
 quartus_generator = 50
 vivado_generator = 50
 ```
 
-This syntax is a draft and is not supported by the current release. Equal configured priorities can run in parallel when
-enabled.
+This syntax is implemented provisionally and may change before release. Equal configured priorities can run in parallel
+when enabled.
 
 The core provides each generator with its own default directory under the flow build directory and also makes the shared
 flow directory available. The proposed layout uses `generators/<registered-generator-name>/` beneath the flow build
@@ -146,9 +146,9 @@ flow-specific arguments using the supplied standard `argparse` parser. This diff
 `parse_args(subparsers)` creates the subcommand itself; see [Flow plugins](plugins.md#flow-plugins-flowbase).
 
 The draft `describe()` hook reports the purposes and tools for generators before they run. For an actual Flow
-invocation, the optional `preflight()` hook runs after `describe()` and before any Generator is constructed. Inspection
-uses `describe()` but does not invoke `preflight()`, even when it requests generation. The same flow instance then
-receives `run()` after generation, with the description and current Project Model:
+invocation, the provisional optional `preflight()` hook runs after `describe()` and before any Generator is constructed.
+Inspection uses `describe()` but does not invoke `preflight()`, even when it requests generation. The same flow instance
+then receives `run()` after generation, with the description and current Project Model:
 
 ```python
 from simplhdl.api.v1 import Flow, FlowInfo
@@ -174,8 +174,8 @@ class MyFlow(Flow):
 
 The parsed `argparse.Namespace`, including parser defaults, is available through `context.cli.args`. When combining
 settings from the CLI, environment, and configuration, use `context.cli.explicit()` so a parser default is not mistaken
-for a user-supplied CLI value. This example shows proposed hooks, not an implemented interface. Category and tool
-identifiers, exact signatures, and how non-CLI runs supply a namespace remain under review.
+for a user-supplied CLI value. Category and tool identifiers, exact signatures, and how non-CLI runs supply a namespace
+remain under review.
 
 ## Configuration
 
@@ -302,9 +302,10 @@ if not result.can_continue:
     ...
 ```
 
-Unknown keys are warnings by default; user severity configuration still applies. The helper checks only the supplied
-section; plugins call it separately for nested sections. An optional `section_path` identifies the full TOML key in
-diagnostics. Keeping path segments separate also permits TOML keys that contain dots.
+Unknown keys produce `simplhdl.unknown_config_key` warnings by default; user severity configuration still applies. The
+identifier remains provisional. The helper checks only the supplied section; plugins call it separately for nested
+sections. An optional `section_path` identifies the full TOML key in diagnostics. Keeping path segments separate also
+permits TOML keys that contain dots.
 
 Resolution stops at the first valid candidate. Lower-priority values, including the plugin default, are not validated
 unless fallback reaches them; plugin tests should exercise defaults directly.
@@ -364,11 +365,11 @@ groups. A listed parser that is not installed produces a warning by default; sel
 parsers. For example:
 
 ```toml
-[core.parsers]
+[parser]
 priority = ["custom_parser", "simplhdl_parser"]
 ```
 
-This syntax is a draft and is not supported by the current release.
+This syntax is implemented provisionally and may change before release. `SIMPLHDL_PARSER` also supplies an override.
 
 ```python
 from pathlib import Path
@@ -393,8 +394,7 @@ def populate_project(project: Project, project_dir: Path) -> None:
 ```
 
 An individual file reference can override its fileset's default library. The Project Model also represents project
-configuration such as defines, parameters, generics, plusargs, and targets; the operations for editing these values are
-not yet specified.
+configuration such as defines, parameters, generics, plusargs, and targets. Their detailed interfaces remain provisional.
 
 ### Shared filesets and duplicate files
 
@@ -465,7 +465,7 @@ def simulation_vhdl_files(project: Project):
     return project.files(
         view="active",
         usage="simulation",
-        file_type="vhdl",
+        file_type="vhdlfile",
         order="compile",
     )
 ```
@@ -661,13 +661,13 @@ with project.edit():
         path=package_path,
         inputs=[rdl_source],
         fileset=rdl_source.fileset,
-        file_type="vhdl",
+        file_type="vhdlfile",
     )
     module = project.add_generated_file(
         path=module_path,
         inputs=[rdl_source],
         fileset=rdl_source.fileset,
-        file_type="vhdl",
+        file_type="vhdlfile",
         after=[package_file],
     )
 ```
@@ -703,13 +703,11 @@ properties and defaults and can override those defaults. The property-declaratio
 from multiple parents remain under review. This example shows a proposed registration operation:
 
 ```python
-from collections.abc import Mapping
-
-from simplhdl.api.v1 import FileType, RunContext
+from simplhdl.api.v1 import FileType, FileTypeRegistry
 
 
-def register_file_types(context: RunContext, config: Mapping[str, object]) -> None:
-    context.file_types.register(FileType("vivado.xci"), extensions=(".xci",))
+def register_file_types(registry: FileTypeRegistry) -> None:
+    registry.register(FileType("example.xci"), extensions=(".xci",))
 ```
 
 Users can configure the effective mappings instead of accepting every default. An explicit user mapping can resolve
@@ -894,3 +892,24 @@ context; its membership is a snapshot, and current paths are read from the share
 `project.libraries` provides read-only `LibraryInfo` values with each library's `name`, `path`, and `external` flag.
 Flows can inspect external-library paths without accessing core objects. This query does not define whether precompiled
 dependencies satisfy compile-plan constraints; that remains a separate open design question.
+
+## Release preparation (not a release)
+
+- Review the remaining provisional interfaces before promising compatibility: `Flow.preflight()` and root-specification
+  access, library metadata and inspection hints, output ownership, Target default selection, generated-IP dependency
+  semantics, and configuration and directory syntax. The selected root specification is not a complete list of inputs.
+- Audit the generated reference and examples against the final public docstrings and repeat the public contract,
+  fake-tool, optional MCP and SDK-absent tests, supported Python checks, and strict documentation build on the release
+  candidate. Real vendor-tool interoperability requires separate verification.
+- Document the migration and packaging constraints for third-party plugins, review remaining temporary legacy bridges,
+  and announce that API v1 is supported through SimplHDL 2.x over one shared Project Model. The unversioned 0.14
+  interface has no permanent compatibility promise.
+- Decide the release version and release notes, update draft labels only when releasing, then follow the project's
+  normal release and publication process. This checklist does not authorize or perform any of those actions.
+
+Bundled encryption execution and complete Flow inspection include selected HDL references for both simulation and
+implementation. Source/output preflight checks known paths but cannot guarantee safety against concurrent filesystem
+changes and are not a sandbox or central artifact registry. Vivado MCP log reads require the specific `log_file`
+returned by `run_flow`, are scoped to the current server session's 32 most recent records, and need POSIX descriptor
+support; overlapping Vivado runs need separate output roots. Expired, restarted, or replaced log paths cannot be
+verified, and a reused vendor log is not attributed to a run.

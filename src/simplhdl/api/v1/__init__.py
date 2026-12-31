@@ -1,8 +1,9 @@
 """Draft plugin API v1.
 
-This module describes a proposed interface under incremental implementation. The lifecycle, diagnostics, managed
-project settings, and provisional file-type operations are connected; other operations may still raise
-NotImplementedError. Names and signatures can change before API v1 is released.
+The lifecycle and shared Project Model are implemented, but this API is unreleased and its provisional details may
+change. The core supplies concrete Project, Fileset, FileReference, and EditSession instances; their public classes
+describe the interface and are not intended for direct construction. Plugin authors implement the required Parser,
+Generator, and Flow hooks.
 Plugins select an API version through their imports and declare compatible SimplHDL
 package versions in their own packaging metadata. Supported version adapters present a common internal interface; a
 separate plugin API-version field is not required.
@@ -319,8 +320,9 @@ class OptionResolver:
         """Check a plugin configuration section for unrecognized keys.
 
         Plugins opt in by calling this operation and supplying their supported keys. Unknown keys produce diagnostics
-        that are warnings by default; configured severity overrides still apply. The result indicates whether execution
-        can continue. The operation checks only the supplied section; a plugin calls it separately for nested sections.
+        that are warnings by default; configured severity overrides still apply. The result contains this check's
+        diagnostics and indicates whether execution can continue, including earlier failures in this scope. It checks
+        only the supplied section; a plugin calls it separately for nested sections.
         A section path can identify the table in diagnostics; keeping path segments separate permits TOML keys that
         contain dots. Diagnostic identifiers are still under review.
 
@@ -332,7 +334,14 @@ class OptionResolver:
         Returns:
             Diagnostics and whether the plugin can continue after the check.
         """
-        raise NotImplementedError("Draft plugin API v1 is not implemented")
+        diagnostics = []
+        for key in config:
+            if key not in known_keys:
+                path = ".".join(repr(part) for part in (*section_path, key))
+                diagnostics.append(
+                    self.reporter.emit("simplhdl.unknown_config_key", message=f"Unknown configuration key {path}")
+                )
+        return ValidationResult(diagnostics, can_continue=not self.reporter.failed)
 
 
 class SourceLocation:
@@ -585,6 +594,7 @@ class DiagnosticRegistry:
             "simplhdl.unmatched_severity_override": "warning",
             "simplhdl.invalid_cli_option": "error",
             "simplhdl.invalid_config_option": "warning",
+            "simplhdl.unknown_config_key": "warning",
             "simplhdl.missing_required_option": "fatal",
             "simplhdl.invalid_plugin_config": "fatal",
             "simplhdl.file_type_mapping_conflict": "error",
@@ -650,8 +660,8 @@ class RunContext:
         diagnostic_registry: Core-managed diagnostic registry for plugin registration.
         file_types: Core-managed file-type registry for plugin registration and discovery.
         options: Optional helper for resolving plugin configuration options.
-        specification_path: Selected root project specification, or None before Parser selection. It does not list
-            files subsequently read by the Parser.
+        specification_path: Provisional selected root project specification, or None before Parser selection. It does
+            not list files subsequently read by the Parser.
     """
 
     cli: CliArguments
@@ -840,7 +850,7 @@ class Fileset:
     during traversal, even when multiple filesets depend on it. A dependency cycle is a validation error. Separately
     declaring the same file with equivalent properties in one or more filesets is a structural issue; validation warns
     by default, and users may promote that warning to an error. Reuse a shared fileset instead of repeating declarations
-    across filesets. Instances are created by the project model. The core will provide lookup for reuse by an optional
+    across filesets. Instances are created by the project model. The core provides lookup for reuse by an optional
     parser-supplied source identifier. That identifier can include context such as the effective library, allowing one
     specification to produce distinct filesets in different contexts. Reusing one identifier for incompatible fileset
     configurations is an error; the core must not silently reuse one of them. The detailed compatibility rules are
@@ -1875,14 +1885,14 @@ class Flow:
     the scope-neutral ``register_diagnostics(registry)`` hook. The MCP SDK is optional, and unexpected hook exceptions
     fail server startup with the cause retained. Existing extension integration remains provisional.
     Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is
-    provisional and only partially implemented.
+    provisional. Subclasses implement the required describe and run hooks.
     """
 
     @classmethod
     def add_arguments(cls, parser: ArgumentParser) -> None:
         """Optionally declare flow-specific arguments on the parser created by the core.
 
-        The implemented base hook will add no arguments. Use standard argparse operations; the core owns creation of
+        The base hook adds no arguments. Use standard argparse operations; the core owns creation of
         the subcommand and its registered name.
 
         Args:
@@ -1922,10 +1932,11 @@ class Flow:
     ) -> None:
         """Optionally check a Flow execution before the core constructs any Generator.
 
-        The core calls this hook after describe and before generation for an actual Flow invocation. It does not call
-        this hook for inspection, including inspection that requests generation. A failure prevents Generator and Flow
-        execution. This is a plugin-defined check, not a filesystem sandbox or a concurrency guarantee. Model edits, if
-        needed, follow the normal project.edit() rules; plugin-managed workers must finish before the hook returns.
+        This hook is provisional. The core calls it after describe and before generation for an actual Flow invocation.
+        It does not call this hook for inspection, including inspection that requests generation. A failure prevents
+        Generator and Flow execution. This is a plugin-defined check, not a filesystem sandbox or a concurrency
+        guarantee. Model edits, if needed, follow the normal project.edit() rules; plugin-managed workers must finish
+        before the hook returns.
 
         Args:
             context: Run-scoped context provided by the core.

@@ -1,8 +1,8 @@
 # Plugin API v1 reference
 
-> **Draft: incomplete and unreleased.** Only a small lifecycle slice is connected to the plugin system; most of this
-> reference describes unimplemented operations. Names and signatures may change before release. For the existing
-> plugin interface, see [Plugins](../plugins.md).
+> **Draft and unreleased.** The lifecycle and shared Project Model are implemented, but provisional names and
+> behavior may change before release. Core-supplied model interfaces are not directly constructed by plugins. For the
+> legacy interface, see [Plugins](../plugins.md).
 
 For examples, lifecycle, diagnostics, and unresolved design questions, see the
 [API v1 design guide](../plugin-api-v1.md).
@@ -27,6 +27,8 @@ For examples, lifecycle, diagnostics, and unresolved design questions, see the
 
 ::: simplhdl.api.v1.FileType
 
+::: simplhdl.api.v1.FileProperty
+
 ::: simplhdl.api.v1.FileTypeRegistry
 
 ::: simplhdl.api.v1.ValidationResult
@@ -34,6 +36,8 @@ For examples, lifecycle, diagnostics, and unresolved design questions, see the
 ::: simplhdl.api.v1.EditSession
 
 ::: simplhdl.api.v1.Diagnostic
+
+::: simplhdl.api.v1.DiagnosticFailure
 
 ::: simplhdl.api.v1.DiagnosticLocation
 

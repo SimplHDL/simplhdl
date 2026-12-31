@@ -1,9 +1,10 @@
 # Plugin API v1 — draft for review
 
 !!! warning "Design draft"
-    This document describes a proposed interface, not the current SimplHDL API. Its names, signatures, and unresolved
-    details may change during review. It does not establish a compatibility guarantee until API v1 is implemented,
-    tested, and released. For the current plugin interface, see [Plugins](../plugins.md).
+    This document preserves the design discussion and illustrative sketches. Implementation has progressed since it was
+    written; consult the [draft guide](../plugin-api-v1.md) and [reference](../reference/plugin-api-v1.md) for the
+    current interface. Provisional details may change, and no compatibility guarantee is established until API v1 is
+    released.
 
 ## Purpose and scope
 
