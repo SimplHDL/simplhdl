@@ -159,6 +159,91 @@ def test_source_symlink_into_generator_directory_is_rejected(tmp_path, monkeypat
     assert actual.read_text() == "original"
 
 
+@pytest.mark.parametrize("alias_target", ["generator", "ancestor"])
+def test_source_parent_symlink_into_generator_directory_is_rejected(tmp_path, monkeypatch, alias_target):
+    generator_dir = tmp_path / "build/test/alpha"
+    generator_dir.mkdir(parents=True)
+    actual = generator_dir / "input.sv"
+    actual.write_text("original")
+    source_dir = tmp_path / "input-dir"
+    source_dir.symlink_to(
+        generator_dir if alias_target == "generator" else generator_dir.parent, target_is_directory=True
+    )
+    declared = source_dir / ("input.sv" if alias_target == "generator" else "alpha/input.sv")
+    calls = []
+
+    class InputParser(EmptyParser):
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared)
+
+    class Writer(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            calls.append("run")
+            (generator_dir / "input.sv").write_text("overwritten")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": InputParser, "alpha": Writer, "test": TestFlow})
+    assert main() == 1
+    assert calls == []
+    assert actual.read_text() == "original"
+
+
+def test_source_intermediate_symlink_inside_generator_directory_is_rejected(tmp_path, monkeypatch):
+    generator_dir = tmp_path / "build/test/alpha"
+    nested = generator_dir / "nested"
+    nested.mkdir(parents=True)
+    actual = nested / "input.sv"
+    actual.write_text("original")
+    (generator_dir / "alias").symlink_to(nested, target_is_directory=True)
+    calls = []
+
+    class InputParser(EmptyParser):
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(generator_dir / "alias/input.sv")
+
+    class Writer(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            calls.append("run")
+            (generator_dir / "nested/input.sv").write_text("overwritten")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": InputParser, "alpha": Writer, "test": TestFlow})
+    assert main() == 1
+    assert calls == []
+    assert actual.read_text() == "original"
+
+
+@pytest.mark.parametrize("source_spelling", ["symlink-root", "resolved-root"])
+def test_direct_source_with_symlinked_output_root_is_allowed(tmp_path, monkeypatch, source_spelling):
+    actual_root = tmp_path / "actual"
+    actual_root.mkdir()
+    output_root = tmp_path / "build"
+    output_root.symlink_to(actual_root, target_is_directory=True)
+    nested = actual_root / "test/alpha/nested"
+    nested.mkdir(parents=True)
+    actual = nested / "input.sv"
+    actual.write_text("original")
+    declared = (output_root / "test/alpha/nested/input.sv") if source_spelling == "symlink-root" else actual
+    calls = []
+
+    class InputParser(EmptyParser):
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared)
+                project.add_fileset("search").add_file(output_root)
+
+    class Writer(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            calls.append("run")
+            (generator_dir / "output.sv").write_text("generated")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": InputParser, "alpha": Writer, "test": TestFlow})
+    assert main() is None
+    assert calls == ["run"]
+    assert actual.read_text() == "original"
+    assert (actual_root / "test/alpha/output.sv").read_text() == "generated"
+
+
 def test_symlinked_output_root_inside_search_directory_is_allowed(tmp_path, monkeypatch):
     actual = tmp_path / "actual"
     actual.mkdir()

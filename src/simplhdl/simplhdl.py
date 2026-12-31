@@ -48,6 +48,23 @@ def _preflight_generator_directories(builddir, names, project, *, include_active
     def contains(directory, path):
         return any(same_path(directory, ancestor) for ancestor in (path, *path.parents))
 
+    def direct_parent(directory, source):
+        # Either spelling of the user's output root is legitimate; links below
+        # the Generator directory are still aliases rather than direct paths.
+        for base in (directory, directory.resolve()):
+            try:
+                relative = source.parent.relative_to(base)
+            except ValueError:
+                continue
+            current = base
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    break
+            else:
+                return True
+        return False
+
     for index, (name, directory) in enumerate(directories):
         if (directory.exists() or directory.is_symlink()) and not directory.is_dir():
             raise GeneratorError(f"Generator directory '{directory}' is not an existing directory")
@@ -73,7 +90,8 @@ def _preflight_generator_directories(builddir, names, project, *, include_active
                 for ancestor in (source_parent, *source_parent.parents)
             )
             if same_path(directory, source) or (
-                (redirected or filesystem_alias or source.is_symlink()) and contains(directory, source_parent)
+                (redirected or filesystem_alias or source.is_symlink() or not direct_parent(directory, source))
+                and contains(directory, source_parent)
             ):
                 raise GeneratorError(f"Generator directory '{directory}' aliases declared source '{source}'")
 
