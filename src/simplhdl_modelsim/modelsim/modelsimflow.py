@@ -2,21 +2,38 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import shutil
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from jinja2 import Template
+from jinja2 import Environment, FileSystemLoader, Template
 
 from simplhdl import Fileset, Project
+from simplhdl._compat import resources_files
 from simplhdl.plugin import FlowTools, SimulationFlow
+from simplhdl.plugin.flow import FlowError
+from simplhdl.plugin.siemens_cocotb import SiemensCocotb
+from simplhdl.plugin.siemens_simulation import preflight_outputs
+from simplhdl.plugin.simulationflow_v1 import SimulationFlowV1
 from simplhdl.project.files import ModelsimIniFile
-from simplhdl.utils import escape, sh
+from simplhdl.utils import escape, generate_from_template, same_path, sh
 
 from ..resources.templates import modelsim as modelsimtemplates
 
 logger = logging.getLogger(__name__)
+
+
+def _make_path(path):
+    return (
+        str(path).replace("\\", "\\\\").replace("$", "$$").replace("#", "\\#").replace(" ", "\\ ").replace(":", "\\:")
+    )
+
+
+def _make_shell(value):
+    return shlex.quote(str(value)).replace("$", "$$")
 
 
 class Flag(list):
@@ -25,7 +42,7 @@ class Flag(list):
             self.append(item)
 
 
-class ModelSimFlow(SimulationFlow):
+class _LegacyInspection(SimulationFlow):
     supported_file_types = (*SimulationFlow.supported_file_types, ModelsimIniFile)
 
     @classmethod
@@ -298,3 +315,122 @@ class ModelSimFlow(SimulationFlow):
                 "prepend Modelsim to the PATH environment variable."
             )
             os.environ["PATH"] = f"{vsim.parent}:{os.environ['PATH']}"
+
+
+class ModelSimFlow(SimulationFlowV1, _LegacyInspection):
+    """ModelSim simulation using the shared v1 model."""
+
+    tools = frozenset({"modelsim"})
+
+    def __new__(cls, *args):
+        if args:
+            return _LegacyInspection(*args)
+        return super().__new__(cls)
+
+    def __init__(self):
+        pass
+
+    @classmethod
+    def add_arguments(cls, parser):
+        class Subparsers:
+            def add_parser(self, *args, **kwargs):
+                return parser
+
+        _LegacyInspection.parse_args(Subparsers())
+
+    def run(self, context, config, project, info):
+        self.prepare(context, project, info)
+        self.args.seed = self.seed
+        if any(shutil.which(tool) is None for tool in ("vlog", "vsim", "vcom", "vlib", "vmap")):
+            raise FlowError("ModelSim is not setup correctly")
+        files = self.compile_plan("verilogfile", "systemverilogfile", "vhdlfile")
+        self.cocotb = SiemensCocotb(self, files)
+        self.libraries = list(project.libraries)
+        known_libraries = {library.name for library in self.libraries}
+        for file in files:
+            name = file.library or "work"
+            if name not in known_libraries:
+                self.libraries.append(SimpleNamespace(name=name, path=name, external=False))
+                known_libraries.add(name)
+        ini = [file for file in self.files if self.is_type(file, "modelsiminifile")]
+        outputs = [self.builddir / name for name in ("Makefile", "modelsim.tcl", "run.do")]
+        if ini and not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+            outputs.append(self.builddir / ini[-1].path.name)
+        if self.args.step != "generate" and files:
+            outputs.extend(self.builddir / f".simplhdl-lib-{index}" for index in range(len(self.libraries)))
+            outputs.extend(self.builddir / f".simplhdl-compile-{index}" for index in range(len(files)))
+        if self.args.step not in ("generate", "compile"):
+            outputs.append(self.builddir / "simvopt")
+        preflight_outputs(self, outputs)
+        self.copy_memory_files()
+        globals_ = {
+            "libraries": self.libraries,
+            "files": files,
+            "incdirs": self.include_dirs(),
+            "include_files": [file.path for file in self.files if self.is_type(file, "verilogincludefile")],
+            "is_vhdl": lambda file: self.is_type(file, "vhdlfile"),
+            "is_systemverilog": lambda file: self.is_type(file, "systemverilogfile"),
+            "make_path": _make_path,
+            "shell": _make_shell,
+            "toplevels": " ".join(_make_shell(top) for top in self.cocotb.toplevels),
+            "wavedump": self.args.wavedump,
+            "cocotbtop": self.cocotb_top,
+            "vlog_args": self.vlog_args(),
+            "vcom_args": self.vcom_args(),
+            "vmap_args": self.vmap_args(),
+            "vopt_args": self.vopt_args(),
+            "vsim_args": self.vsim_args(),
+        }
+        env = Environment(loader=FileSystemLoader(resources_files(modelsimtemplates)))
+        generate_from_template(env.get_template("Makefile.v1.j2"), self.builddir / "Makefile", globals_)
+        for name in ("modelsim.tcl.j2", "run.do.j2"):
+            generate_from_template(env.get_template(name), self.builddir, globals_)
+        if ini:
+            if len(ini) > 1:
+                logger.warning("Multiple modelsim.ini files found in project. Only the first file will be used.")
+            if not same_path(ini[-1].path, self.builddir / ini[-1].path.name):
+                shutil.copy(ini[-1].path, self.builddir)
+        execution_env = self.environment()
+        if self.cocotb.enabled:
+            execution_env = self.cocotb.environment(execution_env)
+            execution_env["COCOTB_FLAGS"] = f"-no_autoacc {self.cocotb.args()}"
+        self.run_hooks("pre", execution_env)
+        if self.args.step == "generate":
+            return
+        if self.args.do:
+            command = Path(self.args.do)
+            execution_env["DO_CMD"] = f"-do {command.resolve()}" if command.exists() else f"-do '{self.args.do}'"
+        step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
+        sh(["make", step], cwd=self.builddir, output=True, env=execution_env)
+        if self.args.step == "simulate":
+            self.run_hooks("post", execution_env)
+
+    def run_hooks(self, name, env):
+        for command in self.project.hooks.get(name, ()):
+            sh(command.split(), cwd=self.builddir, output=True, env=env)
+
+    def vlog_args(self):
+        args = Flag()
+        if self.args.verbose == 0:
+            args.add("-quiet")
+        for library in self.libraries:
+            args.add(f"-L {library.name}")
+        for name, value in self.project.defines.items():
+            args.add(f"+define+{name}={escape(value)}")
+        return " ".join(list(args) + [self.args.vlog_args])
+
+    def vopt_args(self):
+        args = Flag()
+        if self.args.verbose == 0:
+            args.add("-quiet")
+        for library in self.libraries:
+            args.add(f"-L {library.name}")
+        if self.args.timescale:
+            args.add(f"-timescale {self.args.timescale}")
+        for name, value in (*self.project.generics.items(), *self.project.parameters.items()):
+            args.add(f"-g{name}={escape(value)}")
+        if self.args.debug:
+            args.extend(("+acc", "-debugdb", "-fsmdebug"))
+        elif self.args.gui or self.args.do or self.args.wavedump or self.cocotb.enabled:
+            args.add("+acc=npr")
+        return " ".join(list(args) + [self.args.vopt_args])

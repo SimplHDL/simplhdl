@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from contextlib import contextmanager
+from copy import deepcopy
 from importlib import metadata
 import logging
 import shlex
@@ -295,7 +296,7 @@ def serialize_project_info(project: Project) -> dict[str, Any]:
                 serializable_args = list(target.args)
                 flow_name = target.flow
             else:
-                target_args = vars(target.args) if target._args is not None else {}
+                target_args = vars(target.args).copy() if target._args is not None else {}
                 serializable_args = {
                     k: str(v) if isinstance(v, Path) else v for k, v in target_args.items() if not callable(v)
                 }
@@ -314,11 +315,11 @@ def serialize_project_info(project: Project) -> dict[str, Any]:
         "build_dir": str(project.buildDir) if project.buildDir else None,
         "default_library": default_lib,
         "toplevels": toplevels,
-        "defines": dict(project.defines),
-        "parameters": dict(project.parameters),
-        "generics": dict(project.generics),
-        "plusargs": dict(project.plusargs),
-        "hooks": {k: list(v) for k, v in project.hooks.items()},
+        "defines": deepcopy(dict(project.defines)),
+        "parameters": deepcopy(dict(project.parameters)),
+        "generics": deepcopy(dict(project.generics)),
+        "plusargs": deepcopy(dict(project.plusargs)),
+        "hooks": {k: list(v) for k, v in deepcopy(dict(project.hooks)).items()},
         "libraries": libraries,
         "targets": targets,
     }

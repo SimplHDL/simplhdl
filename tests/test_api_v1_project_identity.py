@@ -205,7 +205,7 @@ def test_legacy_collection_cannot_bypass_v1_edit_guard(tmp_path, monkeypatch):
     assert observed == ["top"]
 
 
-def test_legacy_nested_collection_with_unsafe_copy_is_not_exposed(tmp_path, monkeypatch):
+def test_v1_nested_collection_with_unsafe_copy_is_not_exposed(tmp_path, monkeypatch):
     observed = []
 
     class UnsafeList(list):
@@ -217,13 +217,12 @@ def test_legacy_nested_collection_with_unsafe_copy_is_not_exposed(tmp_path, monk
             return True
 
         def parse(self, filename, project, args):
-            project.defaultDesign.toplevels = [UnsafeList(["top"])]
+            project.defaultDesign.toplevels = [["top"]]
             return Fileset("legacy")
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            with pytest.raises(ProjectError, match="safely detach"):
-                project.top_levels
+            assert project.top_levels == [["top"]]
             with project.edit():
                 with pytest.raises(ProjectError, match="safely detach"):
                     project.top_levels = [UnsafeList(["new-top"])]

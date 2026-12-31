@@ -1086,6 +1086,26 @@ def test_list_targets_preserves_legacy_default(tmp_path, monkeypatch):
     assert targets_data["targets"]["second"]["default"] is False
 
 
+def test_project_info_serializes_nested_legacy_target_and_setting_values(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    class LegacyParser(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            project.defines["nested"] = {"values": [1, 2]}
+            project.add_target(Target(name="first", args=Namespace(flow="info", paths=["a", "b"]), cwd=tmp_path))
+            return Fileset("legacy")
+
+    ensure_plugins_loaded()
+    monkeypatch.setattr(ParserFactory, "registry", {"legacy": LegacyParser})
+    info = get_project_info(project_dir=str(tmp_path))
+    assert info["defines"]["nested"] == {"values": [1, 2]}
+    assert info["targets"]["first"]["args"]["paths"] == ["a", "b"]
+    json.dumps(info)
+
+
 def test_list_flows_and_plugins():
     flows = list_flows()
     flow_by_name = {f["name"]: f for f in flows}

@@ -1,0 +1,26 @@
+-vlog.options {{vlog_args}} -end
+-vlog.ext=+.vo
+-vcom.options {{vcom_args}} -end
+-vlog.ext=+.vho
+-vopt.options {{vopt_args}} -end
+-vsim.options {{vsim_args}} -end
+{% for arg in qrun_args %}
+{{arg}}
+{% endfor %}
+{% for incdir in incdirs %}
+{{include_arg(incdir)}}
+{% endfor %}
+{% for library in external_libraries %}
+-makelib "{{library.path}}":{{library.name}} -endlib
+-reflib {{library.name}}
+{% endfor %}
+{% for library in libraries %}
+-reflib {{library}}
+{% endfor %}
+{% for library, files in groups %}
+-makelib {{library}}:"{{library}}"
+{% for file in files %}
+	"{{file.path}}"
+{% endfor %}
+-endlib
+{% endfor %}
