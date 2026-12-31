@@ -17,7 +17,10 @@ from simplhdl.project.files import SystemVerilogFile, VhdlFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
 from simplhdl_encrypt.encrypt.encryptflow import EncryptFlow
+from simplhdl_lint.flake8.flake8flow import Flake8Flow
 from simplhdl_lint.lint.lintflow import LintFlow
+from simplhdl_lint.verible.veribleflow import VeribleFlow
+from simplhdl_lint.vsg.vsgflow import VsgFlow
 
 
 def run_flow(tmp_path, monkeypatch, parser, flow_name, flow, args, generator=None, cli_flow=None):
@@ -200,6 +203,468 @@ def test_encrypt_inplace_preserves_source(tmp_path, monkeypatch):
     assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--inplace"]) is None
     assert "-of " + str(tmp_path / "design.vp") in log.read_text()
     assert source.read_text() == "source"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_encrypt_rejects_flattened_source_collision_before_writing(tmp_path, monkeypatch, reverse):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    first, second = tmp_path / "a/x.v", tmp_path / "b/x.v"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_text("first source")
+    second.write_text("second source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                declarations = [(first, "simulation"), (second, "implementation")]
+                for path, usage in reversed(declarations) if reverse else declarations:
+                    fileset.add_file(path, file_type="verilogfile", usage=[usage])
+
+    assert (
+        run_flow(
+            tmp_path,
+            monkeypatch,
+            TestParser,
+            "encrypt",
+            EncryptFlow,
+            ["--no-encrypt", "--outputdir", str(second.parent)],
+        )
+        == 1
+    )
+    assert first.read_text() == "first source"
+    assert second.read_text() == "second source"
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("artifact", ["rules.cfg", "files.json", "rules.yml", "setup.cfg"])
+@pytest.mark.parametrize("fix", [False, True])
+def test_lint_rejects_auxiliary_output_colliding_with_source_before_tools(tmp_path, monkeypatch, artifact, fix):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8", "black"])
+    source = tmp_path / "build/lint" / artifact
+    source.parent.mkdir(parents=True)
+    source.write_text("original source")
+    vhdl = tmp_path / "source.vhd"
+    vhdl.write_text("vhdl source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                fileset.add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, ["--fix"] if fix else []) == 1
+    assert source.read_text() == "original source"
+    assert vhdl.read_text() == "vhdl source"
+    assert not log.exists()
+    assert not ({"rules.cfg", "files.json", "rules.yml", "setup.cfg"} - {artifact}) & {
+        path.name for path in source.parent.iterdir()
+    }
+
+
+def test_encrypt_passes_declared_symlink_path_to_fake_tool(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "actual.sv"
+    source.write_text("source")
+    declared = tmp_path / "declared.sv"
+    declared.symlink_to(source)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared, file_type="systemverilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, []) is None
+    call = log.read_text().splitlines()[0]
+    assert call.startswith(f"encrypt_1735 {declared} --language systemverilog")
+    assert call.endswith(f"-of {tmp_path / 'build/encrypt/declared.svp'}")
+    assert declared.is_symlink() and source.read_text() == "source"
+
+
+def test_encrypt_inplace_uses_declared_alias_directory(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    real_dir, alias_dir = tmp_path / "real", tmp_path / "aliases"
+    real_dir.mkdir()
+    alias_dir.mkdir()
+    source = real_dir / "actual.sv"
+    source.write_text("source")
+    declared = alias_dir / "alias.sv"
+    declared.symlink_to(source)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared, file_type="systemverilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--inplace"]) is None
+    call = log.read_text().splitlines()[0]
+    assert call.startswith(f"encrypt_1735 {declared} --language systemverilog")
+    assert call.endswith(f"-of {alias_dir / 'alias.svp'}")
+    assert source.read_text() == "source" and declared.is_symlink()
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling"])
+@pytest.mark.parametrize("copy", [False, True])
+def test_encrypt_rejects_output_alias_of_other_input(tmp_path, monkeypatch, alias, copy):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+    guard = tmp_path / "other.txt"
+    if alias != "dangling":
+        guard.write_text("protected input")
+    out = tmp_path / "output"
+    out.mkdir()
+    destination = out / ("source.sv" if copy else "source.svp")
+    if alias == "hardlink":
+        os.link(guard, destination)
+    else:
+        destination.symlink_to(guard)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="systemverilogfile")
+                fileset.add_file(guard)
+
+    options = (["--no-encrypt"] if copy else []) + ["--outputdir", str(out)]
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, options) == 1
+    assert source.read_text() == "source"
+    assert (guard.read_text() == "protected input") if alias != "dangling" else not guard.exists()
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling"])
+def test_encrypt_rejects_aliased_destinations_before_tool(tmp_path, monkeypatch, alias):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    first, second = tmp_path / "first.sv", tmp_path / "second.sv"
+    first.write_text("first")
+    second.write_text("second")
+    out = tmp_path / "output"
+    out.mkdir()
+    target = out / "shared"
+    if alias != "dangling":
+        target.write_text("existing output")
+    for destination in (out / "first.svp", out / "second.svp"):
+        if alias == "hardlink":
+            os.link(target, destination)
+        else:
+            destination.symlink_to(target)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(first, file_type="systemverilogfile")
+                fileset.add_file(second, file_type="systemverilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)]) == 1
+    assert first.read_text() == "first" and second.read_text() == "second"
+    assert (target.read_text() == "existing output") if alias != "dangling" else not target.exists()
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_encrypt_copy_to_own_source_is_a_safe_noop(tmp_path, monkeypatch, alias):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+    declared = tmp_path / "declared.sv" if alias else source
+    if alias:
+        declared.symlink_to(source)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(declared, file_type="systemverilogfile")
+
+    assert (
+        run_flow(
+            tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--no-encrypt", "--outputdir", str(tmp_path)]
+        )
+        is None
+    )
+    assert source.read_text() == "source" and not log.exists()
+    if alias:
+        assert declared.is_symlink()
+
+
+def test_encrypt_inplace_cannot_overwrite_another_declared_input(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    source, existing = tmp_path / "source.sv", tmp_path / "source.svp"
+    source.write_text("source")
+    existing.write_text("another input")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="systemverilogfile")
+                fileset.add_file(existing)
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--inplace"]) == 1
+    assert source.read_text() == "source" and existing.read_text() == "another input"
+    assert not log.exists()
+
+
+@pytest.mark.parametrize("artifact", ["rules.cfg", "files.json", "rules.yml", "setup.cfg"])
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling"])
+def test_lint_rejects_auxiliary_alias_of_declared_input(tmp_path, monkeypatch, artifact, alias):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8"])
+    source = tmp_path / "protected.txt"
+    if alias != "dangling":
+        source.write_text("protected source")
+    build = tmp_path / "build/lint"
+    build.mkdir(parents=True)
+    destination = build / artifact
+    if alias == "hardlink":
+        os.link(source, destination)
+    else:
+        destination.symlink_to(source)
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                fileset.add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, []) == 1
+    assert (source.read_text() == "protected source") if alias != "dangling" else not source.exists()
+    assert vhdl.read_text() == "vhdl" and not log.exists()
+
+
+def test_lint_allows_safe_symlinked_build_under_directory_input(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8"])
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "unrelated.txt").write_text("leave intact")
+    (tmp_path / "build").symlink_to(workspace, target_is_directory=True)
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(workspace)
+                fileset.add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, []) is None
+    assert (workspace / "lint/files.json").is_file()
+    assert (workspace / "unrelated.txt").read_text() == "leave intact"
+    assert log.exists()
+
+
+def test_encrypt_allows_safe_symlinked_output_under_directory_input(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
+    workspace = tmp_path / "workspace"
+    output = workspace / "output"
+    output.mkdir(parents=True)
+    (workspace / "unrelated.txt").write_text("leave intact")
+    alias = tmp_path / "output-alias"
+    alias.symlink_to(output, target_is_directory=True)
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(workspace)
+                fileset.add_file(source, file_type="systemverilogfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(alias)]) is None
+    assert f"-of {output / 'source.svp'}" in log.read_text()
+    assert source.read_text() == "source" and (workspace / "unrelated.txt").read_text() == "leave intact"
+
+
+@pytest.mark.parametrize(
+    ("flow_name", "flow", "artifact", "tool"),
+    [
+        ("verible", VeribleFlow, "rules.cfg", "verible-verilog-lint"),
+        ("vsg", VsgFlow, "files.json", "vsg"),
+        ("flake8", Flake8Flow, "setup.cfg", "flake8"),
+    ],
+)
+def test_individual_lint_flow_protects_auxiliary_inputs(tmp_path, monkeypatch, flow_name, flow, artifact, tool):
+    log = fake_tools(tmp_path, monkeypatch, [tool])
+    source = tmp_path / "build" / flow_name / artifact
+    source.parent.mkdir(parents=True)
+    source.write_text("protected source")
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                fileset.add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, flow_name, flow, []) == 1
+    assert source.read_text() == "protected source" and vhdl.read_text() == "vhdl" and not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("artifact", "variable"),
+    [("rules.cfg", "SIMPLHDL_VERIBLE_CONFIG"), ("rules.yml", "SIMPLHDL_VSG_CONFIG")],
+)
+def test_lint_allows_input_at_unused_default_config_path(tmp_path, monkeypatch, artifact, variable):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8"])
+    source = tmp_path / "build/lint" / artifact
+    source.parent.mkdir(parents=True)
+    source.write_text("unrelated source")
+    override = tmp_path / "custom-rules"
+    override.write_text("rules")
+    monkeypatch.setenv(variable, str(override))
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source)
+                fileset.add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, []) is None
+    assert source.read_text() == "unrelated source" and log.exists()
+
+
+def test_lint_protects_manually_selected_files_from_auxiliary_output(tmp_path, monkeypatch):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8"])
+    source = tmp_path / "build/lint/files.json"
+    source.parent.mkdir(parents=True)
+    source.write_text("manual source")
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, ["--files", str(source), str(vhdl)]) == 1
+    assert source.read_text() == "manual source" and not log.exists()
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling"])
+def test_lint_rejects_aliased_auxiliary_destinations(tmp_path, monkeypatch, alias):
+    log = fake_tools(tmp_path, monkeypatch, ["verible-verilog-lint", "vsg", "flake8"])
+    build = tmp_path / "build/lint"
+    build.mkdir(parents=True)
+    target = build / "shared"
+    if alias != "dangling":
+        target.write_text("previous output")
+    for destination in (build / "rules.cfg", build / "rules.yml"):
+        if alias == "hardlink":
+            os.link(target, destination)
+        else:
+            destination.symlink_to(target)
+    vhdl = tmp_path / "input.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(vhdl, file_type="vhdlfile")
+
+    assert run_flow(tmp_path, monkeypatch, TestParser, "lint", LintFlow, []) == 1
+    assert (target.read_text() == "previous output") if alias != "dangling" else not target.exists()
+    assert vhdl.read_text() == "vhdl" and not log.exists()
+
+
+@pytest.mark.parametrize(
+    "flow_name,flow,artifact",
+    [
+        ("lint", LintFlow, "files.json"),
+        ("encrypt", EncryptFlow, "source.svp"),
+    ],
+)
+def test_flows_protect_replaced_original_inputs(tmp_path, monkeypatch, flow_name, flow, artifact):
+    log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735", "verible-verilog-lint", "vsg", "flake8"])
+    source = tmp_path / "source.sv"
+    source.write_text("source")
+    output = tmp_path / ("build/lint" if flow_name == "lint" else "output")
+    output.mkdir(parents=True)
+    original = output / artifact
+    original.write_text("declared original")
+    vhdl = tmp_path / "source.vhd"
+    vhdl.write_text("vhdl")
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                fileset = project.add_fileset("inputs")
+                fileset.add_file(source, file_type="systemverilogfile")
+                fileset.add_file(vhdl, file_type="vhdlfile")
+                fileset.add_file(original)
+
+    class ReplacingGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            ref = next(file for file in project.files() if file.path == original)
+            with project.edit():
+                project.add_generated_file(
+                    generator_dir / "replacement.txt", fileset=ref.fileset, file_type=None, replaces=ref
+                )
+
+    options = [] if flow_name == "lint" else ["--outputdir", str(output)]
+    assert run_flow(tmp_path, monkeypatch, TestParser, flow_name, flow, options, ReplacingGenerator) == 1
+    assert original.read_text() == "declared original" and source.read_text() == "source"
+    assert not log.exists()
 
 
 @pytest.mark.parametrize("mode", ["inspect", "normal", "copy", "inplace"])

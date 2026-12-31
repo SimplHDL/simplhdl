@@ -14,6 +14,7 @@ from jinja2 import Environment, FileSystemLoader
 from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.utils import CalledShError, generate_from_template, sh
 
+from .._safety import preflight_auxiliary_outputs
 from ..resources.templates import flake8 as templates
 
 
@@ -31,6 +32,7 @@ class Flake8Flow(Flow):
 
 
 def run_flake8(args, project, builddir):
+    preflight_auxiliary_outputs(project, args, builddir, {"flake8"})
     builddir.mkdir(parents=True, exist_ok=True)
     files = (
         [Path(f) for f in args.files if Path(f).suffix == ".py"]

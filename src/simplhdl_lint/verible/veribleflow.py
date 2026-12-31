@@ -14,6 +14,7 @@ from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.plugin import FlowError
 from simplhdl.utils import CalledShError, generate_from_template, sh
 
+from .._safety import preflight_auxiliary_outputs
 from ..resources.templates import verible as templates
 
 
@@ -32,6 +33,7 @@ class VeribleFlow(Flow):
 
 
 def run_verible(args, project, builddir, file_types):
+    preflight_auxiliary_outputs(project, args, builddir, {"verible"})
     builddir.mkdir(parents=True, exist_ok=True)
     if args.rules:
         rules = args.rules

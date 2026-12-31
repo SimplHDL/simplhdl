@@ -5,6 +5,7 @@ from pathlib import Path
 
 from simplhdl.api.v1 import Flow, FlowInfo
 
+from .._safety import preflight_auxiliary_outputs
 from ..flake8.flake8flow import run_flake8
 from ..verible.veribleflow import run_verible
 from ..vsg.vsgflow import run_vsg
@@ -28,6 +29,7 @@ class LintFlow(Flow):
 
     def run(self, context, config, project, info):
         args = context.cli.args
+        preflight_auxiliary_outputs(project, args, info.build_dir, {"verible", "vsg", "flake8"})
         verible_args = Namespace(rules=None, files=args.files, fix=args.fix)
         vsg_args = Namespace(rules=None, files=args.files, fix=args.fix, output_format="syntastic")
         failures = False

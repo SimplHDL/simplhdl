@@ -15,6 +15,7 @@ from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.plugin import FlowError
 from simplhdl.utils import CalledShError, generate_from_template, sh
 
+from .._safety import preflight_auxiliary_outputs
 from ..resources.templates import vsg as templates
 
 
@@ -34,6 +35,7 @@ class VsgFlow(Flow):
 
 
 def run_vsg(args, project, builddir):
+    preflight_auxiliary_outputs(project, args, builddir, {"vsg"})
     builddir.mkdir(parents=True, exist_ok=True)
     files = [f.path for f in project.files(file_type="vhdlfile")]
     (builddir / "files.json").write_text(json.dumps({"file_list": [str(f) for f in files]}))

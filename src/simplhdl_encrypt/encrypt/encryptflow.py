@@ -8,7 +8,7 @@ from typing import List
 from simplhdl.api.v1 import Flow, FlowInfo
 from simplhdl.api.v1.inspection import Inspector
 from simplhdl.plugin import FlowError
-from simplhdl.utils import sh
+from simplhdl.utils import same_path, sh
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class EncryptFlow(Flow):
             Inspector(project, protected_outputs=[info.build_dir / "simplhdl.log"]).print_info(info.build_dir)
             return
         outputdir = args.outdir or info.build_dir
-        outputdir.mkdir(parents=True, exist_ok=True)
+        plan = []
         for file, language in _hdl_sources(context, project):
             if args.no_encrypt:
                 dest = outputdir / file.path.name
@@ -73,10 +73,29 @@ class EncryptFlow(Flow):
                 dest = file.path.with_suffix(f"{file.path.suffix}p")
             else:
                 dest = (outputdir / file.path.name).with_suffix(f"{file.path.suffix}p")
-            if args.no_encrypt or not file.properties.get("encrypt", True):
-                shutil.copyfile(file.path.resolve(), dest.resolve())
+            copy = args.no_encrypt or not file.properties.get("encrypt", True)
+            plan.append((file.path, dest, language, copy))
+
+        inputs = [file.path for view in ("source", "active") for file in project.files(view=view)]
+        destinations = []
+        for source, dest, _, copy in plan:
+            if any(same_path(dest, previous) for previous in destinations):
+                raise FlowError(f"Encryption outputs collide at '{dest}'")
+            destinations.append(dest)
+            if copy and same_path(source, dest):
+                continue
+            if any(same_path(dest, path) for path in inputs):
+                raise FlowError(f"Encryption output '{dest}' would overwrite a project input")
+            if same_path(dest, info.build_dir / "simplhdl.log"):
+                raise FlowError(f"Encryption output '{dest}' would overwrite the Flow log")
+
+        outputdir.mkdir(parents=True, exist_ok=True)
+        for source, dest, language, copy in plan:
+            if copy:
+                if not same_path(source, dest):
+                    shutil.copyfile(source, dest)
             else:
-                encrypt(file.path, dest, language, args.vendors or VENDORS)
+                encrypt(source, dest, language, args.vendors or VENDORS)
 
 
 def encrypt(src: Path, dst: Path, language: str, vendors: List[str]) -> Path:
@@ -84,7 +103,7 @@ def encrypt(src: Path, dst: Path, language: str, vendors: List[str]) -> Path:
     destFile = dst.joinpath(src.name) if dst.is_dir() else dst
     command = [
         "encrypt_1735",
-        str(src.resolve()),
+        str(src.absolute()),
         "--language",
         language,
         "--quartus",
