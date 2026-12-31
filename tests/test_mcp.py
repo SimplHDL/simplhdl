@@ -1067,6 +1067,7 @@ def test_run_info_reports_a_log_from_the_current_source_tree(tmp_path, monkeypat
 
 
 def test_mcp_server_creation_and_third_party_extensions(monkeypatch):
+    ensure_plugins_loaded()
     args = parse_mcp_args(["--transport", "sse"])
     assert args.transport == "sse"
 
@@ -1161,6 +1162,7 @@ def test_mcp_server_creation_and_third_party_extensions(monkeypatch):
 
 def test_missing_mcp_dependency_has_install_message(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "mcp", None)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
     assert main([]) == 1
     assert 'MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"' in capsys.readouterr().err
 
@@ -1187,6 +1189,7 @@ def test_real_mcp_stdio_session(tmp_path, monkeypatch):
             command=sys.executable,
             args=["-c", "from simplhdl_mcp.server import main; raise SystemExit(main())"],
             cwd=str(tmp_path),
+            env={"PYTHONPATH": str(REPO_ROOT / "src")},
         )
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -1203,6 +1206,11 @@ def test_real_mcp_stdio_session(tmp_path, monkeypatch):
                 assert info.structured_content["name"] == "mcp_test"
                 bad = await session.call_tool("get_project_info", {"project_dir": str(tmp_path / "missing")})
                 assert bad.is_error
+                empty = await session.call_tool(
+                    "list_files", {"project_dir": str(tmp_path), "flow": "info", "library": "no-such-library"}
+                )
+                assert not empty.is_error
+                assert empty.structured_content == {"result": [], "selection_declared": False}
                 generated = await session.call_tool(
                     "list_files", {"project_dir": str(tmp_path), "flow": "icarus", "generate": True}
                 )

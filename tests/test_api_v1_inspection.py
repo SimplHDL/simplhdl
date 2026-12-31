@@ -673,6 +673,63 @@ def test_v1_flow_info_graph_preflights_all_outputs(tmp_path, monkeypatch, capsys
     assert not (output / "simulate/files.png").exists()
 
 
+@pytest.mark.parametrize("alias", ["symlink", "hardlink", "dangling-symlink", "reverse-dangling-symlink", "distinct"])
+def test_v1_flow_single_filesets_graph_preserves_other_graph(tmp_path, monkeypatch, capsys, alias):
+    spec = tmp_path / "project.spec"
+    spec.write_text("")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    output = tmp_path / "build"
+    build = output / "simulate"
+    build.mkdir(parents=True)
+    files_graph, filesets_graph = build / "files.png", build / "filesets.png"
+    if alias in ("symlink", "hardlink", "distinct"):
+        files_graph.write_bytes(b"existing files graph\n")
+    if alias == "hardlink":
+        os.link(files_graph, filesets_graph)
+    elif alias == "reverse-dangling-symlink":
+        files_graph.symlink_to(filesets_graph.name)
+    elif alias != "distinct":
+        filesets_graph.symlink_to(files_graph.name)
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            with project.edit():
+                project.add_fileset("inputs").add_file(source)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            from simplhdl.api.v1.inspection import Inspector
+
+            Inspector(project, protected_outputs=[info.build_dir / "simplhdl.log"]).graph_filesets(info.build_dir)
+
+    classes = {"parser": TestParser, "simulate": TestFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(output), "simulate"])
+
+    assert main() == (None if alias == "distinct" else 1)
+    error = capsys.readouterr().err
+    if alias == "distinct":
+        assert files_graph.read_bytes() == b"existing files graph\n"
+        assert filesets_graph.read_bytes().startswith(b"\x89PNG")
+    else:
+        assert "files.png" in error and "filesets.png" in error
+        if alias in ("symlink", "hardlink"):
+            assert files_graph.read_bytes() == filesets_graph.read_bytes() == b"existing files graph\n"
+        else:
+            assert not files_graph.exists() and not filesets_graph.exists()
+
+
 @pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
 def test_v1_info_flow_log_refuses_to_overwrite_declared_source(tmp_path, monkeypatch, caplog, alias):
     spec = tmp_path / "project.spec"
