@@ -299,7 +299,6 @@ def test_modelsim_cli_still_passes_do_to_the_simulator(tmp_path, monkeypatch):
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys,
         "argv",

@@ -198,7 +198,6 @@ def test_icarus_compiles_paths_with_spaces_and_shell_special_characters(tmp_path
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -254,7 +253,6 @@ def test_icarus_compiles_literal_make_special_characters_in_source_paths(tmp_pat
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "compile"]
     )
@@ -281,7 +279,6 @@ def test_icarus_rejects_newlines_in_source_paths_before_generating_makefiles(tmp
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "compile"]
     )
@@ -502,7 +499,6 @@ def test_icarus_compiler_output_does_not_overwrite_project_source(tmp_path, monk
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -552,7 +548,6 @@ def test_icarus_rejects_compiler_output_aliasing_another_destination(tmp_path, m
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -601,7 +596,6 @@ def test_icarus_compiler_output_does_not_overwrite_active_generated_source(tmp_p
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "icarus", "--step", "compile"]
     )
@@ -633,7 +627,6 @@ def test_icarus_allows_safe_symlinked_build_under_an_include_directory(tmp_path,
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
     for factory in (ParserFactory, GeneratorFactory, FlowFactory):
         monkeypatch.setattr(factory, "registry", {})
-    monkeypatch.setattr(CoreProject, "_instance", None)
     monkeypatch.setattr(
         sys,
         "argv",
