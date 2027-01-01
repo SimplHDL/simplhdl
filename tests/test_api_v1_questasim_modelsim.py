@@ -281,6 +281,36 @@ def test_modelsim_cli_compiles_ordered_generated_inputs_and_settings(tmp_path, m
         assert setting in events
 
 
+def test_modelsim_cli_still_passes_do_to_the_simulator(tmp_path, monkeypatch):
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [top.sv]\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("vlib", "vmap", "vcom", "vlog", "vopt", "vsim", "vdir"):
+        tool = bindir / name
+        script = 'printf "%s\\n" "$@" > vsim.args' if name == "vsim" else "exit 0"
+        tool.write_text(f"#!/bin/sh\n{script}\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    classes = {"simplhdl_parser": SimplHdlParser, "modelsim": ModelSimFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(CoreProject, "_instance", None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "modelsim", "--do", "run -all"],
+    )
+
+    assert main() is None
+    args = (tmp_path / "build/modelsim/vsim.args").read_text().splitlines()
+    assert args[args.index("-do") + 1] == "run -all"
+
+
 @pytest.mark.parametrize("flow,flow_class", [("questasim", QuestaSimFlow), ("modelsim", ModelSimFlow)])
 def test_named_target_uses_parsed_simulation_options(tmp_path, monkeypatch, flow, flow_class):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from importlib.metadata import EntryPoint
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +20,33 @@ from simplhdl.project.project import Project as CoreProject
 from simplhdl_icarus.icarusflow import IcarusFlow
 from simplhdl_jinja2.jinja2 import Jinja2Generator
 from simplhdl_parser.simplhdlparser import SimplHdlParser
+
+
+def test_icarus_cli_rejects_do_while_other_simulators_advertise_it(tmp_path):
+    env = os.environ.copy()
+    env.pop("SIMPLHDL_CONFIG", None)
+    env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1] / "src"), env.get("PYTHONPATH", "")])
+    for flow in ("modelsim", "questasim", "rivierapro"):
+        result = subprocess.run(
+            [sys.executable, "-m", "simplhdl", flow, "--help"], cwd=tmp_path, env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        assert "--do COMMAND" in result.stdout
+
+    help_result = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "icarus", "--help"], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    assert "--do" not in help_result.stdout
+    rejected = subprocess.run(
+        [sys.executable, "-m", "simplhdl", "icarus", "--do", "run -all"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert rejected.returncode == 2
+    assert "unrecognized arguments: --do run -all" in rejected.stderr
 
 
 @pytest.mark.parametrize("output_args, root", [([], "_build"), (["-o", "relative-build"], "relative-build")])

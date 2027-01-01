@@ -19,5 +19,4 @@ simpl icarus [options]
 | `--debug`                                      | Enable full debug capabilities.                    |
 | `--seed INT`                                   | Random seed (default `1`).                         |
 | `--random-seed`                                | Generate a random seed.                            |
-| `--do COMMAND`                                 | Command to start simulation.                       |
 | `--timescale STR`                              | Simulator timescale (default `1ns/1ps`).           |

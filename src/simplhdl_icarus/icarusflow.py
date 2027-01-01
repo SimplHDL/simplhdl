@@ -55,7 +55,6 @@ class IcarusFlow(SimulationFlowV1):
         parser.add_argument("--gui", action="store_true", help="Open project in GtkWave GUI")
         parser.add_argument("--seed", type=int, default=1, help="Seed to initialize random generator")
         parser.add_argument("--random-seed", action="store_true", help="Generate a random seed")
-        parser.add_argument("--do", metavar="COMMAND", help="Do command to start simulation")
         parser.add_argument("--timescale", default="1ns/1ps", help="Set the simulator timescale")
 
     def run(self, context, config, project, info):
@@ -138,9 +137,6 @@ class IcarusFlow(SimulationFlowV1):
         self.run_hooks("pre", execution_env)
         if self.args.step == "generate":
             return
-        if self.args.do:
-            command = Path(self.args.do)
-            execution_env["DO_CMD"] = f"-do {command.resolve()}" if command.exists() else f"-do '{self.args.do}'"
         step = "gui" if self.args.gui and self.args.step != "compile" else self.args.step
         sh(["make", step], cwd=self.builddir, output=True, env=execution_env)
         if self.args.step == "simulate":
