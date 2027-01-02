@@ -7,7 +7,7 @@ Out of the box, SimplHDL includes `SimplHdlParser` (`simplhdl_parser`), which pa
 with the `#%SimplAPI=1.0` header.
 
 !!! note "Custom Project Formats" If your organization uses its own project specification format (such as `import_list`
-files), you can install a [custom Parser plugin](plugins.md). Installed third-party parser plugins automatically take
+files), you can install a [custom Parser plugin](plugin-api-v1.md). Installed third-party parser plugins normally take
 precedence over `#%SimplAPI=1.0`.
 
 ## Required Header & Auto-Discovery

@@ -10,11 +10,11 @@ Any file in the project ending with `.j2` (`Jinja2File`) is processed by `Jinja2
 1. The file is rendered using Jinja2 (`StrictUndefined`) into `_build/<flow>/jinja2/<filename_without_.j2>`.
 2. The `os` module is exposed in the template context, allowing environment variable lookups such as
    `{{ os.environ['MY_PARAM'] }}`.
-3. The rendered output replaces the template in the active Project Model, while the source view retains the template.
-   The Generator detects the output type using the effective user extension mapping, or records an unknown type when
-   no mapping applies. Provenance identifies the template as a partial input list because templates can include other
-   files. Before rendering, output paths that collide with another output or with a Project Model input, including a
-   hard-link alias, are rejected.
+3. The rendered output is added alongside the still-active template in the Project Model. The Generator detects the
+   output type using the effective user extension mapping, or records an unknown type when no mapping applies.
+   Provenance identifies the template as a partial input list because templates can include other files. Before
+   rendering, output paths that collide with another output or with a Project Model input, including a hard-link alias,
+   are rejected.
 
 ## Chisel Generator (`simplhdl_chisel`)
 

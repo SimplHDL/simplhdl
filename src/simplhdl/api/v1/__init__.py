@@ -1626,9 +1626,9 @@ class Project:
 
         This operation changes the Project Model only; it does not copy, move, or delete files on disk. A generator
         staging an IP file first copies it to its output directory, then relocates the active reference to that copy.
-        This operation changes the path only; existing properties and ordering relationships are retained. The generator
-        can choose to change them using separate model-edit operations in the same edit block. Those operations remain
-        under review. The originally declared path remains inspectable in the source view. Later generators and flows see
+        This operation changes the path only; existing properties and ordering relationships are retained. A plugin may
+        update supported properties separately; existing user-declared ordering remains unchanged. The originally
+        declared path remains inspectable in the source view. Later generators and flows see
         the new path in default active-file queries. A previously obtained active reference shows the new path after the
         edit completes; a path value read before relocation remains unchanged. Only the specified reference is relocated;
         other distinct references to the same physical path are unchanged. A dependent generator must run at a lower

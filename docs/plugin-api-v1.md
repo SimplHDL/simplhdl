@@ -1,8 +1,8 @@
-# Plugin API v1
+# Plugin API v1 guide
 
 > **Draft and unreleased.** The lifecycle and shared Project Model are implemented, but the examples are illustrative
-> and provisional details may change before release. For the legacy interface, see
-> [Plugins](plugins.md). Open design questions are recorded in the [API v1 design notes](design/plugin-api-v1.md).
+> and provisional details may change before release. Open design questions are recorded in the
+> [API v1 design notes](design/plugin-api-v1.md).
 
 This page is a design guide for review. The [draft API reference](reference/plugin-api-v1.md) is generated from the
 public Python docstrings when the documentation is built; it is not maintained as a separate hand-written reference.
@@ -31,6 +31,21 @@ from simplhdl.api.v1 import FileReference, Project
 
 The exact plugin hook signatures and registration mechanism are still under review. The examples below show model
 operations rather than complete installable plugins.
+
+## Register a plugin
+
+An independently distributed plugin registers its Parser, Generator, or Flow under the `simplhdl.plugins` entry-point
+group in its `pyproject.toml`:
+
+```toml
+[project.entry-points."simplhdl.plugins"]
+my_parser = "my_package.parser:MyParser"
+my_generator = "my_package.generator:MyGenerator"
+my_flow = "my_package.flow:MyFlow"
+```
+
+Each entry points to a plugin class that imports the v1 interface from `simplhdl.api.v1`. A package can register one or
+more plugins and declares its compatible SimplHDL versions in its own package metadata.
 
 ## Project lifecycle
 
@@ -129,7 +144,7 @@ This syntax is implemented provisionally and may change before release. Equal co
 when enabled.
 
 The core provides each generator with its own default directory under the flow build directory and also makes the shared
-flow directory available. The proposed layout uses `generators/<registered-generator-name>/` beneath the flow build
+flow directory available. The current provisional layout uses `<registered-generator-name>/` beneath the flow build
 directory. Generators can access earlier outputs through the Project Model; the directories are not a filesystem
 sandbox. Generators produce new files in their dedicated directories and do not modify original source files. Handling
 invalid or conflicting directory names remains under review. The draft `Generator.run()` receives the generator-specific
@@ -142,8 +157,7 @@ implement that extension or decide who prepares native IP simulation models.
 ## Define a flow
 
 The core creates a flow's CLI subcommand from its registered name. An optional `add_arguments()` classmethod adds
-flow-specific arguments using the supplied standard `argparse` parser. This differs from the current API, where
-`parse_args(subparsers)` creates the subcommand itself; see [Flow plugins](plugins.md#flow-plugins-flowbase).
+flow-specific arguments using the supplied standard `argparse` parser.
 
 The draft `describe()` hook reports the purposes and tools for generators before they run. For an actual Flow
 invocation, the provisional optional `preflight()` hook runs after `describe()` and before any Generator is constructed.
@@ -396,6 +410,22 @@ def populate_project(project: Project, project_dir: Path) -> None:
 An individual file reference can override its fileset's default library. The Project Model also represents project
 configuration such as defines, parameters, generics, plusargs, and targets. Their detailed interfaces remain provisional.
 
+The project-wide default library and named hook commands can be set and read through the shared model:
+
+```python
+with project.edit():
+    project.default_library = "work"
+    project.add_hook("pre", "python3 scripts/prepare.py")
+    project.set_hook("post", ["python3 scripts/report.py"])
+
+default_library = project.default_library
+pre_commands = project.hooks.get("pre", ())
+```
+
+Setting an unknown default library creates it with the usual defaults; `project.set_library()` can specify its metadata.
+`add_hook()` appends a command, while `set_hook()` replaces the commands for a name. The `hooks` query is a detached,
+read-only snapshot. Flows decide which named hooks they support and when to run them.
+
 ### Shared filesets and duplicate files
 
 Multiple filesets can depend on the same fileset. Traversal visits that shared fileset once; reaching it through more
@@ -500,10 +530,9 @@ and overrides are not specified by this draft.
 
 ## Record generated files
 
-A generator can add outputs alongside an input or replace an input in the active file view. The original input remains
-inspectable. Replacement changes only the Project Model; it does not modify or delete the input file on disk. Provenance
-can associate multiple inputs with multiple outputs. Later generators and flows see the replacement instead of the
-original in default active-file queries.
+A generator adds outputs alongside its inputs, which remain active for other Generators and Flows. Provenance can
+associate multiple inputs with multiple outputs. Each Flow selects the files it supports; for example, a simulator can
+select generated HDL without compiling the template or IP specification that produced it.
 
 Any plugin adding a generated output specifies a registered `file_type` or explicitly uses `None` for an unknown type;
 user extension mappings do not automatically override or validate that declaration. A plugin may explicitly consult the
@@ -512,17 +541,17 @@ The draft exposes `context.file_types.detect(path)` for this purpose. Declaring 
 is a plugin error; the core does not automatically fall back to an extension mapping. The plugin, not the core, decides
 how to respond to an unknown detection result.
 
-Staging the same file at a different path is distinct from replacing it with a transformed output. A generator can copy
+Staging the same file at a different path is distinct from adding a transformed output. A generator can copy
 a Quartus Qsys or Vivado IP file to its output directory and call `project.relocate_file()` to change its active path.
 This model operation does not copy, move, or delete files on disk. It changes the path only, retaining existing
-properties and ordering relationships. The generator can choose to change them using separate model-edit operations in
-the same edit block; those operations remain under review and can also be used for generated files. The original
-declared path remains inspectable in the source view; later generators and flows see the new active path. Relocation
+properties and ordering relationships. A plugin can change supported file properties separately. User-declared file
+ordering remains unchanged; a Generator may place its own output relative to an input. The original declared path
+remains inspectable in the source view; later generators and flows see the new active path. Relocation
 affects only the specified reference, not other distinct references to the same physical path. A previously obtained
 active reference shows the new path after the edit completes; a path value read before relocation remains unchanged.
 File-reference properties are read-only to callers; changes use explicit model operations inside an edit block.
 `project.update_file(reference, ...)` updates supplied ordinary properties, such as library or usage, and leaves omitted
-properties unchanged. Relocation and ordering changes use separate operations. Supported property names, value types,
+properties unchanged. Relocation uses a separate operation. Supported property names, value types,
 and other clearing semantics remain under review. Supplying `library=None` removes the file's library override so it
 uses the fileset default; omitting `library` leaves it unchanged. A supplied usage collection replaces the existing
 usages rather than merging with them; omitting `usage` leaves it unchanged. A file in the Project Model must have a
@@ -543,12 +572,12 @@ with project.edit():
 live and can reflect later completed edits. Query again to see changes to the selection, including added or removed
 files and references that no longer match the filters.
 
-Passing a reference that is no longer active, for example because it was replaced or removed, to `relocate_file()` is a
-plugin error: the operation raises an exception and the run stops. Relocation itself does not make the reference
-inactive. The same rule applies to any operation requiring an active reference; historical references remain usable
-where explicitly supported, such as provenance. The run fails even if the plugin catches the exception inside an edit
-block; the core prevents further model edits and safely stops or awaits other workers. An inactive reference retains its
-last path and properties for inspection; it does not redirect to a replacement.
+Passing a reference made inactive by a legacy operation to `relocate_file()` is a plugin error: the operation raises an
+exception and the run stops. Relocation itself does not make the reference inactive. The same rule applies to any
+operation requiring an active reference; historical references remain usable where explicitly supported, such as
+provenance. The run fails even if the plugin catches the exception inside an edit block; the core prevents further model
+edits and safely stops or awaits other workers. An inactive reference retains its last path and properties for
+inspection; it does not redirect to a replacement.
 
 `FileReference.is_active` reports whether a reference is currently active. To prevent another plugin from changing it
 between a check and an active-reference mutation, perform both inside the same edit block. A source-view reference keeps
@@ -603,33 +632,7 @@ How a generator communicates a non-model output is the plugin's decision; it may
 not require a separate core artifact registry. A free-form message does not by itself provide a structured output
 inventory to MCP.
 
-Existing SimplHDL plugins can extend MCP with tools and resources; see [MCP extensions](plugins.md#mcp-extensions).
-Parser plugins can also provide a project-format guide. The extension hook runs when the MCP server starts, while a flow
-may execute in a separate process; an extension that exposes run outputs must locate them itself. API v1 keeps MCP
-integration optional and plugin-defined, without requiring the MCP SDK in the core. Existing extension mechanisms can be
-reused where practical. The plugin's server-startup hook receives the MCP server and its TOML section from the server's
-startup configuration. A request using another project or configuration uses its own run-specific configuration. API v1
-calls this optional classmethod or staticmethod `register_mcp`; it can register tools and resources. Compatibility with
-existing hook signatures remains under review. An unhandled exception in the plugin hook fails MCP server startup by
-default, with the traceback retained. Expected startup diagnostics use a server-scoped reporter and registered
-identifiers, separate from per-run reporters. The reporter is passed explicitly to the hook alongside the server and
-startup configuration. A plugin defines each diagnostic identifier and default severity once; the core registers those
-definitions separately in server and run scopes, which retain independent configuration. A scope-neutral
-`register_diagnostics(registry)` hook supplies the definitions to either registry without requiring an MCP server or
-per-run context.
-
-```python
-class MyParser(Parser):
-    @classmethod
-    def register_mcp(cls, mcp, config, diagnostics) -> None:
-        @mcp.resource("example://format-guide")
-        def format_guide() -> str:
-            return "Project format guidance."
-
-    # Implement recognize() and parse().
-```
-
-This example records a rendered template as the active replacement for its input:
+This example records a rendered template alongside its still-active input:
 
 ```python
 from pathlib import Path
@@ -644,7 +647,7 @@ def record_rendered_template(project: Project, template: FileReference, output: 
             inputs=[template],
             fileset=template.fileset,
             file_type=output_type,
-            replaces=template,
+            insert_after=template,
         )
 ```
 
@@ -762,9 +765,41 @@ that context. MCP extension registration is a separate server-startup hook and d
 individual requests that execute flows use their own run context. Exact hook signatures remain under review. Vendor
 tools' own message identifiers are separate from SimplHDL's diagnostic registry.
 
-User severity configuration can target an entire namespace, such as `vivado.*`, or an individual identifier. An
-individual identifier's setting takes precedence over a namespace setting. For nested namespaces, the most specific
-matching namespace takes precedence over broader namespaces. Fatal and error-demotion rules still apply.
+User severity configuration can target an entire namespace, such as `vivado.*`, or an individual identifier. Within
+each configuration source, an individual identifier takes precedence over a namespace; for nested namespaces, the most
+specific match takes precedence over broader namespaces. Fatal and error-demotion rules still apply.
+
+The global SimplHDL configuration file selected by `SIMPLHDL_CONFIG` may define severity overrides:
+
+```toml
+[diagnostics.severity]
+"simplhdl.duplicate_reference" = "error"
+"vivado.*" = "warning"
+```
+
+The CLI option `--diagnostic-severity IDENTIFIER=SEVERITY` applies a one-run override. CLI settings take precedence over
+matching TOML settings, even when the TOML setting is more specific. Within each source, an exact identifier takes
+precedence over a namespace, and the most specific namespace takes precedence over broader namespaces. The MCP server
+applies the same global configuration to its independent startup scope, and its own explicit overrides take precedence
+over matching TOML settings. Plugins document the diagnostic identifiers they define.
+
+The core registers these diagnostics; plugin-specific documentation should list additional identifiers and defaults:
+
+| Identifier                             | Default | Purpose                                                     |
+| -------------------------------------- | ------- | ----------------------------------------------------------- |
+| `simplhdl.plugin_registration`         | fatal   | A plugin could not be registered safely.                    |
+| `simplhdl.plugin_error`                | fatal   | A plugin operation failed.                                  |
+| `simplhdl.model_validation`            | error   | The Project Model or compile plan is invalid.               |
+| `simplhdl.order_override`              | warning | An explicit file order overrides a dependency.              |
+| `simplhdl.duplicate_reference`         | warning | Equivalent file references are declared more than once.     |
+| `simplhdl.unmatched_severity_override` | warning | A configured identifier or namespace matches no diagnostic. |
+| `simplhdl.invalid_cli_option`          | error   | An explicit CLI option is invalid.                          |
+| `simplhdl.invalid_config_option`       | warning | A configuration or environment value is invalid.            |
+| `simplhdl.unknown_config_key`          | warning | A plugin configuration section contains an unknown key.     |
+| `simplhdl.missing_required_option`     | fatal   | A required option has no valid value.                       |
+| `simplhdl.invalid_plugin_config`       | fatal   | SimplHDL configuration cannot be loaded safely.             |
+| `simplhdl.file_type_mapping_conflict`  | error   | File-type extension mappings conflict.                      |
+| `simplhdl.unavailable_file_type`       | warning | An explicitly declared file type is unavailable.            |
 
 A configuration override for an unregistered identifier or an unmatched namespace pattern produces a warning by default.
 Like other warnings, it can be promoted by user configuration. This differs from a plugin emitting an unregistered
@@ -899,7 +934,7 @@ dependencies satisfy compile-plan constraints; that remains a separate open desi
   access, library metadata and inspection hints, output ownership, Target default selection, generated-IP dependency
   semantics, and configuration and directory syntax. The selected root specification is not a complete list of inputs.
 - Audit the generated reference and examples against the final public docstrings and repeat the public contract,
-  fake-tool, optional MCP and SDK-absent tests, supported Python checks, and strict documentation build on the release
+  fake-tool, MCP and SDK-absent resilience tests, supported Python checks, and strict documentation build on the release
   candidate. Real vendor-tool interoperability requires separate verification.
 - Resolve the type-check environment and stub issues and rerun the repository type checks before release, or document a
   deliberate release decision about the remaining blockage. In the environment used for this readiness review, full

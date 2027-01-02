@@ -1,7 +1,7 @@
 # MCP Server (`simpl-mcp`)
 
-SimplHDL includes a **Model Context Protocol (MCP)** server (`simpl-mcp`) that gives AI coding agents (such as
-OpenCode, VS Code GitHub Copilot, and Claude Code) structured tools and skills to inspect projects and run flows.
+SimplHDL includes a **Model Context Protocol (MCP)** server (`simpl-mcp`) that gives AI coding agents (such as OpenCode,
+VS Code GitHub Copilot, and Claude Code) structured tools and skills to inspect projects and run flows.
 
 ## Installation
 
@@ -114,11 +114,12 @@ and invoke external tools. Generated files include `generated` and `parent_file`
 `run_generators_for_flow` argument to `list_files` remains supported and, without `flow`, retains its unfiltered view.
 
 `list_files(view="active")` reports current model references, restricted to the inspection selection when a flow is
-specified. `view="source"` reports all original declarations, including relocated or replaced inputs, independently of
-that selection. `get_fileset_tree` accepts the same views. Entries include the effective `file_type` identifier,
-declared type, library and usage. `inputs` is null when provenance is unknown; otherwise it lists the known input
-references, and `inputs_complete` distinguishes complete from partial provenance. File-type filters include
-specializations. The `type` field retains legacy class names where applicable. These response details remain provisional.
+specified. `view="source"` reports all original declarations, including relocated or legacy-replaced inputs,
+independently of that selection. `get_fileset_tree` accepts the same views. Entries include the effective `file_type`
+identifier, declared type, library and usage. `inputs` is null when provenance is unknown; otherwise it lists the known
+input references, and `inputs_complete` distinguishes complete from partial provenance. File-type filters include
+specializations. The `type` field retains legacy class names where applicable. These response details remain
+provisional.
 
 `selection_declared` is false when a flow or generator has not declared its selection contract. In that case the view is
 a fallback, not an exact list of tool inputs. Even for declared plugins, vendor tools or scripts can introduce
@@ -132,12 +133,13 @@ The additional structured-response field can require an update for clients that 
 - **Server `instructions`**: Sent during the MCP `initialize` handshake, naming the highest-priority registered parser
   and describing how to use SimplHDL tools.
 - **`simplhdl://skills/project-spec`**: On-demand MCP resource returning the format specification guide for the
-  highest-priority registered parser (`#%SimplAPI=1.0` by default). A plugin can supply `format_guide` or use its
-  installed package description. See [parser guides](plugins.md#parser-guides-for-mcp-clients).
+  highest-priority registered parser (`#%SimplAPI=1.0` by default). A Parser can supply a `format_guide` string. If it
+  does not, MCP can use its installed distribution description when the package-to-distribution mapping is unambiguous.
 
 The guide is selected by priority, **not by matching the specification of a particular project**. SimplHDL's runtime
-parser selection also checks `is_valid_format()`, so it may select a different parser. Restart `simpl-mcp` after
-changing its environment or installed plugins.
+parser selection also calls `recognize()`, so it may select a different parser. If no custom guide is available, MCP may
+include another Parser's guide as a fallback; that guide does not describe the selected Parser's format. Installed
+package metadata is a snapshot: rebuild or reinstall the plugin after changing its README, then restart `simpl-mcp`.
 
 ## Extending `simpl-mcp` from Third-Party Plugins
 
@@ -149,17 +151,31 @@ Expected startup problems should be reported through the supplied reporter; an e
 unexpected hook exception also stops startup and retains its traceback. Plugin-owned outputs may be exposed by plugin
 tools or resources; there is no core artifact registry.
 
+For example, a Parser can register an MCP resource:
+
+```python
+from simplhdl.api.v1 import Parser
+
+
+class MyParser(Parser):
+    @classmethod
+    def register_mcp(cls, server, config, diagnostics) -> None:
+        @server.resource("example://format-guide")
+        def format_guide() -> str:
+            return "Project format guidance."
+
+    # Implement recognize() and parse().
+```
+
+The extension hook runs at server startup, while a Flow can execute in a separate process. An extension that exposes run
+outputs is responsible for locating them. A request using another project or configuration uses its own run-scoped
+configuration and diagnostics.
+
 Configure server-startup diagnostic severity independently of run diagnostics, for example:
 
 ```bash
 simpl-mcp --diagnostic-severity 'example.*=error'
 ```
 
-The API and integration with older hooks are provisional until API v1 is released. During migration, existing extensions
-continue to work:
-
-1. Define `@classmethod def register_mcp_tools(cls, mcp)` on any `ParserBase`, `GeneratorBase`, or `FlowBase` plugin
-   class.
-2. Register a callable `def register(mcp): ...` under `[project.entry-points."simplhdl.mcp"]`.
-
-See [MCP extensions](plugins.md#mcp-extensions) for an example.
+The MCP extension hook and its integration with other extension mechanisms remain provisional until API v1 is released.
+See the [plugin API v1 guide](plugin-api-v1.md) for plugin registration and the shared Project Model.

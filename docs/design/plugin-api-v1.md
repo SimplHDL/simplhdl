@@ -6,6 +6,9 @@
     current interface. Provisional details may change, and no compatibility guarantee is established until API v1 is
     released.
 
+Current direction: generated outputs are added alongside their still-active inputs; Flows select supported references.
+Only legacy compatibility paths can replace an active reference. Relocation for safe IP staging remains supported.
+
 ## Purpose and scope
 
 The core owns a generic **Project Model** shared by parser, generator, and flow plugins. The core creates the project;
@@ -299,7 +302,7 @@ def populate_project(project: Project, project_dir: Path) -> None:
 ```
 
 `add_file()` returns a file reference so that plugins can refer to it in model operations. Mutations required by
-generators include adding outputs, replacing active inputs, and updating file or fileset relationships and properties.
+generators include adding outputs alongside inputs and updating file or fileset relationships and properties.
 The exact operation set and the behavior of failed multi-step mutations are open for review.
 
 ## Identity and reuse
@@ -400,17 +403,15 @@ individual file declarations and generator outputs can use explicit types that d
 
 ## Generated files and provenance
 
-The model retains both originally declared inputs and the active files used by flows. A generator can add outputs
-alongside an input or replace an input in the active view. In either case, provenance records the inputs that produced
-the output, including multiple inputs and multiple outputs. Replacement changes only the Project Model; it does not
-modify or delete the original input file on disk, which remains inspectable. Later generators and flows see the
-replacement rather than the original in default active-file queries.
+The model retains both originally declared inputs and the active files used by flows. A generator adds outputs
+alongside its still-active inputs. Provenance records the inputs that produced the output, including multiple inputs
+and multiple outputs. Later generators can use the inputs, while each Flow selects the file references it supports.
 
-Staging the same file at a different path is distinct from replacing it with a transformed output. A generator can copy
+Staging the same file at a different path is distinct from adding a transformed output. A generator can copy
 a Quartus Qsys or Vivado IP file to its output directory and call `project.relocate_file()` to change its active path.
 The model operation does not copy, move, or delete physical files. It changes the path only, retaining existing
-properties and ordering relationships. The generator can choose to change them using separate model-edit operations in
-the same edit block; those operations remain under review. The original declared path remains
+properties and ordering relationships. A plugin may update supported properties separately; user-declared ordering
+remains unchanged. The original declared path remains
 inspectable in the source view; later generators and flows see the new active path. The tool can write beside or update
 the copy without touching the original source, which can be used again on a later run. A staging generator must have a
 higher priority than any generator that depends on seeing the new path; equal-priority peers cannot depend on seeing
@@ -418,8 +419,8 @@ each other's changes. Relocation affects only the specified reference, not other
 physical path. A previously obtained active reference shows the new path after the edit completes; a path value read
 before relocation remains unchanged. Model-collision and validation behavior remains under review.
 
-Passing a reference that is no longer active, for example because it was replaced or removed, to `relocate_file()` is a
-plugin error: the operation raises an exception and the run stops. Relocation itself does not make the reference inactive.
+Passing a reference made inactive by a legacy operation to `relocate_file()` is a plugin error: the operation raises an
+exception and the run stops. Relocation itself does not make the reference inactive.
 An inactive reference retains its last path and properties for inspection; it does not redirect to a replacement.
 `FileReference.is_active` reports whether a reference is currently active. A plugin that checks the property before an
 active-reference mutation must perform the check and mutation inside the same edit block to prevent an intervening edit.
@@ -459,12 +460,13 @@ How a generator communicates a non-model output is the plugin's decision; it may
 does not require a separate core artifact registry. A free-form message does not by itself provide a structured output
 inventory to MCP.
 
-Existing SimplHDL plugins can extend MCP with tools and resources; see [MCP extensions](../plugins.md#mcp-extensions).
-Parser plugins can also provide a project-format guide. The extension hook runs when the MCP server starts, while a flow
-may execute in a separate process; an extension that exposes run outputs must locate them itself. API v1 keeps MCP
-integration optional and plugin-defined, without requiring the MCP SDK in the core. Existing extension mechanisms can
-be reused where practical. The plugin's server-startup hook receives the MCP server and its TOML section from the
-server's startup configuration. A request using another project or configuration uses its own run-specific
+Plugins can extend MCP with tools and resources; see
+[MCP extensions](../mcp.md#extending-simpl-mcp-from-third-party-plugins). Parser plugins can also provide a
+project-format guide. The extension hook runs when the MCP server starts, while a flow may execute in a separate
+process; an extension that exposes run outputs must locate them itself. API v1 keeps MCP extension hooks optional and
+plugin-defined. The standard installation includes the MCP SDK, but the core need not import it. Existing extension
+mechanisms can be reused where practical. The plugin's server-startup hook receives the MCP server and its TOML section
+from the server's startup configuration. A request using another project or configuration uses its own run-specific
 configuration. API v1 calls this optional classmethod or staticmethod `register_mcp`; it can register tools and
 resources. An unhandled exception in the plugin hook fails MCP server startup by default, with the traceback retained.
 Expected startup diagnostics use a server-scoped reporter and registered identifiers, separate from per-run reporters.
@@ -487,7 +489,7 @@ def record_rendered_template(project: Project, template: FileReference, output: 
             inputs=[template],
             fileset=template.fileset,
             file_type=output_type,
-            replaces=template,
+            insert_after=template,
         )
 ```
 
@@ -558,9 +560,9 @@ through that context. MCP extension registration is a separate server-startup ho
 context; individual requests that execute flows use their own run context. Exact hook signatures remain under review.
 Vendor tools' own message identifiers are separate from SimplHDL's diagnostic registry.
 
-User severity configuration can target an entire namespace, such as `vivado.*`, or an individual identifier. An
-individual identifier's setting takes precedence over a namespace setting. For nested namespaces, the most specific
-matching namespace takes precedence over broader namespaces. Fatal and error-demotion rules still apply.
+User severity configuration can target an entire namespace, such as `vivado.*`, or an individual identifier. CLI
+overrides take precedence over matching TOML settings. Within each source, an individual identifier takes precedence
+over a namespace; for nested namespaces, the most specific match takes precedence. Fatal and error-demotion rules apply.
 
 A configuration override for an unregistered identifier or an unmatched namespace pattern produces a warning by default.
 Like other warnings, it can be promoted by user configuration. This differs from a plugin emitting an unregistered
@@ -589,7 +591,7 @@ minimum, review the interface against these scenarios:
 1. A parser creates a dependency hierarchy with one shared fileset; its files are visited once without duplicate
    warnings.
 2. Separate duplicate file declarations warn, while the same VHDL source in two libraries remains two uses.
-3. A generator replaces a template and another adds outputs; source and active views retain multiple-input provenance.
+3. Generators add outputs alongside inputs; source and active views retain multiple-input provenance.
 4. Sequential generators see earlier changes in both validation modes; concurrent visibility and barriers are reviewed
    separately.
 5. Unknown files survive parsing; conflicting file-type registrations are diagnosed, and explicit types take precedence
@@ -634,9 +636,10 @@ minimum, review the interface against these scenarios:
 31. Validation collects other safely detectable problems before returning and stops immediately when continuing the
     check is unsafe or impossible.
 32. Only error occurrences explicitly marked safe to demote can be demoted; fatal diagnostics cannot be demoted.
-33. An individual diagnostic severity override takes precedence over its namespace override, subject to fatal and
-    error-demotion rules.
-34. The most specific matching namespace severity override takes precedence over broader namespaces.
+33. Within one configuration source, an individual diagnostic severity override takes precedence over its namespace
+    override, subject to fatal and error-demotion rules.
+34. Within one configuration source, the most specific matching namespace severity override takes precedence over broader
+    namespaces.
 35. An override for an unregistered identifier or unmatched namespace pattern produces a warning by default.
 36. The CLI displays a diagnostic once when reported while retaining it in structured validation results.
 37. The run-scoped reporter is available before project creation and is not a global singleton.
@@ -737,17 +740,17 @@ minimum, review the interface against these scenarios:
 107. Provisionally, an outer edit session exposes preparation diagnostics, not the full model validation result.
 108. Debugging mode validates after every generator, including a no-op generator.
 109. Validation uses one stable model state, including when a generator finishes during another worker's edit.
-110. Generators produce new files in their own output directories without modifying original source files; replacing an
-     active model reference does not modify or delete its input file.
+110. Generators produce new files in their own output directories without modifying or removing original inputs.
 111. Generators can report partial or unknown input provenance, and incomplete information is identified as such.
 112. Provenance distinguishes unknown inputs, a partial input list, and a complete input list.
 113. Generators choose what provenance they can report; the core does not independently discover all format-specific
      inputs or require extra active files solely for provenance.
 114. Recording provenance does not automatically consume an input; it remains available to other generators, including
      when the input was itself generated.
-115. A generator can produce a final artifact without registering it in the Project Model or replacing its input.
+115. A generator can produce a final artifact without registering it in the Project Model or removing its input.
 116. A generator decides how to communicate non-model outputs; API v1 does not require a core artifact registry.
-117. MCP integration remains optional and plugin-defined without requiring the MCP SDK in the core.
+117. MCP extension hooks remain optional and plugin-defined. The standard installation includes the MCP SDK, but the core
+     need not import it.
 118. MCP extension registration is server-scoped and does not receive a per-run context; requests that execute flows
      use their own run context.
 119. The plugin's MCP startup hook receives its startup TOML section; requests using another configuration use their
@@ -775,13 +778,12 @@ minimum, review the interface against these scenarios:
 134. Sequential execution orders equal-priority generators deterministically by registered name without establishing a
      dependency.
 135. Core configuration can override generator priorities by registered name; unlisted generators keep their defaults.
-136. Later generators and flows see an explicit replacement rather than its original in default active-file queries;
-     the original remains inspectable.
+136. Later generators and flows can see both an original input and outputs added alongside it in active-file queries.
 137. An IP staging generator can copy a source to its output directory and relocate the active path in the model,
      letting the tool write beside or update the copy without modifying the original. Dependent generators require a
      lower priority.
-138. Relocation changes the active path in the model; the generator decides the resulting properties and ordering
-     relationships. The original declared path remains inspectable; physical copying is the generator's responsibility.
+138. Relocation changes the active path while retaining properties and ordering. The original declared path remains
+     inspectable; physical copying is the generator's responsibility.
 139. Relocating one reference does not relocate other distinct references to the same physical path.
 140. The staging generator handles format-specific related files and path adjustments; if it cannot stage safely
      without risking source changes, it reports an error rather than proceeding.
@@ -803,8 +805,8 @@ minimum, review the interface against these scenarios:
      remain usable where explicitly supported, such as provenance.
 149. An inactive-reference plugin error fails the run even if caught inside an edit block; the core prevents further
      model edits and safely stops or awaits other workers.
-150. A replaced or removed reference retains its last path and properties for inspection and does not redirect to a
-     replacement.
+150. A reference made inactive by a legacy operation retains its last path and properties for inspection and does not
+     redirect to another reference.
 151. `FileReference.is_active` reports current active status; a check and subsequent active-reference mutation can be
      kept atomic by placing both in the same edit block.
 152. A generator's declared output type is authoritative; extension mappings do not automatically override or validate
@@ -820,10 +822,10 @@ minimum, review the interface against these scenarios:
      `file_type` is `None` when unknown.
 158. For transformed outputs, the generator decides usage, library, and ordering relationships, including whether to
      use those of an input. The interface for specifying those choices remains under review.
-159. Relocation retains existing properties and ordering relationships by default; the generator can choose to change
-     them. The interface for specifying changes remains under review.
-160. `relocate_file()` changes the path only; a generator can change properties and ordering through separate model-edit
-     operations in the same edit block. Those operations can also be used for generated files.
+159. Relocation retains existing properties and ordering relationships; a plugin may update supported properties
+     separately.
+160. `relocate_file()` changes the path only. A Generator may place its own outputs relative to an input without
+     reordering existing user-declared files.
 161. File-reference properties are read-only to callers; changes use explicit model operations inside an edit block.
 162. `project.update_file()` changes supplied ordinary properties on an active reference and leaves omitted properties
      unchanged; path and ordering use separate operations.
@@ -891,7 +893,7 @@ These observations inform review; they do not automatically make current impleme
 - `src/simplhdl/plugin/generator.py` and `src/simplhdl/plugin/parser.py` already support generator priorities in
   `[generator] priority = { ... }` and the `SIMPLHDL_GENERATORS` environment variable. This is a concrete migration
   option, not a decision to change the draft configuration syntax or environment behavior.
-- `src/simplhdl/project/fileset.py` provides replacement and insertion operations. Jinja2 uses replacement, while
+- `src/simplhdl/project/fileset.py` provides legacy replacement and insertion operations. Jinja2 uses insertion, while
   PeakRDL adds outputs alongside SystemRDL inputs and declares their types. These are useful implementation and test
   examples for the agreed generator-controlled model; current implicit property copying is not an API v1 requirement.
 - `src/simplhdl_jinja2/jinja2.py` renders a generic template and currently asks `FileFactory` to determine the output

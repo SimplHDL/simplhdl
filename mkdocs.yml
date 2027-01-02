@@ -79,7 +79,8 @@ nav:
       - Intel Quartus: flows/quartus.md
       - Lint & Encrypt: flows/lint-encrypt.md
   - Extending SimplHDL:
-      - Plugins: plugins.md
-      - Plugin API v1 (design draft): plugin-api-v1.md
-      - Plugin API v1 reference (draft): reference/plugin-api-v1.md
+      - Plugins:
+          - API v1:
+              - Guide (draft): plugin-api-v1.md
+              - Reference (draft): reference/plugin-api-v1.md
       - MCP Server (simpl-mcp): mcp.md

@@ -1,8 +1,7 @@
 # Plugin API v1 reference
 
-> **Draft and unreleased.** The lifecycle and shared Project Model are implemented, but provisional names and
-> behavior may change before release. Core-supplied model interfaces are not directly constructed by plugins. For the
-> legacy interface, see [Plugins](../plugins.md).
+> **Draft and unreleased.** The lifecycle and shared Project Model are implemented, but provisional names and behavior
+> may change before release. Core-supplied model interfaces are not directly constructed by plugins.
 
 For examples, lifecycle, diagnostics, and unresolved design questions, see the
 [API v1 design guide](../plugin-api-v1.md).
