@@ -858,7 +858,7 @@ from simplhdl_mcp.server import create_server
 try:
     create_server()
 except ImportError as exc:
-    assert 'simplhdl[mcp]' in str(exc)
+    assert 'pip install simplhdl' in str(exc)
 else:
     raise AssertionError('server unexpectedly started without MCP')
 from simplhdl.__main__ import main

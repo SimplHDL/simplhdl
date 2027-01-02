@@ -1470,7 +1470,7 @@ def test_missing_mcp_dependency_has_install_message(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "mcp", None)
     monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", None)
     assert main([]) == 1
-    assert 'MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"' in capsys.readouterr().err
+    assert "MCP SDK 2.x is required. Install or repair SimplHDL with: pip install simplhdl" in capsys.readouterr().err
 
 
 def test_real_mcp_stdio_session(tmp_path, monkeypatch):

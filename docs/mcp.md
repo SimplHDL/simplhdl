@@ -1,14 +1,14 @@
 # MCP Server (`simpl-mcp`)
 
-SimplHDL includes an optional **Model Context Protocol (MCP)** server (`simpl-mcp`) that gives AI coding agents (such as
+SimplHDL includes a **Model Context Protocol (MCP)** server (`simpl-mcp`) that gives AI coding agents (such as
 OpenCode, VS Code GitHub Copilot, and Claude Code) structured tools and skills to inspect projects and run flows.
 
 ## Installation
 
-Install SimplHDL with the `mcp` extra (requires Python 3.10+):
+Install SimplHDL (requires Python 3.10+); the MCP server and its dependencies are included:
 
 ```bash
-pip install "simplhdl[mcp]"
+pip install simplhdl
 ```
 
 Verify the binary is available:
@@ -72,7 +72,7 @@ simpl-mcp --version
     ```
 
     Ensure `simpl-mcp` is available on Cursor's `PATH`, or use the absolute path to the executable in the Python
-    environment where you installed `simplhdl[mcp]` and any parser plugins. See the
+    environment where you installed `simplhdl` and any parser plugins. See the
     [Cursor MCP documentation](https://cursor.com/docs/context/mcp) for configuration and troubleshooting.
 
 === "Claude Code"

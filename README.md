@@ -34,18 +34,14 @@ SimplHDL bridges industry-standard commercial EDA suites and modern open-source 
 
 ## Getting Started
 
-SimplHDL works on Linux and Windows WSL and requires Python 3.9 or later (Python 3.10+ for the optional `simpl-mcp`
-server). Installing inside a Python virtual environment or Conda environment is recommended:
+SimplHDL works on Linux and Windows WSL and requires Python 3.10 or later. Installing inside a Python virtual
+environment or Conda environment is recommended:
 
 ```console
 pip install simplhdl
 ```
 
-To also install the MCP server for agentic workflows:
-
-```console
-pip install "simplhdl[mcp]"
-```
+The installation includes the `simpl-mcp` server for agentic workflows.
 
 ## Quick Example
 

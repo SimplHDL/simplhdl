@@ -370,7 +370,7 @@ def create_server(
     except ModuleNotFoundError as exc:
         if exc.name not in {"mcp", "mcp.server", "mcp.server.mcpserver"}:
             raise
-        raise ImportError('MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"') from exc
+        raise ImportError("MCP SDK 2.x is required. Install or repair SimplHDL with: pip install simplhdl") from exc
 
     startup = RunContext(sink=diagnostic_sink)
     plugin_config(startup, "parser", "")

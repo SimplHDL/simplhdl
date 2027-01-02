@@ -1841,10 +1841,11 @@ class Generator:
     Generators produce new files in their dedicated output directories and do not modify original source files. A
     generator may produce a final artifact without registering it in the Project Model; its inputs do not have to be
     replaced. How the generator communicates such an output is its decision; a message is one option, and no separate
-    core artifact registry is required. MCP integration remains optional and plugin-defined, without requiring the MCP
-    SDK in the core. A generator may optionally define a classmethod or staticmethod register_mcp server-startup hook
-    receiving the server, the plugin's startup TOML section, and a server-scoped diagnostic reporter; a request using
-    another project or configuration uses its own run-specific configuration. An unhandled exception in the hook fails
+    core artifact registry is required. MCP extensions are optional and plugin-defined; the standard installation
+    includes the MCP SDK without requiring the core to import it. A generator may optionally define a classmethod or
+    staticmethod register_mcp server-startup hook receiving the server, the plugin's startup TOML section, and a
+    server-scoped diagnostic reporter. A request using another project or configuration uses its own run-specific
+    configuration. An unhandled exception in the hook fails
     MCP server startup by default, with the traceback retained. Diagnostic definitions are supplied through the
     scope-neutral register_diagnostics(registry) hook. Existing extension mechanisms can be reused where practical;
     their integration with API v1 remains under review. The output directories are a contract, not a filesystem sandbox.
@@ -1905,8 +1906,8 @@ class Flow:
     API v1 uses add_arguments(parser), whereas the current API uses parse_args(subparsers) to create the subcommand.
     A flow may optionally define a classmethod or staticmethod ``register_mcp(server, config, diagnostics)`` at server
     startup, with its own plugin configuration section and a server-scoped diagnostic reporter. Definitions come from
-    the scope-neutral ``register_diagnostics(registry)`` hook. The MCP SDK is optional, and unexpected hook exceptions
-    fail server startup with the cause retained. Existing extension integration remains provisional.
+    the scope-neutral ``register_diagnostics(registry)`` hook. MCP extensions are optional, and unexpected hook
+    exceptions fail server startup with the cause retained. Existing extension integration remains provisional.
     Registration options such as subcommand aliases and the exact hook signatures remain under review. This class is
     provisional. Subclasses implement the required describe and run hooks.
     """

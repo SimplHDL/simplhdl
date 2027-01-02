@@ -42,18 +42,14 @@ SimplHDL bridges industry-standard commercial EDA suites and modern open-source 
 
 ## Installation
 
-SimplHDL requires **Python 3.9 or later** and works on Linux and Windows WSL. Installing inside a Python virtual
+SimplHDL requires **Python 3.10 or later** and works on Linux and Windows WSL. Installing inside a Python virtual
 environment is recommended:
 
 ```bash
 pip install simplhdl
 ```
 
-To also install the [Model Context Protocol (MCP) server](mcp.md) (`simpl-mcp`, requires Python 3.10+):
-
-```bash
-pip install "simplhdl[mcp]"
-```
+The standard installation includes the [Model Context Protocol (MCP) server](mcp.md) (`simpl-mcp`).
 
 ## Quickstart
 

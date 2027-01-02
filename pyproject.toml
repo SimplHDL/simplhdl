@@ -16,14 +16,13 @@ maintainers = [
 authors = [
   { name = "Rasmus Grøndahl Olsen", email = "simplhdl@gmail.com" },
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -39,6 +38,7 @@ dependencies = [
   "gitpython",
   "jinja2",
   "matplotlib",
+  "mcp>=2,<3",
   "networkx",
   "peakrdl-html",
   "peakrdl-pyuvm>=0.9",
@@ -53,7 +53,6 @@ dependencies = [
 
 optional-dependencies.dev = [
   "flake8",
-  "mcp>=2,<3; python_version>='3.10'",
   "mypy",
   "robotframework",
   "tox",
@@ -62,9 +61,6 @@ optional-dependencies.docs = [
   "mkdocs>=1.6",
   "mkdocs-material>=9.5",
   "mkdocstrings[python]>=0.26",
-]
-optional-dependencies.mcp = [
-  "mcp>=2,<3; python_version>='3.10'",
 ]
 urls.Documentation = "https://simplhdl.readthedocs.io/en/latest/"
 urls.Homepage = "https://github.com/SimplHDL"
