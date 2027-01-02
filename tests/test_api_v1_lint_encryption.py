@@ -375,7 +375,7 @@ def test_encrypt_directory_destination_keeps_legacy_output_location(tmp_path, mo
     assert source.read_text() == "source" and log.read_text().splitlines() == ["called"]
 
 
-def test_encrypt_directory_destination_protects_replaced_original(tmp_path, monkeypatch):
+def test_encrypt_directory_destination_protects_relocated_original(tmp_path, monkeypatch):
     log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735"])
     source = tmp_path / "x.v"
     source.write_text("source")
@@ -394,17 +394,17 @@ def test_encrypt_directory_destination_protects_replaced_original(tmp_path, monk
                 fileset.add_file(source, file_type="verilogfile")
                 fileset.add_file(original, file_type="file")
 
-    class ReplacingGenerator(Generator):
+    class RelocatingGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             ref = next(file for file in project.files() if file.path == original)
+            staged = generator_dir / "staged.txt"
+            staged.write_text("staged")
             with project.edit():
-                project.add_generated_file(
-                    generator_dir / "replacement.txt", fileset=ref.fileset, file_type=None, replaces=ref
-                )
+                project.relocate_file(ref, path=staged)
 
     assert (
         run_flow(
-            tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)], ReplacingGenerator
+            tmp_path, monkeypatch, TestParser, "encrypt", EncryptFlow, ["--outputdir", str(out)], RelocatingGenerator
         )
         == 1
     )
@@ -871,7 +871,7 @@ def test_lint_rejects_aliased_auxiliary_destinations(tmp_path, monkeypatch, alia
         ("encrypt", EncryptFlow, "source.svp"),
     ],
 )
-def test_flows_protect_replaced_original_inputs(tmp_path, monkeypatch, flow_name, flow, artifact):
+def test_flows_protect_relocated_original_inputs(tmp_path, monkeypatch, flow_name, flow, artifact):
     log = fake_tools(tmp_path, monkeypatch, ["encrypt_1735", "verible-verilog-lint", "vsg", "flake8"])
     source = tmp_path / "source.sv"
     source.write_text("source")
@@ -893,16 +893,16 @@ def test_flows_protect_replaced_original_inputs(tmp_path, monkeypatch, flow_name
                 fileset.add_file(vhdl, file_type="vhdlfile")
                 fileset.add_file(original)
 
-    class ReplacingGenerator(Generator):
+    class RelocatingGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
             ref = next(file for file in project.files() if file.path == original)
+            staged = generator_dir / "staged.txt"
+            staged.write_text("staged")
             with project.edit():
-                project.add_generated_file(
-                    generator_dir / "replacement.txt", fileset=ref.fileset, file_type=None, replaces=ref
-                )
+                project.relocate_file(ref, path=staged)
 
     options = [] if flow_name == "lint" else ["--outputdir", str(output)]
-    assert run_flow(tmp_path, monkeypatch, TestParser, flow_name, flow, options, ReplacingGenerator) == 1
+    assert run_flow(tmp_path, monkeypatch, TestParser, flow_name, flow, options, RelocatingGenerator) == 1
     assert original.read_text() == "declared original" and source.read_text() == "source"
     assert not log.exists()
 

@@ -27,6 +27,42 @@ def test_quartus_plugins_use_v1_interfaces():
     assert issubclass(QuartusGenerator, Generator)
 
 
+def test_quartus_archive_remains_active_for_later_generators(tmp_path, monkeypatch):
+    archive_path = tmp_path / "core.ip.zip"
+    with ZipFile(archive_path, "w") as archive:
+        archive.writestr("core.ip", "specification")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [core.ip.zip]\n")
+    observed = []
+
+    class Observe(Generator):
+        priority = 0
+
+        def run(self, context, config, project, flow, generator_dir):
+            archives = project.files(file_type="quartusipzipfile")
+            outputs = project.files(file_type="quartusipfile")
+            observed.append(([file.path for file in archives], [file.path for file in outputs]))
+            assert outputs[0].inputs[0].path == archive_path
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"implementation"}, tools={"quartus"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            assert [file.path.name for file in project.files(file_type="quartusipfile")] == ["core.ip"]
+
+    classes = {"parser": SimplHdlParser, "quartus_generator": QuartusGenerator, "observe": Observe, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert observed == [([archive_path], [tmp_path / "build/inspect/quartus_generator/ips/core.ip"])]
+
+
 def test_project_part_and_tops_are_shared_edit_guarded_and_detached(tmp_path, monkeypatch):
     spec = tmp_path / "project.spec"
     spec.write_text("project")

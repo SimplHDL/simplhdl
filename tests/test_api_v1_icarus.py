@@ -587,7 +587,6 @@ def test_icarus_compiler_output_does_not_overwrite_active_generated_source(tmp_p
                     file_type="systemverilogfile",
                     usage="simulation",
                     inputs=[original],
-                    replaces=original,
                 )
 
     classes = {"simplhdl_parser": SimplHdlParser, "generate": Generate, "icarus": IcarusFlow}
@@ -892,7 +891,7 @@ def test_icarus_protects_implementation_only_sources_from_memory_destination_ali
     assert memory.read_text() == "memory\n"
 
 
-def test_icarus_protects_replaced_source_from_memory_destination(tmp_path, monkeypatch, capsys):
+def test_icarus_protects_generated_input_source_from_memory_destination(tmp_path, monkeypatch, capsys):
     (tmp_path / "inputs").mkdir()
     memory = tmp_path / "inputs/image.hex"
     memory.write_text("memory\n")
@@ -937,7 +936,6 @@ def test_icarus_protects_replaced_source_from_memory_destination(tmp_path, monke
                     file_type=None,
                     usage="implementation",
                     inputs=[source],
-                    replaces=source,
                 )
 
     classes = {"parser": Inputs, "replace": Replace, "icarus": IcarusFlow}

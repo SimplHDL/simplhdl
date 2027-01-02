@@ -173,7 +173,6 @@ def test_questasim_info_inspects_generated_views_without_repeating_generators(tm
                     generated,
                     fileset=original.fileset,
                     file_type="systemverilogfile",
-                    replaces=original,
                     inputs=[original],
                 )
 
@@ -195,7 +194,7 @@ def test_questasim_info_inspects_generated_views_without_repeating_generators(tm
     source_view, active_view = output.split("ACTIVEFILES:", 1)
     assert str(source) in source_view
     assert str(build / "replace/generated.sv") in active_view
-    assert str(source) not in active_view
+    assert str(source) in active_view
     assert calls == ["run"]
     assert source.read_text() == "module top; endmodule\n"
     assert (build / "files.png").is_file() and (build / "filesets.png").is_file()

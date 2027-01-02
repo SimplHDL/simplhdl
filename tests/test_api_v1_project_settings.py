@@ -15,6 +15,53 @@ from simplhdl.project.project import Project as CoreProject
 from simplhdl.project.project import ProjectError
 
 
+def test_hooks_can_be_set_and_read_across_the_plugin_lifecycle(tmp_path, monkeypatch):
+    spec = tmp_path / "hooks.spec"
+    spec.write_text("hooks")
+    observed = []
+
+    class HooksParser(Parser):
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            post = ["finish"]
+            with project.edit():
+                project.add_hook("pre", "prepare first")
+                project.add_hook("pre", "prepare second")
+                project.set_hook("post", post)
+            post.append("not stored")
+
+    class HooksGenerator(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            before = project.hooks
+            with project.edit():
+                project.set_hook("post", ["check", "finish"])
+            observed.append((dict(before), dict(project.hooks)))
+            with pytest.raises(ProjectError, match="edit"):
+                project.add_hook("pre", "outside edit")
+
+    class HooksFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            observed.append(dict(project.hooks))
+
+    classes = {"parser": HooksParser, "generator": HooksGenerator, "hooks": HooksFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "hooks"])
+
+    assert main() is None
+    before = {"pre": ("prepare first", "prepare second"), "post": ("finish",)}
+    after = {"pre": ("prepare first", "prepare second"), "post": ("check", "finish")}
+    assert observed == [(before, after), after]
+
+
 def test_settings_are_shared_across_plugin_lifecycle(tmp_path, monkeypatch):
     spec = tmp_path / "settings.spec"
     spec.write_text("settings")

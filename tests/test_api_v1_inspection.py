@@ -113,7 +113,11 @@ def test_generated_inspection_distinguishes_source_and_active_references(
             first, second = project.files()
             with project.edit():
                 project.add_generated_file(
-                    generator_dir / "replacement.sv", fileset=first.fileset, file_type=None, replaces=first
+                    generator_dir / "generated.sv",
+                    fileset=first.fileset,
+                    file_type=None,
+                    inputs=[first],
+                    insert_after=first,
                 )
                 project.relocate_file(second, path=generator_dir / "staged.ip")
 
@@ -143,8 +147,8 @@ def test_generated_inspection_distinguishes_source_and_active_references(
     source, active = output.split("ACTIVE FILES:")
     assert "SOURCE FILES:" in source
     assert str(original) in source and str(relocated) in source
-    assert "replacement.sv" in active and "staged.ip" in active
-    assert str(original) not in active and str(relocated) not in active
+    assert "generated.sv" in active and "staged.ip" in active
+    assert str(original) in active and str(relocated) not in active
 
 
 def test_info_shows_v1_project_metadata(tmp_path, monkeypatch, capsys):
@@ -404,8 +408,8 @@ def test_v1_flow_info_option_uses_general_project_inspector(tmp_path, monkeypatc
                     generated,
                     fileset=original.fileset,
                     file_type="systemverilogfile",
-                    replaces=original,
                     inputs=[original],
+                    insert_after=original,
                 )
 
     class TestFlow(Flow):
@@ -540,7 +544,7 @@ def test_info_graph_refuses_to_overwrite_declared_source(tmp_path, monkeypatch, 
         assert not (output / "info" / "files.png").exists()
 
 
-@pytest.mark.parametrize("kind", ["replaced-source", "relocated-active"])
+@pytest.mark.parametrize("kind", ["source-with-output", "relocated-active"])
 def test_info_graph_protects_source_and_active_views(tmp_path, monkeypatch, capsys, kind):
     spec = tmp_path / "project.spec"
     spec.write_text("")
@@ -548,7 +552,7 @@ def test_info_graph_protects_source_and_active_views(tmp_path, monkeypatch, caps
     graph = output / "info/files.png"
     graph.parent.mkdir(parents=True)
     graph.write_text("protected graph path")
-    source = graph if kind == "replaced-source" else tmp_path / "original.txt"
+    source = graph if kind == "source-with-output" else tmp_path / "original.txt"
     if source != graph:
         source.write_text("original source")
 
@@ -564,9 +568,9 @@ def test_info_graph_protects_source_and_active_views(tmp_path, monkeypatch, caps
         def run(self, context, config, project, flow, generator_dir):
             original = project.files()[0]
             with project.edit():
-                if kind == "replaced-source":
+                if kind == "source-with-output":
                     project.add_generated_file(
-                        generator_dir / "replacement.sv", fileset=original.fileset, file_type=None, replaces=original
+                        generator_dir / "generated.sv", fileset=original.fileset, file_type=None, inputs=[original]
                     )
                 else:
                     project.relocate_file(original, path=graph)
@@ -885,7 +889,7 @@ def test_target_listing_is_json_and_does_not_run_generators(tmp_path, monkeypatc
     assert json.loads(capsys.readouterr().out) == ["inspect"]
 
 
-def test_inspection_shows_parser_replacement_without_generation(tmp_path, monkeypatch, capsys):
+def test_inspection_shows_parser_output_without_generation(tmp_path, monkeypatch, capsys):
     spec = tmp_path / "project.spec"
     spec.write_text("")
     source = tmp_path / "declared.rdl"
@@ -900,7 +904,7 @@ def test_inspection_shows_parser_replacement_without_generation(tmp_path, monkey
             with project.edit():
                 fileset = project.add_fileset("inputs")
                 original = fileset.add_file(source)
-                project.add_generated_file(replacement, fileset=fileset, file_type=None, replaces=original)
+                project.add_generated_file(replacement, fileset=fileset, file_type=None, inputs=[original])
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
@@ -918,7 +922,7 @@ def test_inspection_shows_parser_replacement_without_generation(tmp_path, monkey
 
     assert main() is None
     declarations, active = capsys.readouterr().out.split("ACTIVE FILES:")
-    assert str(source) in declarations and str(replacement) in active
+    assert str(source) in declarations and str(source) in active and str(replacement) in active
 
 
 def test_utility_inspection_keeps_ordering_of_equivalent_declarations(tmp_path, monkeypatch):

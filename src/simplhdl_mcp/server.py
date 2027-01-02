@@ -15,6 +15,7 @@ from weakref import finalize
 
 from simplhdl import __version__
 from simplhdl.api.v1 import Diagnostic, DiagnosticFailure, RunContext
+from simplhdl.api.v1._runtime import plugin_config
 from simplhdl.plugin.flow import FlowFactory
 
 from ._run_logs import RunLogSession
@@ -371,7 +372,9 @@ def create_server(
             raise
         raise ImportError('MCP SDK 2.x is required. Install it with: pip install "simplhdl[mcp]"') from exc
 
-    startup = RunContext(sink=diagnostic_sink, severity_overrides=severity_overrides)
+    startup = RunContext(sink=diagnostic_sink)
+    plugin_config(startup, "parser", "")
+    startup.diagnostics.configure(severity_overrides or {})
     definitions_registered = ensure_plugins_loaded(startup)
     if not definitions_registered:
         verify_loaded_v1_plugins(startup)

@@ -49,6 +49,13 @@ def plugin_config(context: RunContext, role: str, name: str) -> dict[str, object
             file_types = config.get("file_types", {})
             if not isinstance(file_types, dict) or not isinstance(file_types.get("extensions", {}), dict):
                 raise ValueError("[file_types.extensions] must be a table")
+            diagnostics = config.get("diagnostics", {})
+            if not isinstance(diagnostics, dict) or not isinstance(diagnostics.get("severity", {}), dict):
+                raise ValueError("[diagnostics.severity] must be a table")
+            severities = diagnostics.get("severity", {})
+            if any(not isinstance(key, str) or not isinstance(value, str) for key, value in severities.items()):
+                raise ValueError("[diagnostics.severity] must map identifiers to severity strings")
+            context.diagnostics._configure_config(severities)
             context.file_types._configure_extensions(file_types.get("extensions", {}))
             context._plugin_config = plugins
         except (OSError, TypeError, ValueError) as exc:

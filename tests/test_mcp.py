@@ -420,12 +420,12 @@ def test_flow_specific_generated_files(tmp_path, monkeypatch):
     assert source[0]["selection_declared"] is True
     assert existing_log.read_text() == "previous flow log"
     generated = list_files(project_dir=str(tmp_path), flow="icarus", generate=True)
-    assert [Path(f["path"]).name for f in generated] == ["top.sv"]
-    assert generated[0]["type"] == "SystemVerilogFile"
-    assert generated[0]["generated"] is True
-    assert generated[0]["parent_file"] == str(tmp_path / "top.sv.j2")
+    assert [Path(f["path"]).name for f in generated] == ["top.sv.j2", "top.sv"]
+    assert generated[1]["type"] == "SystemVerilogFile"
+    assert generated[1]["generated"] is True
+    assert generated[1]["inputs"][0]["path"] == str(tmp_path / "top.sv.j2")
     tree = get_fileset_tree(project_dir=str(tmp_path), flow="icarus", generate=True)
-    assert Path(tree["filesets"][0]["files"][0]).name == "top.sv"
+    assert [Path(path).name for path in tree["filesets"][0]["files"]] == ["top.sv.j2", "top.sv"]
     assert {Path(f["path"]).name for f in list_files(project_dir=str(tmp_path), flow="vivado")} == {
         "top.sv.j2",
         "timing.xdc",
@@ -435,7 +435,7 @@ def test_flow_specific_generated_files(tmp_path, monkeypatch):
         "quartus.qsf",
     }
     legacy = list_files(project_dir=str(tmp_path), run_generators_for_flow="icarus")
-    assert {Path(file["path"]).name for file in legacy} == {"top.sv", "timing.xdc", "quartus.qsf"}
+    assert {Path(file["path"]).name for file in legacy} == {"top.sv.j2", "top.sv", "timing.xdc", "quartus.qsf"}
 
 
 def test_flow_inspection_without_generation_does_not_construct_generators(tmp_path, monkeypatch):
@@ -876,9 +876,9 @@ def test_generated_mcp_inspection_preserves_declared_symlink_source(tmp_path, mo
 
     files = list_files(project_dir=str(tmp_path), flow="icarus", generate=True)
 
-    assert len(files) == 1
-    assert Path(files[0]["path"]).name == "declared.sv"
-    assert files[0]["parent_file"] == str(declared)
+    assert [Path(file["path"]).name for file in files] == ["declared.sv.j2", "declared.sv"]
+    assert files[0]["path"] == str(declared)
+    assert files[1]["inputs"][0]["path"] == str(declared)
 
 
 def test_v1_flow_mcp_inspection_uses_active_equivalent_reference_once(tmp_path, monkeypatch):

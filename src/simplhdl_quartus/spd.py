@@ -446,7 +446,7 @@ class QuartusGenerator(V1Generator):
                         path,
                         fileset=reference.fileset,
                         file_type=output_type,
-                        replaces=reference,
+                        insert_after=reference,
                         inputs=[reference],
                         library=reference.library,
                         usage=reference.usage,

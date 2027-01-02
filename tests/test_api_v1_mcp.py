@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from copy import copy
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -15,9 +16,9 @@ from simplhdl.api.v1 import DiagnosticFailure, FileType, Flow, FlowInfo, Generat
 from simplhdl.plugin.flow import FlowBase, FlowFactory
 from simplhdl.plugin.generator import GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
-from simplhdl.project.files import File, FileFactory, SdcFile
+from simplhdl.project.files import File, FileFactory, SdcFile, SystemVerilogFile
 from simplhdl.project.fileset import Fileset
-from simplhdl_mcp.server import create_server, list_files, list_flows, main as server_main
+from simplhdl_mcp.server import create_server, get_project_info, list_files, list_flows, main as server_main
 
 
 def test_v1_extension_registers_on_public_server_with_startup_configuration(tmp_path, monkeypatch):
@@ -51,6 +52,68 @@ def test_v1_extension_registers_on_public_server_with_startup_configuration(tmp_
     assert {"get_project_info", "list_files", "extension_tool"} <= {tool.name for tool in tools}
     assert observed[0][0] == {"message": "configured"}
     assert (observed[0][1].identifier, observed[0][1].severity) == ("example.startup", "warning")
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_mcp_startup_override_takes_precedence_over_toml(tmp_path, monkeypatch, preloaded):
+    pytest.importorskip("mcp.server.mcpserver")
+    observed = []
+
+    class Extension(Flow):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.startup", default_severity="warning")
+
+        @staticmethod
+        def register_mcp(server, config, diagnostics):
+            observed.append(diagnostics.emit("example.startup", message="ready").severity)
+
+    entry = EntryPoint(name="extension", value="tests:extension", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: Extension)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    config = tmp_path / "simplhdl.toml"
+    config.write_text('[diagnostics.severity]\n"example.startup" = "error"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+    if preloaded:
+        list_flows()
+
+    create_server(severity_overrides={"example.startup": "info"})
+    assert observed == ["info"]
+
+
+def test_mcp_project_inspection_applies_toml_to_legacy_parser_diagnostics(tmp_path, monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    spec = tmp_path / "project.spec"
+    spec.write_text("project")
+    source = tmp_path / "top.sv"
+    source.write_text("module top; endmodule\n")
+    config = tmp_path / "simplhdl.toml"
+    config.write_text('[diagnostics.severity]\n"simplhdl.duplicate_reference" = "error"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+
+    class Inputs(ParserBase):
+        def is_valid_format(self, filename):
+            return True
+
+        def parse(self, filename, project, args):
+            fileset = Fileset("inputs")
+            first = SystemVerilogFile(source)
+            fileset.add_file(first)
+            second = copy(first)
+            fileset.add_file(second)
+            return fileset
+
+    entry = EntryPoint(name="parser", value="tests:parser", group="simplhdl.plugins")
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: Inputs)
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: [entry])
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+
+    create_server()
+    with pytest.raises(DiagnosticFailure):
+        get_project_info(project_dir=str(tmp_path), projectspec=str(spec))
 
 
 @pytest.mark.parametrize("preloaded", [False, True])
@@ -259,7 +322,7 @@ def test_v1_flow_public_inspection_preserves_reference_type_and_source_view(tmp_
                     file_type="systemverilogfile",
                     inputs=[helper, reference],
                     inputs_complete=True,
-                    replaces=helper,
+                    insert_after=helper,
                 )
                 project.add_generated_file(tmp_path / "partial.sv", fileset=fileset, file_type=None, inputs=[reference])
                 project.add_generated_file(tmp_path / "unknown.sv", fileset=fileset, file_type=None)
@@ -289,7 +352,7 @@ def test_v1_flow_public_inspection_preserves_reference_type_and_source_view(tmp_
         return result.structured_content["result"]
 
     active = {Path(item["path"]).name: item for item in asyncio.run(inspect())}
-    assert set(active) == {"staged.dat", "complete.sv", "partial.sv", "unknown.sv"}
+    assert set(active) == {"staged.dat", "helper.dat", "complete.sv", "partial.sv", "unknown.sv"}
     assert (active["staged.dat"]["file_type"], active["staged.dat"]["library"]) == ("custom.data", "work_a")
     assert all(item["selection_declared"] is True for item in active.values())
     assert [Path(item["path"]).name for item in active["complete.sv"]["inputs"]] == ["helper.dat", "staged.dat"]
@@ -492,7 +555,7 @@ def test_public_file_inspection_preserves_source_and_provenance(tmp_path, monkey
                     file_type=None,
                     inputs=[first, second],
                     inputs_complete=True,
-                    replaces=first,
+                    insert_after=first,
                 )
                 project.add_generated_file(tmp_path / "partial.sv", fileset=fs, file_type=None, inputs=[second])
                 project.add_generated_file(tmp_path / "unknown.sv", fileset=fs, file_type=None)
@@ -515,7 +578,7 @@ def test_public_file_inspection_preserves_source_and_provenance(tmp_path, monkey
     source = asyncio.run(inspect("source"))
     assert set(source) == {"first.rdl", "second.rdl"}
     active = asyncio.run(inspect("active"))
-    assert set(active) == {"staged.rdl", "complete.sv", "partial.sv", "unknown.sv"}
+    assert set(active) == {"first.rdl", "staged.rdl", "complete.sv", "partial.sv", "unknown.sv"}
     assert [Path(item["path"]).name for item in active["complete.sv"]["inputs"]] == ["first.rdl", "staged.rdl"]
     assert active["complete.sv"]["inputs_complete"] is True
     assert [Path(item["path"]).name for item in active["partial.sv"]["inputs"]] == ["staged.rdl"]

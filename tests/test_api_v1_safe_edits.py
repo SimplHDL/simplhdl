@@ -505,7 +505,10 @@ def test_caught_nested_edit_exception_retains_its_traceback_and_aborts(tmp_path,
 
 
 def test_caught_inactive_reference_failure_stops_subsequent_edits(tmp_path, monkeypatch):
+    from simplhdl.project.files import UnknownFile
+
     events = []
+    references = []
 
     class TestParser(Parser):
         def recognize(self, context, config, requested):
@@ -513,13 +516,19 @@ def test_caught_inactive_reference_failure_stops_subsequent_edits(tmp_path, monk
 
         def parse(self, context, config, project, spec_path):
             with project.edit():
-                project.add_fileset("input").add_file(tmp_path / "source.sv")
+                references.append(project.add_fileset("input").add_file(tmp_path / "source.sv"))
+
+    class LegacyGenerator(GeneratorBase):
+        priority = 60
+
+        def run(self, flow):
+            (source,) = self.get_files(flow)
+            source.parent.replace_file(source, UnknownFile(tmp_path / "new.sv"))
 
     class TestGenerator(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            old = project.files()[0]
+            (old,) = references
             with project.edit():
-                project.add_generated_file(generator_dir / "new.sv", fileset=old.fileset, file_type=None, replaces=old)
                 with pytest.raises(ProjectError, match="inactive"):
                     project.update_file(old, library="other")
                 with pytest.raises(ProjectError):
@@ -528,12 +537,16 @@ def test_caught_inactive_reference_failure_stops_subsequent_edits(tmp_path, monk
 
     class TestFlow(Flow):
         def describe(self, context, config, project, build_dir):
-            return FlowInfo(categories={"test"}, build_dir=build_dir)
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
             pytest.fail("inactive-reference misuse must stop the flow")
 
-    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "generator": TestGenerator, "test": TestFlow})
+    install_plugins(
+        monkeypatch,
+        tmp_path,
+        {"parser": TestParser, "legacy": LegacyGenerator, "generator": TestGenerator, "test": TestFlow},
+    )
     assert main() == 1
     assert any("inactive" in diagnostic.message and diagnostic.severity == "fatal" for diagnostic in events)
 

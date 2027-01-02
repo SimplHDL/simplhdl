@@ -20,6 +20,40 @@ from simplhdl_parser.simplhdlparser import SimplHdlParser
 from simplhdl_peakrdl.systemrdl import PeakRdlGenerator
 
 
+def test_jinja_template_remains_active_for_later_generators(tmp_path, monkeypatch):
+    template = tmp_path / "top.sv.j2"
+    template.write_text("module {{ 'top' }}; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\nfiles: [top.sv.j2]\n")
+    observed = []
+
+    class Observe(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            templates = project.files(file_type="jinja2file")
+            outputs = project.files(file_type="systemverilogfile")
+            observed.append(([file.path for file in templates], [file.path for file in outputs]))
+            assert outputs[0].inputs[0].path == template
+
+    class Inspect(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"simulation"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            sources = project.files(file_type="systemverilogfile", usage="simulation")
+            assert [file.path.name for file in sources] == ["top.sv"]
+
+    classes = {"simplhdl_parser": SimplHdlParser, "jinja2": Jinja2Generator, "observe": Observe, "inspect": Inspect}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(sys, "argv", ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "inspect"])
+
+    assert main() is None
+    assert observed == [([template], [tmp_path / "build/inspect/jinja2/top.sv"])]
+
+
 @pytest.mark.parametrize("output_args, root", [([], "_build"), (["-o", "relative-build"], "relative-build")])
 def test_info_generate_with_relative_output_root(tmp_path, monkeypatch, capsys, output_args, root):
     template = tmp_path / "top.sv.j2"
@@ -94,7 +128,8 @@ def test_v1_flow_receives_absolute_paths_without_resolving_source_symlink(tmp_pa
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            (output,) = project.files()
+            (output,) = project.files(file_type="systemverilogfile")
+            assert [file.path for file in project.files(file_type="jinja2file")] == [source]
             assert project is seen[0]
             assert output.path == tmp_path / "relative-build/inspect/jinja2/selected.sv"
             assert output.file_type == "systemverilogfile"
@@ -133,9 +168,10 @@ def test_bundled_parser_and_generator_render_with_user_mapping_and_source_proven
             return FlowInfo(categories={"test"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            (output,) = project.files()
+            (output,) = project.files(file_type="systemverilogfile")
             (source,) = project.files(view="source")
             assert source.path == template
+            assert [file.path for file in project.files(file_type="jinja2file")] == [template]
             assert output.path.name == "design.custom"
             assert output.path.read_text() == "module example; endmodule"
             assert output.file_type == "systemverilogfile"
@@ -287,6 +323,8 @@ def test_named_target_runs_legacy_flow_with_rendered_template(tmp_path, monkeypa
             raise AssertionError("inspection hints must not control execution")
 
     class Inspect(FlowBase):
+        supported_file_types = (SystemVerilogFile,)
+
         @classmethod
         def parse_args(cls, subparsers):
             parser = subparsers.add_parser("inspect")
@@ -340,12 +378,13 @@ def test_generator_renders_only_templates_for_selected_flow_and_keeps_unknown_ou
             return FlowInfo(categories={"simulation"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            output, untouched = project.files()
+            (output,) = project.files(generated=True)
+            templates = project.files(file_type="jinja2file")
             assert output.path.name == "sim.unusual"
             assert output.path.read_text() == "module my_module; endmodule"
             assert output.file_type is None
             assert output.usage == {"simulation"}
-            assert untouched.path == impl and not untouched.generated
+            assert [file.path for file in templates] == [sim, impl]
             seen.append(True)
 
     classes = {"parser": Inputs, "jinja2": Jinja2Generator, "inspect": Inspect}

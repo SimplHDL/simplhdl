@@ -6,10 +6,10 @@ from importlib.metadata import EntryPoint
 from simplhdl.__main__ import main
 from simplhdl.api.v1 import Flow, FlowInfo, Generator
 from simplhdl.plugin.flow import FlowFactory
-from simplhdl.plugin.generator import GeneratorFactory
+from simplhdl.plugin.generator import GeneratorBase, GeneratorFactory
 from simplhdl.plugin.parser import ParserBase, ParserFactory
 from simplhdl.project.attributes import Library
-from simplhdl.project.files import SystemVerilogFile
+from simplhdl.project.files import SystemVerilogFile, UnknownFile
 from simplhdl.project.fileset import Fileset
 from simplhdl.project.project import Project as CoreProject
 
@@ -32,13 +32,14 @@ def test_replaced_generated_provenance_retains_public_properties_after_library_u
             fileset.add_file(SystemVerilogFile(source, library=Library("extlib", historical, external=False)))
             return fileset
 
-    class Transform(Generator):
+    class GenerateFirst(Generator):
+        priority = 70
+
         def run(self, context, config, project, flow, generator_dir):
             (declared,) = project.files()
             before = next(lib for lib in project.libraries if lib.name == "extlib")
-            first_path, second_path = generator_dir / "first.sv", generator_dir / "second.sv"
+            first_path = generator_dir / "first.sv"
             first_path.write_text("module first; endmodule\n")
-            second_path.write_text("module second; endmodule\n")
             with project.edit():
                 first = project.add_generated_file(
                     first_path,
@@ -48,9 +49,25 @@ def test_replaced_generated_provenance_retains_public_properties_after_library_u
                     usage="simulation",
                     properties={"encrypt": False},
                     inputs=[declared],
-                    replaces=declared,
+                    insert_after=declared,
                 )
-                observed["properties"] = dict(first.properties)
+            observed.update(before=before, first=first, first_path=first_path, properties=dict(first.properties))
+
+    class LegacyReplace(GeneratorBase):
+        priority = 60
+
+        def run(self, flow):
+            files = self.get_files(flow)
+            for name in ("top.sv", "first.sv"):
+                original = next(file for file in files if file.path.name == name)
+                original.parent.replace_file(original, UnknownFile(self.builddir / f"{name}.legacy"))
+
+    class GenerateSecond(Generator):
+        def run(self, context, config, project, flow, generator_dir):
+            first = observed["first"]
+            second_path = generator_dir / "second.sv"
+            second_path.write_text("module second; endmodule\n")
+            with project.edit():
                 project.add_generated_file(
                     second_path,
                     fileset=first.fileset,
@@ -59,17 +76,16 @@ def test_replaced_generated_provenance_retains_public_properties_after_library_u
                     usage="simulation",
                     inputs=[first],
                     inputs_complete=True,
-                    replaces=first,
                 )
                 project.set_library("extlib", path=updated, external=False)
-            observed.update(before=before, first=first, first_path=first_path, second_path=second_path)
+            observed["second_path"] = second_path
 
     class Inspect(Flow):
         def describe(self, context, config, project, build_dir):
-            return FlowInfo(categories={"inspection"}, build_dir=build_dir)
+            return FlowInfo(categories={"default"}, build_dir=build_dir)
 
         def run(self, context, config, project, info):
-            (active,) = project.files()
+            active = next(file for file in project.files() if file.path == observed["second_path"])
             assert active.path == observed["second_path"]
             assert active.inputs_complete
             (history,) = active.inputs
@@ -87,7 +103,13 @@ def test_replaced_generated_provenance_retains_public_properties_after_library_u
             assert (current.name, current.path, current.external) == ("extlib", updated, False)
             observed["inspected"] = True
 
-    classes = {"parser": Inputs, "transform": Transform, "inspect": Inspect}
+    classes = {
+        "parser": Inputs,
+        "first": GenerateFirst,
+        "legacy": LegacyReplace,
+        "second": GenerateSecond,
+        "inspect": Inspect,
+    }
     entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
     monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
     monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)

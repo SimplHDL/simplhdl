@@ -751,11 +751,11 @@ def test_export_preserves_active_staging_and_generated_provenance(tmp_path, expo
     assert main() is None
     source, active = observed[0]
     assert [ref.path for ref in source] == [template, tmp_path / "core.xci"]
-    assert [ref.path.name for ref in active] == ["top.sv", "core.xci"]
-    assert active[0].generated and [ref.path for ref in active[0].inputs] == [template]
-    assert active[1].path == tmp_path / "_build/vivado-export/vivado_generator/ips/core/core.xci"
-    assert active[1].usage == {"simulation", "implementation"}
-    assert active[1].path.read_text() == (tmp_path / "core.xci").read_text()
+    assert [ref.path.name for ref in active] == ["top.sv.j2", "top.sv", "core.xci"]
+    assert active[1].generated and [ref.path for ref in active[1].inputs] == [template]
+    assert active[2].path == tmp_path / "_build/vivado-export/vivado_generator/ips/core/core.xci"
+    assert active[2].usage == {"simulation", "implementation"}
+    assert active[2].path.read_text() == (tmp_path / "core.xci").read_text()
 
 
 def test_export_retains_specialized_ip_properties_and_compile_order(tmp_path, export_project, monkeypatch):

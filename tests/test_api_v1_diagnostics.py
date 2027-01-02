@@ -165,6 +165,94 @@ def test_cli_promotion_prevents_later_lifecycle_stages(tmp_path, monkeypatch, ca
     assert len(events) == 1 and events[0].severity == "error"
 
 
+def test_toml_diagnostic_severity_applies_to_the_public_lifecycle(tmp_path, monkeypatch, capsys):
+    events = []
+    config = tmp_path / "simplhdl.toml"
+    config.write_text('[diagnostics.severity]\n"example.warning" = "error"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.warning", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            events.append(context.diagnostics.emit("example.warning", message="configured warning"))
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() == 1
+    assert len(events) == 1 and events[0].severity == "error"
+    assert "error: example.warning: configured warning" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("pattern", ["example.warning", "example.*"])
+def test_cli_severity_overrides_toml_setting(tmp_path, monkeypatch, pattern):
+    events = []
+    config = tmp_path / "simplhdl.toml"
+    config.write_text('[diagnostics.severity]\n"example.warning" = "error"\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+
+    class TestParser(Parser):
+        @staticmethod
+        def register_diagnostics(registry):
+            registry.register("example.warning", default_severity="warning")
+
+        def recognize(self, context, config, requested):
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            events.append(context.diagnostics.emit("example.warning", message="configured warning").severity)
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    monkeypatch.setattr(sys, "argv", sys.argv[:1] + ["--diagnostic-severity", f"{pattern}=warning"] + sys.argv[1:])
+    assert main() is None
+    assert events == ["warning", "flow"]
+
+
+def test_invalid_toml_diagnostic_severity_stops_the_run(tmp_path, monkeypatch, capsys):
+    events = []
+    config = tmp_path / "simplhdl.toml"
+    config.write_text('[diagnostics.severity]\n"example.warning" = 42\n')
+    monkeypatch.setenv("SIMPLHDL_CONFIG", str(config))
+
+    class TestParser(Parser):
+        def recognize(self, context, config, requested):
+            events.append("recognize")
+            return requested.resolve()
+
+        def parse(self, context, config, project, spec_path):
+            events.append("parse")
+
+    class TestFlow(Flow):
+        def describe(self, context, config, project, build_dir):
+            return FlowInfo(categories={"test"}, build_dir=build_dir)
+
+        def run(self, context, config, project, info):
+            events.append("flow")
+
+    install_plugins(monkeypatch, tmp_path, {"parser": TestParser, "test": TestFlow})
+    assert main() == 1
+    assert "diagnostics.severity" in capsys.readouterr().err
+    assert not events
+
+
 @pytest.mark.parametrize("promotion", [None, "simplhdl.unmatched_severity_override", "simplhdl.*"])
 def test_cli_reports_unmatched_overrides_and_can_promote_them(tmp_path, monkeypatch, capsys, promotion):
     events = []

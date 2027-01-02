@@ -112,7 +112,7 @@ def test_legacy_can_declare_original_path_after_relocation(tmp_path, monkeypatch
     ]
 
 
-def test_source_view_survives_legacy_then_v1_replacement(tmp_path, monkeypatch):
+def test_source_view_survives_legacy_replacement_then_v1_generation(tmp_path, monkeypatch):
     observed = []
 
     class LegacyReplace(GeneratorBase):
@@ -122,25 +122,30 @@ def test_source_view_survives_legacy_then_v1_replacement(tmp_path, monkeypatch):
             (source,) = self.get_files(flow)
             source.parent.replace_file(source, FileFactory.create(tmp_path / "legacy.sv"))
 
-    class V1Replace(Generator):
+    class V1Generate(Generator):
         def run(self, context, config, project, flow, generator_dir):
             (legacy,) = project.files()
             with project.edit():
                 project.add_generated_file(
-                    tmp_path / "final.sv", fileset=legacy.fileset, file_type=None, replaces=legacy, inputs=[legacy]
+                    tmp_path / "final.sv", fileset=legacy.fileset, file_type=None, inputs=[legacy], insert_after=legacy
                 )
 
     class Check(ExampleFlow):
         def run(self, context, config, project, info):
             observed.append([ref.path for ref in project.files(view="source")])
             observed.append([ref.path for ref in project.files()])
-            observed.append([ref.path for ref in project.files()[0].inputs])
+            output = next(ref for ref in project.files() if ref.path.name == "final.sv")
+            observed.append([ref.path for ref in output.inputs])
 
     outcome = run_plugins(
-        tmp_path, monkeypatch, {"parser": ExampleParser, "legacy": LegacyReplace, "v1": V1Replace, "test": Check}
+        tmp_path, monkeypatch, {"parser": ExampleParser, "legacy": LegacyReplace, "v1": V1Generate, "test": Check}
     )
     assert outcome is None
-    assert observed == [[tmp_path / "source.rdl"], [tmp_path / "final.sv"], [tmp_path / "legacy.sv"]]
+    assert observed == [
+        [tmp_path / "source.rdl"],
+        [tmp_path / "legacy.sv", tmp_path / "final.sv"],
+        [tmp_path / "legacy.sv"],
+    ]
 
 
 def test_source_reference_mutation_and_provenance_keep_declared_path(tmp_path, monkeypatch):
@@ -206,7 +211,7 @@ def test_legacy_replacement_of_predecessor_updates_final_plan_requirement(tmp_pa
     assert outcome == 1
 
 
-def test_inactive_source_and_historical_reference_are_valid_provenance(tmp_path, monkeypatch):
+def test_source_and_relocated_reference_are_valid_provenance(tmp_path, monkeypatch):
     observed = []
 
     class Generate(Generator):
@@ -216,7 +221,11 @@ def test_inactive_source_and_historical_reference_are_valid_provenance(tmp_path,
             with project.edit():
                 project.relocate_file(source, path=tmp_path / "staged.rdl")
                 output = project.add_generated_file(
-                    tmp_path / "replacement.sv", fileset=source.fileset, file_type=None, replaces=source
+                    tmp_path / "generated.sv",
+                    fileset=source.fileset,
+                    file_type=None,
+                    inputs=[source],
+                    insert_after=source,
                 )
                 derived = project.add_generated_file(
                     tmp_path / "derived.sv", fileset=source.fileset, file_type=None, inputs=[source, active, output]
@@ -232,10 +241,10 @@ def test_inactive_source_and_historical_reference_are_valid_provenance(tmp_path,
     outcome = run_plugins(tmp_path, monkeypatch, {"parser": ExampleParser, "generate": Generate, "test": Check})
     assert outcome is None
     assert observed == [
-        (False, False),
-        [tmp_path / "source.rdl", tmp_path / "staged.rdl", tmp_path / "replacement.sv"],
+        (True, True),
+        [tmp_path / "source.rdl", tmp_path / "staged.rdl", tmp_path / "generated.sv"],
         [tmp_path / "source.rdl"],
-        [tmp_path / "replacement.sv", tmp_path / "derived.sv"],
+        [tmp_path / "staged.rdl", tmp_path / "generated.sv", tmp_path / "derived.sv"],
     ]
 
 
@@ -264,14 +273,25 @@ def test_active_source_reference_can_declare_and_check_order(tmp_path, monkeypat
 
 def test_inactive_source_reference_edit_stops_flow_even_when_caught(tmp_path, monkeypatch):
     observed = []
+    references = []
+
+    class Capture(Generator):
+        priority = 70
+
+        def run(self, context, config, project, flow, generator_dir):
+            references.extend(project.files(view="source"))
+
+    class LegacyReplace(GeneratorBase):
+        priority = 60
+
+        def run(self, flow):
+            (source,) = self.get_files(flow)
+            source.parent.replace_file(source, FileFactory.create(tmp_path / "replacement.sv"))
 
     class Generate(Generator):
         def run(self, context, config, project, flow, generator_dir):
-            (source,) = project.files(view="source")
+            (source,) = references
             with project.edit():
-                project.add_generated_file(
-                    tmp_path / "replacement.sv", fileset=source.fileset, file_type=None, replaces=source
-                )
                 observed.append(source.is_active)
                 with pytest.raises(ProjectError, match="inactive"):
                     project.update_file(source, usage="simulation")
@@ -280,12 +300,16 @@ def test_inactive_source_reference_edit_stops_flow_even_when_caught(tmp_path, mo
         def run(self, context, config, project, info):
             observed.append("flow")
 
-    outcome = run_plugins(tmp_path, monkeypatch, {"parser": ExampleParser, "generate": Generate, "test": Check})
+    outcome = run_plugins(
+        tmp_path,
+        monkeypatch,
+        {"parser": ExampleParser, "capture": Capture, "legacy": LegacyReplace, "generate": Generate, "test": Check},
+    )
     assert outcome == 1
     assert observed == [False]
 
 
-def test_mapping_declarations_survive_generated_replacement_and_provenance(tmp_path, monkeypatch):
+def test_mapping_declarations_survive_generated_output_and_provenance(tmp_path, monkeypatch):
     observed = []
 
     class MappingParser(ExampleParser):
@@ -304,15 +328,15 @@ def test_mapping_declarations_survive_generated_replacement_and_provenance(tmp_p
                     tmp_path / "replacement.custom",
                     fileset=source.fileset,
                     file_type=context.file_types.detect(tmp_path / "replacement.custom"),
-                    replaces=source,
                     inputs=[source],
                     after=[package],
+                    insert_after=source,
                 )
                 project.add_generated_file(tmp_path / "unknown.sv", fileset=source.fileset, file_type=None)
 
     class Check(ExampleFlow):
         def run(self, context, config, project, info):
-            package, replacement, unknown = project.files()
+            package, _, replacement, unknown = project.files()
             declared = project.files(view="source")
             observed.extend(
                 [

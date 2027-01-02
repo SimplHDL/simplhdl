@@ -452,10 +452,36 @@ class ProjectView(Project):
         library = self._core.defaultDesign.defaultLibrary
         return str.__str__(library.name) if library is not None else None
 
+    @default_library.setter
+    def default_library(self, name):
+        self._require_edit()
+        if not isinstance(name, str) or not name:
+            raise ProjectError("Default library name must be nonempty text")
+        self._core.defaultDesign.defaultLibrary = self._resolve_library(str.__str__(name))
+
     @property
     @_stable_read
     def hooks(self):
         return MappingProxyType({name: tuple(commands) for name, commands in self._core.hooks._snapshot().items()})
+
+    def set_hook(self, name, commands):
+        self._require_edit()
+        if not isinstance(name, str) or not name:
+            raise ProjectError("Hook name must be nonempty text")
+        if isinstance(commands, (str, bytes)):
+            raise ProjectError("Hook commands must be a sequence of text values")
+        commands = tuple(commands)
+        if any(not isinstance(command, str) for command in commands):
+            raise ProjectError("Hook commands must be a sequence of text values")
+        self._core.hooks[str.__str__(name)] = [str.__str__(command) for command in commands]
+
+    def add_hook(self, name, command):
+        self._require_edit()
+        if not isinstance(name, str) or not name or not isinstance(command, str):
+            raise ProjectError("Hook requires a nonempty name and a text command")
+        name = str.__str__(name)
+        commands = list(self._core.hooks.get(name, ()))
+        self.set_hook(name, [*commands, command])
 
     @property
     def parameters(self):
@@ -739,25 +765,6 @@ class ProjectView(Project):
             if file is None or file in graph:
                 break
         return ()
-
-    def _replace_in_other_fileset(self, old, new, destination):
-        """Transfer ordering edges while changing the reference's Fileset."""
-        origin = old.parent
-        graph = self._core.defaultDesign._files
-        graph.add_node(new, **dict(graph.nodes[old]))
-        for parent, _, data in list(graph.in_edges(old, data=True)):
-            graph.add_edge(parent, new, **dict(data))
-        for _, child, data in list(graph.out_edges(old, data=True)):
-            graph.add_edge(new, child, **dict(data))
-        graph.remove_node(old)
-        new.parent = destination
-        new.order = old.order
-        new.parent_file = old
-        for fileset in (origin, destination):
-            members = [file for file in graph if file.parent is fileset]
-            local = graph.subgraph(members)
-            fileset._roots = [file for file in members if local.in_degree(file) == 0]
-            fileset._leafs = [file for file in members if local.out_degree(file) == 0]
 
     @contextmanager
     def legacy_execution(self):
@@ -1157,7 +1164,6 @@ class ProjectView(Project):
         inputs_complete=False,
         fileset,
         file_type,
-        replaces=None,
         after=(),
         insert_after=None,
         insert_before=None,
@@ -1175,8 +1181,8 @@ class ProjectView(Project):
             raise ProjectError("Cannot insert an output both before and after a reference")
         placement = insert_after if insert_after is not None else insert_before
         anchor = self._active_reference(placement) if placement is not None else None
-        if anchor is not None and (replaces is not None or anchor.parent is not fileset._fileset):
-            raise ProjectError("Insertion anchor must belong to the output Fileset and cannot accompany replacement")
+        if anchor is not None and anchor.parent is not fileset._fileset:
+            raise ProjectError("Insertion anchor must belong to the output Fileset")
         registry = self._context.file_types
         if file_type is not None:
             file_type = str.__str__(file_type)
@@ -1203,12 +1209,6 @@ class ProjectView(Project):
                 raise ProjectError("File reference does not belong to this project")
         elif inputs_complete:
             raise ProjectError("Unknown provenance cannot be complete")
-        if replaces is not None:
-            replaced_file = self._active_reference(replaces)
-            if replaced_file in after:
-                raise ProjectError("A replacement cannot require the reference it replaces")
-            if not replaced_file.generated:
-                self._remember_source(_Reference(self, replaced_file))
         file_class = registry._core_class(file_type) if file_type is not None else None
         file = (file_class or UnknownFile)(self._new_path(path), generated=True, _distinct_reference=True)
         file._v1_file_type = file_type
@@ -1237,33 +1237,8 @@ class ProjectView(Project):
             fileset._fileset._roots = [file if item is anchor else item for item in fileset._fileset._roots]
         elif anchor is not None:
             fileset._fileset.insert_file_after(anchor, file)
-        elif replaces is None:
-            fileset._fileset.add_file(file)
         else:
-            if replaced_file.generated:
-                file._v1_replaced_sources = self._sources_for_generated(replaced_file)
-            else:
-                file._v1_replaced_sources = (replaced_file._v1_source_reference,)
-            usage = list(file.usedin)
-            encrypt = file.encrypt
-            default_core_library = getattr(file, "_library", None)
-            scope = getattr(file, "scope", None)
-            if replaced_file.parent is fileset._fileset:
-                fileset._fileset.replace_file(replaced_file, file)
-            else:
-                self._replace_in_other_fileset(replaced_file, file, fileset._fileset)
-            file.usedin = usage
-            file.encrypt = encrypt
-            if hasattr(file, "_library"):
-                file._library = default_core_library
-            if hasattr(file, "scope"):
-                file.scope = scope
-            file._v1_required_after = getattr(replaced_file, "_v1_required_after", ())
-            for dependent in self._core.defaultDesign._files:
-                if hasattr(dependent, "_v1_required_after"):
-                    dependent._v1_required_after = tuple(
-                        file if item is replaced_file else item for item in dependent._v1_required_after
-                    )
+            fileset._fileset.add_file(file)
         if order is not None:
             file.order = order
         if hasattr(file, "_library"):

@@ -201,6 +201,7 @@ def load_project(
             verbose=0,
         )
         run = RunContext(args)
+        plugin_config(run, "parser", "")
         for _, _, plugin_cls in _v1_plugins():
             register = getattr(plugin_cls, "register_diagnostics", None)
             if callable(register):
@@ -211,6 +212,7 @@ def load_project(
                 plugin_config(run, "parser", "")
                 with plugin_errors(run):
                     register_types(run.file_types)
+        run.diagnostics.validate_overrides()
         run.check_diagnostics()
         simpl = Simplhdl(args, run)
         # New inspection requests use the same isolated location as `simpl info`.

@@ -109,6 +109,8 @@ def load_plugins(context: RunContext | None = None) -> None:
     """
     Loads all plugins, both builtin and external.
     """
+    if context is not None:
+        plugin_config(context, "parser", "")
     FlowFactory.register("info", Info)
     FlowFactory.register("run", Run)
     load_external_plugins(context)

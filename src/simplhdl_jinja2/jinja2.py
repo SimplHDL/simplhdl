@@ -66,7 +66,7 @@ class Jinja2Generator(Generator):
                     fileset=file.fileset,
                     file_type=context.file_types.detect(dest_file),
                     inputs=[file],
-                    replaces=file,
+                    insert_after=file,
                     library=file.library,
                     usage=file.usage,
                 )

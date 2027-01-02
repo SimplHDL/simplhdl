@@ -451,9 +451,9 @@ class DiagnosticReporter:
     when the validation result is returned. The same diagnostics remain available in structured results. Ordinary
     progress and debug logging can continue to use Python logging. The reporter belongs to a run context that exists
     before the project. Diagnostic registration receives a registry, independent of any particular run or server.
-    Severity configuration can target a namespace, such as vivado.*, or a complete identifier. The most specific matching
-    namespace takes precedence over broader namespaces, and the complete identifier takes precedence over all
-    namespaces. Fatal and error-demotion rules still apply.
+    Severity configuration can target a namespace, such as vivado.*, or a complete identifier. Explicit overrides take
+    precedence over matching TOML settings; within each source, an exact identifier takes precedence over a namespace,
+    and the most specific namespace takes precedence over broader namespaces. Fatal and error-demotion rules still apply.
     """
 
     def __init__(
@@ -467,14 +467,23 @@ class DiagnosticReporter:
         self.sink = sink
         self._diagnostics: list[Diagnostic] = []
         self._failed = False
+        self._config_overrides: dict[str, str] = {}
         self._overrides: dict[str, str] = {}
         self.configure(severity_overrides or {})
 
-    def configure(self, overrides: Mapping[str, str]) -> None:
-        """Add provisional identifier or dotted namespace wildcard severity overrides."""
+    @staticmethod
+    def _validate_overrides(overrides: Mapping[str, str]) -> None:
         for pattern, severity in overrides.items():
             if not pattern or severity not in ("info", "warning", "error", "fatal"):
                 raise ValueError(f"Invalid diagnostic severity setting: {pattern}={severity}")
+
+    def _configure_config(self, overrides: Mapping[str, str]) -> None:
+        self._validate_overrides(overrides)
+        self._config_overrides.update(overrides)
+
+    def configure(self, overrides: Mapping[str, str]) -> None:
+        """Add provisional identifier or dotted namespace wildcard severity overrides."""
+        self._validate_overrides(overrides)
         self._overrides.update(overrides)
 
     def validate_overrides(self) -> ValidationResult:
@@ -485,7 +494,7 @@ class DiagnosticReporter:
         status also reflects any earlier effective error or fatal diagnostic in the scope.
         """
         diagnostics = []
-        for pattern in self._overrides:
+        for pattern in dict.fromkeys((*self._config_overrides, *self._overrides)):
             if not self.registry.matches(pattern):
                 diagnostics.append(
                     self.emit(
@@ -546,12 +555,16 @@ class DiagnosticReporter:
             raise ValueError(f"Invalid diagnostic severity: {base}")
         if default == "fatal":
             base = "fatal"
-        matches = [
-            pattern for pattern in self._overrides if pattern.endswith(".*") and identifier.startswith(pattern[:-1])
-        ]
-        setting = self._overrides.get(identifier)
-        if setting is None and matches:
-            setting = self._overrides[max(matches, key=len)]
+        setting = None
+        for overrides in (self._overrides, self._config_overrides):
+            matches = [
+                pattern for pattern in overrides if pattern.endswith(".*") and identifier.startswith(pattern[:-1])
+            ]
+            setting = overrides.get(identifier)
+            if setting is None and matches:
+                setting = overrides[max(matches, key=len)]
+            if setting is not None:
+                break
         effective = setting or base
         note = None
         if levels.index(effective) < levels.index(base) and (
@@ -744,10 +757,10 @@ class FileReference:
     Directory references can represent search paths, such as directories for Verilog includes or memory files. The
     reference's type tells consuming plugins how to use it; a directory is not itself an HDL file to compile. Two
     references may use the same path with different properties, such as different VHDL libraries.
-    A reference that is replaced or removed retains its last path and properties for inspection; it does not redirect
-    to a replacement. Operations requiring an active reference reject it. Properties are read-only to callers; changes
-    use explicit model operations inside project.edit(). Instances are provided by the project model; direct
-    construction is not implemented.
+    A reference made inactive by a legacy operation retains its last path and properties for inspection; it does not
+    redirect to another reference. Operations requiring an active reference reject it. Properties are read-only to
+    callers; changes use explicit model operations inside project.edit(). Instances are provided by the project model;
+    direct construction is not implemented.
 
     Provisionally, active-view wrappers for the same model reference compare equal and have the same hash across
     queries; distinct declarations remain distinct. Source-view snapshots are separate from active-view references.
@@ -1335,16 +1348,30 @@ class Project:
     def default_library(self) -> str | None:
         """Name of the default design's HDL library, or None if none is set.
 
-        This read-only accessor and its name remain provisional.
+        Assign a nonempty library name inside an edit. A library that does not already exist is created with
+        name-based path and non-external defaults. This accessor and its name remain provisional.
         """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    @default_library.setter
+    def default_library(self, name: str) -> None:
+        """Select the default design's HDL library inside an edit."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
     def hooks(self) -> Mapping[str, Sequence[str]]:
         """Return a detached snapshot of named project hook commands.
 
-        Hook mutation and the long-term hook interface are provisional.
+        Hook mutation uses set_hook or add_hook inside an edit. The long-term hook interface is provisional.
         """
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def set_hook(self, name: str, commands: Sequence[str]) -> None:
+        """Replace the ordered commands for a named project hook inside an edit."""
+        raise NotImplementedError("Draft plugin API v1 is not implemented")
+
+    def add_hook(self, name: str, command: str) -> None:
+        """Append a command to a named project hook inside an edit."""
         raise NotImplementedError("Draft plugin API v1 is not implemented")
 
     @property
@@ -1608,11 +1635,11 @@ class Project:
         priority; equal-priority peers
         cannot depend on seeing each other's changes. Plugin mutations must occur inside the project's edit context.
 
-        Passing a reference that is no longer active, for example because it was replaced or removed, is a plugin
+        Passing a reference that is no longer active, for example because of a legacy operation, is a plugin
         error: the operation raises an exception and the run fails even if the plugin catches it inside the edit block.
         A reference remains active when it is relocated.
 
-        Relocation is distinct from adding a generated output or replacing an input with a transformed file. Detailed
+        Relocation is distinct from adding a generated output alongside an input. Detailed
         model-collision and validation behavior remains under review. The generator is responsible for any format-specific
         staging or path adjustments needed for related files. If it cannot stage safely without risking changes to
         source files, it reports an error rather than proceeding; the core does not interpret vendor formats. If
@@ -1637,7 +1664,6 @@ class Project:
         inputs_complete: bool = False,
         fileset: Fileset,
         file_type: str | None,
-        replaces: FileReference | None = None,
         after: Sequence[FileReference] = (),
         insert_after: FileReference | None = None,
         insert_before: FileReference | None = None,
@@ -1650,10 +1676,8 @@ class Project:
         """Record a generated file and its input references.
 
         Any plugin may use this operation; generated describes the file, not the role of the caller.
-        A generated output can be added alongside its input or replace an input in the active view. Replacement changes
-        only the Project Model; it does not modify or delete the original input file on disk, which remains inspectable.
-        Later generators and flows see the replacement rather than the original in default active-file queries. A
-        generator whose replacement must be seen by another must run at a higher priority; equal-priority peers cannot
+        A generated output is added alongside its inputs, which remain active for other Generators and Flows. A
+        generator whose output must be seen by another must run at a higher priority; equal-priority peers cannot
         depend on seeing each other's changes. Use relocate_file instead when staging the same file at another path.
         The caller supplies the output's registered file type or explicitly uses None for an unknown type. User extension
         mappings do not automatically override or validate that declaration. A plugin may explicitly consult the mapping
@@ -1666,7 +1690,7 @@ class Project:
         first, but need not be immediately adjacent. The provisional insert_after and insert_before arguments place an
         output after or before an active reference in the same Fileset's declared sequence, without adding a final-plan
         requirement on the input. For insert_after, the output inherits the anchor's numeric order unless an order is
-        specified. These placement arguments cannot be combined with each other or with replacement. Provenance supports
+        specified. These placement arguments cannot be combined with each other. Provenance supports
         inspection by clients such as MCP; it does
         not by itself provide line-level source mapping or define rebuild rules. A generator may include source-line
         directives where supported. The generator decides what input information it can report; the core does not
@@ -1691,7 +1715,6 @@ class Project:
             inputs_complete: Whether the supplied input list is complete; defaults to False.
             fileset: Fileset receiving the output.
             file_type: Caller-declared registered output type, or None to explicitly mark it unknown.
-            replaces: Active input to replace, or None to add the output alongside its input.
             after: File references that must be compiled before this output.
             insert_after: Active reference in the destination Fileset after which to insert the output, if any.
             insert_before: Place the output immediately before this reference in the same Fileset's declared order.
