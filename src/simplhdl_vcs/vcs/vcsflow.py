@@ -288,6 +288,8 @@ class VcsFlow(SimulationFlowV1):
                 (self.builddir / path).mkdir(parents=True, exist_ok=True)
         defines = [f"+define+{name}={value}" for name, value in project.defines.items()]
         commands = []
+        uvm_enabled = any(name.startswith("UVM_") for name in project.plusargs)
+        uvm_initialized = False
         for index, file in enumerate(files):
             is_vhdl = self.is_type(file, "vhdlfile")
             language = "-vhdl08" if is_vhdl else ("-sverilog" if self.is_type(file, "systemverilogfile") else "+v2k")
@@ -305,11 +307,15 @@ class VcsFlow(SimulationFlowV1):
                 flags.append("-q")
             elif self.args.verbose > 1:
                 flags.append("-verbose" if is_vhdl else "-V")
-            if any(name.startswith("UVM_") for name in project.plusargs) and not is_vhdl:
+            if uvm_enabled and not is_vhdl:
                 flags += ["-ntb_opts", "uvm"]
             if self.is_verdi() and (not is_vhdl or self.args.gui):
                 flags.append("-kdb")
             warnings = ["+warn=noLNX_OS_VERUN"] if not is_vhdl else []
+            if uvm_enabled and not is_vhdl and not uvm_initialized:
+                # VCS analyzes its bundled UVM package when vlogan is invoked without source files.
+                commands.append(make_command([tool, "-full64", *warnings, *flags]))
+                uvm_initialized = True
             commands.append(make_command([tool, "-full64", *warnings, *flags, "-f", filename]))
         parameters = {**project.generics, **project.parameters}
         if parameters:
@@ -330,7 +336,7 @@ class VcsFlow(SimulationFlowV1):
                 vcs_args.append("-kdb")
         if self.args.verbose == 0:
             vcs_args.append("-q")
-        if any(name.startswith("UVM_") for name in project.plusargs):
+        if uvm_enabled:
             vcs_args += ["-ntb_opts", "uvm"]
         vcs_args += shlex.split(self.args.vcs_args)
         simv_args = ["./simv", "-licqueue"]

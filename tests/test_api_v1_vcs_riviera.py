@@ -92,6 +92,54 @@ def test_vcs_cli_compiles_parsed_and_generated_inputs_in_order(tmp_path, monkeyp
     assert (build / "image.hex").read_text() == "01\n"
 
 
+def test_vcs_initializes_uvm_before_compiling_testbench(tmp_path, monkeypatch):
+    (tmp_path / "test.pkg.sv").write_text('`include "uvm_macros.svh"\npackage test; import uvm_pkg::*; endpackage\n')
+    (tmp_path / "top.sv").write_text("module top; endmodule\n")
+    spec = tmp_path / "project.yml"
+    spec.write_text("#%SimplAPI=1.0\ntop: top\nfiles: [test.pkg.sv, top.sv]\nplusargs: {UVM_TESTNAME: test_sanity}\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    vlogan = bindir / "vlogan"
+    vlogan.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "with Path('vlogan.calls').open('a') as calls:\n"
+        "    calls.write(' '.join(args) + '\\n')\n"
+        "if '-f' not in args and '-ntb_opts' in args and 'uvm' in args:\n"
+        "    Path('uvm.ready').touch()\n"
+        "elif not Path('uvm.ready').exists():\n"
+        "    print('uvm_pkg was not analyzed before the testbench', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+    )
+    vlogan.chmod(0o755)
+    for name in ("vhdlan", "vcs"):
+        tool = bindir / name
+        tool.write_text("#!/bin/sh\nexit 0\n")
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.chdir(tmp_path)
+    classes = {"simplhdl_parser": SimplHdlParser, "vcs": VcsFlow}
+    entries = [EntryPoint(name=name, value=f"tests:{name}", group="simplhdl.plugins") for name in classes]
+    monkeypatch.setattr(EntryPoint, "load", lambda entry: classes[entry.name])
+    monkeypatch.setattr("simplhdl.plugin.loader.get_external_plugins", lambda group: entries)
+    for factory in (ParserFactory, GeneratorFactory, FlowFactory):
+        monkeypatch.setattr(factory, "registry", {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["simpl", "--projectspec", str(spec), "-o", str(tmp_path / "build"), "vcs", "-s", "compile"],
+    )
+
+    assert main() is None
+    calls = (tmp_path / "build/vcs/vlogan.calls").read_text().splitlines()
+    assert len(calls) == 3
+    assert "-ntb_opts uvm" in calls[0] and " -f " not in f" {calls[0]} "
+    assert "-f input-0.f" in calls[1]
+    assert "-f input-1.f" in calls[2]
+
+
 @pytest.mark.parametrize("flow,flow_class", [("vcs", VcsFlow), ("rivierapro", RivieraProFlow)])
 def test_simulators_keep_cocotb_environment_and_build_files(tmp_path, monkeypatch, flow, flow_class):
     (tmp_path / "top.sv").write_text("module top; endmodule\n")
